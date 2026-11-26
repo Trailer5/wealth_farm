@@ -6,6 +6,7 @@ from contextlib import redirect_stdout
 from dataclasses import replace
 from types import SimpleNamespace
 from pathlib import Path
+from unittest.mock import patch
 
 from src.event_name_discovery import (
     EventDirection,
@@ -76,6 +77,7 @@ from src.research_visualization import (
     ChartType,
     ReportArtifactService,
 )
+from src.research_visualization.report_archive import ReportArchive
 
 
 class ResearchOrchestrationTest(unittest.TestCase):
@@ -776,6 +778,45 @@ class ResearchOrchestrationTest(unittest.TestCase):
             "event-name-discovery:test\n",
         )
         self.assertEqual(len(factory.event_name_discovery.calls), 1)
+
+    def test_cli_archives_default_portfolio_plan_and_leaves_custom_exports_on_disk(self):
+        bodies = {"plan.md": b"# Plan\n", "plan.json": b"{}", "plan.html": b"<h1>Plan</h1>"}
+
+        def factory(*, db_path, report_root):
+            root = Path(report_root)
+            root.mkdir()
+            for name, body in bodies.items():
+                (root / name).write_bytes(body)
+            payload = {"report_path": str(root / "plan.md"), "html_path": str(root / "plan.html")}
+            return SimpleNamespace(portfolio_plan=SimpleNamespace(run=lambda **kwargs: payload))
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            staging = str(root / "staging")
+            archive = ReportArchive(root / "research_reports.sqlite3")
+            with (
+                patch("src.research_orchestration.cli.DEFAULT_REPORT_STAGING", staging),
+                patch("src.research_visualization.report_archive.DEFAULT_REPORT_STAGING", staging),
+            ):
+                output = io.StringIO()
+                command = ["portfolio-plan", "--user-id", "user:test", "--db-path", str(root / "business.sqlite3")]
+                self.assertEqual(main(command, container_factory=factory, stdout=output), 0)
+                self.assertEqual(json.loads(output.getvalue())["report_ref"], "report:report/plan.md")
+                reports = archive.list_reports(category="reference")["reports"]
+                self.assertEqual([report["source_path"] for report in reports], ["report/plan.md"])
+                for name, body in bodies.items():
+                    self.assertEqual(archive.read(f"report:report/{name}")[1], body)
+
+                export = root / "export"
+                output = io.StringIO()
+                command = [
+                    "portfolio-plan", "--user-id", "user:test", "--db-path", str(export / "business.sqlite3"),
+                    "--report-root", str(export),
+                ]
+                self.assertEqual(main(command, container_factory=factory, stdout=output), 0)
+                self.assertNotIn("report_ref", json.loads(output.getvalue()))
+                self.assertEqual((export / "plan.md").read_bytes(), bodies["plan.md"])
+                self.assertFalse((export / "research_reports.sqlite3").exists())
 
     def test_cli_blocked_run_returns_two_without_report_path(self):
         factory = _FakeContainerFactory(

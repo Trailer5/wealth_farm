@@ -44,6 +44,7 @@
 ## E. 决策与验证节点
 
 15. 第二层立住的方向按 `mainline.md`（单标的）或 `playbooks/portfolio.md`（组合）回答是否、何时、多少：分批条件、仓位上限（损失预算 ÷（到价格退出线的距离 + 跳空余量），口径见 `position-guidance --help`；上限不是目标）、失效条件。“现在”执行的批次写成有截止日的执行窗口，窗口内节奏按 `playbooks/portfolio.md` G 节用 `entry-timing` 定。
+    - 任何买入、减持、清仓或改目标仓位的决策，写之前先跑 `market-pricing --symbol <代码> --benchmark <行业 ETF> [--peer] --fair-low/--fair-high`（读法见其 `--help`）：理性估值、市场信念支撑的定价、波动还是重新定价三层都写进决策依据。仓位分估值仓与信念仓：信念仓的退出与恢复用输出的 `signposts`，不用合理区间内的价格破位；`view_template` 用 `record-view` 入账。
 16. 入账：立住的推论与 Agent 的选股判断改写为可结算命题（`record-view`；事件先 `define-observable`），用 `debate --action resolve` 或 `debate --action link` 关联账本条目。
 17. 观察点：每个关键推论写观察点、触发条件和对应动作（`debate --action signpost`，refs 写 `obs:<id>` 或账本条目，有日期的写 `due_on`）；计划改变时用 `replaces` 取代旧观察点。
 18. `debate --action conclude` 写阶段结论与 `decisions`（重大事件必填，字段见 `debate --help`）；第一层的决策可以是行业或资产类别的买入、回避，第二层落到标的。`debate --action show` 的 `gaps` 为空或已在回答中说明。回答用户：两层各自被驳倒、修正、立住的观点，未参与的视角，机会与剪枝理由，决策，观察点表。

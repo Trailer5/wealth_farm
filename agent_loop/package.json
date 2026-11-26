@@ -1,0 +1,22 @@
+{
+  "name": "agent-loop",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Model-agnostic agent loop runtime with tool use, automatic permission policies, and pluggable model providers.",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "engines": {
+    "node": ">=22.6"
+  },
+  "scripts": {
+    "agent": "node --experimental-strip-types --disable-warning=ExperimentalWarning node/main.ts",
+    "test": "node --test --experimental-strip-types --disable-warning=ExperimentalWarning tests/*.test.ts",
+    "typecheck": "tsc -p tsconfig.json"
+  },
+  "devDependencies": {
+    "@types/node": "^20.19.9",
+    "typescript": "^5.9.3"
+  }
+}

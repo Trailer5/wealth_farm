@@ -170,6 +170,60 @@ confirmation_entry 是“等价格确认再买”相对立即买的价格差（�
 口径：docs/modules/6-编排/研究编排模块.md「入场时机」。
 """
 
+_MARKET_PRICING = """\
+制定或修改一笔买卖、仓位计划前的市场定价诊断：理性估值 → 市场信念支撑的定价 → 这段波动是短期噪音还是重新定价。
+  --symbol <代码> [--market us|hk] --benchmark <同市场行业 ETF，如 AMD 用 SMH；默认 QQQ / 510300 / 02800>
+  [--peer <最近的竞争对手，如 NVDA>] [--fair-low <元> --fair-high <元> | --fair-growth 0.20,0.25]
+  [--no-valuation] [--end-date]。取约 660 个自然日的日线；美股与 A 股普通公司顺带跑估值模型。
+  截止日当天还没收盘时 --end-date 写上一个交易日。
+三层：
+  valuation：现价隐含的增速（implied_growth）、各增速下每股价值（value_by_growth）；fair_range 是你给的合理区间，
+    position=above|inside|below，premium_to_high 是高出上沿多少。合理区间来自研究，不由本命令给出。
+  belief：市场在为多少增长付钱、这个价位撑了多久。implied_growth_path 给近一年低点、高点、200 日均线与现价的
+    隐含增速（用当前股本与基数，反映价格变化对应的预期变化）；zone 是现价 ±10%，share_of_year 是近 250 日
+    收盘在区间下、内、上的比例，zone_first_reached 与 share_held_since 说明这个价位是新共识还是长期共识。
+  move：自近 120 日高点以来的总回报回撤、基准同期涨跌、β（高点前 120 日）、residual_since_peak（按 β 扣除基准后的
+    超额：接近 0 是跟着板块跌，明显为负是个股自己的问题）、shocks（基准大涨大跌日个股的扣除后表现：
+    大跌跟跌、大涨不跟是信念在退）、structure（摆动高低点是否逐次降低）、levels（50/200 日均线与连续天数）、
+    peer（与对手的比值；比值高点若来自对手自身利空，那段高点不是信念锚）、watch（早期预警）。
+state.code：no_material_decline（回撤 <10%）/ idiosyncratic_repricing（超额 ≤ −15% 且 200 日线下满 10 日或反弹持续
+  跑输）/ sector_repricing（基准高点逐次降低且在 50 日线下，个股未被单独下调）/ pullback_in_trend（200 日线上、超额
+  > −10%、板块未转弱）/ undetermined。reading 是该状态对计划的含义。
+signposts：repricing_confirm 与 volatility_confirm 各项给出 condition、当前值 current、是否已成立 met 与价位 level。
+  写进执行计划时把价位条件登记为条件节点（之后用 prices --state 的 ma_50/ma_200、收盘核对），超额与反弹类条件在复评时重跑本命令。
+plan_reading：仓位分估值仓与信念仓——高于合理区间的部分按估值减，保留的信念仓只按 repricing_confirm 退出、按
+  volatility_confirm 恢复上限；价格跌进合理区间是回补观察位而不是卖出理由。
+view_template：该状态隐含的系统观点（record-view 的 JSON 骨架）；入账后诊断会被结算，阈值对不对靠结算检验。
+  no_material_decline / undetermined 没有模板。
+gaps 必须写进回答：没有一致预期、期权与做空数据，信念层是从价格间接推断的。阈值是诊断规则，不是已验证的策略。
+口径：docs/modules/6-编排/研究编排模块.md「市场定价诊断」。
+"""
+
+_POLITICAL_TRADES = """\
+跟踪公开报道的政要及亲近人士（总统与家族、内阁成员、国会议员）的交易与持仓，按标的汇总成信号。
+  --action people                跟踪名单（默认 6 组 + 自行登记）；track --json 登记或修改一人：
+                                 {"person_id": "vance", "name": "JD Vance", "name_zh": "万斯", "role": "副总统",
+                                  "watch_queries": ["en:Vance stock disclosure", "zh:万斯 持股"]}
+  --action scan [--since] [--person trump,pelosi]  按每人的检索词查新闻（默认近 14 天）；items[].recorded 表示已被记录引用，
+                                 unrecorded_item_ids 是还没读、没记的条目。检索结果不是事实：用 intel --read-items 读正文。
+  --action record --json <path>  一篇报道里的每笔交易或持仓记一条（只追加；写错时新记一条并用 supersedes 指向旧 report_id）：
+    {"person_id": "trump", "actor": "实际账户人（可省，如 Paul Pelosi、某议员）", "kind": "trade|holding",
+     "ticker": "NVDA", "asset_name": "英伟达", "direction": "buy|sell|hold", "amount_low": "500001", "amount_high": "1000000",
+     "trade_date": "交易日（持仓写截止日）", "disclosed_on": "申报日", "reported_on": "报道日",
+     "evidence_refs": ["intel:<id>"], "note": "原文要点：金额区间、谁的账户、是否指数化管理、是否对冲"}
+    holding 的 direction 写 hold；金额是美元、只写报道给出的区间（“最高 100 万”只填 amount_high）；trade_date 与 disclosed_on
+    只写报道给出的（没有就省略并在 note 里说明，不推算），都不晚于 reported_on；reported_on 不早于最早的证据。同一内容只存一次。
+  --action reports [--person] [--ticker] [--since]  已记录的当前报告（被更正的不列出）。
+  --action signals [--tickers AMD,NVDA] [--window-days 120] [--as-of-date]
+    按标的：buyers/sellers/holders、金额区间中点合计、median_lag_days（报道日距交易日）、signal：
+    cluster_buy / cluster_sell（至少两人同向、无人反向）、mixed、single_buy / single_sell、holding_disclosed；
+    --tickers 写用户持有或计划买卖的代码，watched=true 的排在前面。
+读法：披露滞后数周、金额只有区间，信号说明政策方向、利益绑定与谁可能提前知道政策，不做短线择时；
+对已持有标的的 cluster_sell/mixed 触发复核它依赖的政治节点；cluster_buy 与待决政策同向时作为辩论或观察点的证据。
+“跟随政要交易有超额”本身是待检验的判断：用 record-view 入账价格观点（相对 QQQ），由结算检验。
+口径：docs/modules/2-世界状态/事件情报与观测模块.md「政要交易跟踪」。
+"""
+
 _INDUSTRY = """\
 申万 2021 分类。不带参数列一级行业（--level 2|3、--parent <代码> 看下级）；--symbol <股票代码> 给出
 一、二、三级行业、各级行业指数的 asset_id 和默认同行（同一三级行业，不足 5 个时用二级）；
@@ -697,8 +751,8 @@ source_conflict_count 非零时引用单日前先核对。指数没有总回报�
 港股加 --market hk（代码如 00700，不足 5 位自动补零）：港元计价，香港 16:30 后才算当天可得，只有新浪一个来源。
 --state：核对执行计划里的价格条件（“收盘高于前 20 日最高收盘”“站上 60 日均价”“60 日新低”“五日跌幅”）。
   result.state 给最后一个交易日的 close、prior_high_20/60（不含当天的前 N 日最高收盘）与 above_prior_high_N、
-  ma_20/60 与 above_ma_N（含当天）、range_60 与 at_low_60/at_high_60、change_5/20（总回报涨跌）；窗口不够的列在
-  missing。--start-date 至少比截止日早 100 个自然日。水平用实际收盘价（计划里的价位就是成交价），区间内除息
+  ma_20/50/60/200 与 above_ma_N（含当天）、range_60 与 at_low_60/at_high_60、change_5/20（总回报涨跌）；窗口不够的列在
+  missing。--start-date 至少比截止日早 100 个自然日（要 ma_200 时早 300 个自然日）。水平用实际收盘价（计划里的价位就是成交价），区间内除息
   会让均线略有偏差。先看 state.date 是不是截止日前最后一个交易日，再判断条件；判断结论用 task-resolve 记录。
   全 A 新高新低家数不在这里，用 market-archive 的宽度维度。
   截止日当天还没收盘时，--end-date 写上一个交易日，否则远程源可能全部失败；已缓存的区间可加 --no-remote。
@@ -858,6 +912,8 @@ EPILOGS: dict[str, str] = {
     "macro": _MACRO,
     "analog": _ANALOG,
     "entry-timing": _ENTRY_TIMING,
+    "market-pricing": _MARKET_PRICING,
+    "political-trades": _POLITICAL_TRADES,
     "industry": _INDUSTRY,
     "cross-section": _CROSS_SECTION,
     "valuation-position": _VALUATION_POSITION,

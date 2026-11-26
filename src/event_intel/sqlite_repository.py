@@ -86,6 +86,27 @@ class SQLiteEventIntelRepository:
                 BEGIN
                     SELECT RAISE(ABORT, 'observations are append-only');
                 END;
+
+                CREATE TABLE IF NOT EXISTS political_tracked_people (
+                    person_id TEXT PRIMARY KEY,
+                    payload_json TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS political_trade_reports (
+                    report_id TEXT PRIMARY KEY,
+                    person_id TEXT NOT NULL,
+                    ticker TEXT NOT NULL,
+                    reported_on TEXT NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    recorded_at TEXT NOT NULL
+                );
+
+                CREATE TRIGGER IF NOT EXISTS prevent_political_trade_reports_update
+                BEFORE UPDATE ON political_trade_reports
+                BEGIN
+                    SELECT RAISE(ABORT, 'trade reports are append-only');
+                END;
                 """
             )
 
@@ -257,6 +278,46 @@ class SQLiteEventIntelRepository:
         with self._connect() as conn:
             row = conn.execute("SELECT * FROM intel_pages WHERE url = ?", (url,)).fetchone()
         return dict(row) if row else None
+
+    def save_tracked_person(self, payload: dict[str, Any], updated_at: str) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO political_tracked_people (person_id, payload_json, updated_at) VALUES (?, ?, ?)",
+                (payload["person_id"], json.dumps(payload, ensure_ascii=False, sort_keys=True), updated_at),
+            )
+
+    def list_tracked_people(self) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute("SELECT payload_json FROM political_tracked_people ORDER BY person_id").fetchall()
+        return [json.loads(row["payload_json"]) for row in rows]
+
+    def append_trade_report(self, report_id: str, payload: dict[str, Any]) -> bool:
+        """Same content (ignoring recorded_at) is stored once."""
+
+        with self._connect() as conn:
+            cursor = conn.execute(
+                """
+                INSERT OR IGNORE INTO political_trade_reports (
+                    report_id, person_id, ticker, reported_on, payload_json, recorded_at
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    report_id,
+                    payload["person_id"],
+                    payload["ticker"],
+                    payload["reported_on"],
+                    json.dumps(payload, ensure_ascii=False, sort_keys=True),
+                    payload["recorded_at"],
+                ),
+            )
+            return cursor.rowcount > 0
+
+    def list_trade_reports(self) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT payload_json FROM political_trade_reports ORDER BY reported_on, report_id"
+            ).fetchall()
+        return [json.loads(row["payload_json"]) for row in rows]
 
     @contextmanager
     def _connect(self) -> Iterator[sqlite3.Connection]:

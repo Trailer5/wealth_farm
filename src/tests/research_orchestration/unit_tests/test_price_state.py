@@ -23,7 +23,7 @@ class PriceStateTest(unittest.TestCase):
         self.assertTrue(state["above_ma_60"])
         self.assertEqual(state["range_60"], {"low": 9.0, "high": 10.5})
         self.assertTrue(state["at_high_60"])
-        self.assertEqual(state["missing"], ["prior_high_60"])
+        self.assertEqual(state["missing"], ["prior_high_60", "ma_200"])
 
     def test_changes_use_total_return_levels_and_lows_use_traded_prices(self):
         closes = [10.0] * 55 + [9.8, 9.6, 9.4, 9.2, 9.0, 8.9]

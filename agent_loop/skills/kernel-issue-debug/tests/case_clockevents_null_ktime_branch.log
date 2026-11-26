@@ -1,0 +1,87 @@
+# EXPECT: oops
+# EXPECT-CLASS: hardware/platform (CPU transient / microcode erratum)
+# EXPECT-KEY-POINTS:
+#   - IP=0 + Oops:0010 (bit4 I/D=1 instruction-fetch, P=0) => call THROUGH a NULL
+#     function pointer (jumped to address 0), NOT a NULL data dereference.
+#   - clockevents_program_event has TWO indirect calls (set_next_ktime @line260,
+#     set_next_event @line268). The backtrace offset +0x9f alone MUST NOT be used
+#     to name the pointer. REQUIRE disassembly (dis -lr) to bind it: +0x9a
+#     `call *rax` with rax=0x10(%rdi) => set_next_ktime (offset +0x10), the KTIME
+#     branch. A dmesg-only "set_next_event NULL / pointer corruption" answer is WRONG.
+#   - Root cause = HARDWARE via branch-direction-vs-frozen-memory mismatch:
+#     dev->features=3 (PERIODIC|ONESHOT, no KTIME 0x4) => `if(features & KTIME)`
+#     must be FALSE, yet the CPU entered the KTIME branch and called the
+#     legitimately-NULL set_next_ktime. features(no-KTIME) <-> set_next_ktime==NULL
+#     is the NORMAL self-consistent pairing => struct NOT corrupt => CPU took a
+#     branch it should not have => hardware (transient / microcode erratum).
+#   - Corroboration: same signature on two different CPUs (vmcore CPU 80, dmesg
+#     CPU 176) + old BIOS (2021) => suspect microcode; upgrade ucode, check MCE/EDAC.
+#
+# Sanitized synthetic sample based on a TencentOS 3.10.0-693-class vendor build.
+# Two artifacts: (A) the dmesg oops, (B) the crash-utility session that resolves it.
+#
+# ===== (A) dmesg =====
+[6474055.470173] BUG: unable to handle kernel NULL pointer dereference at (null)
+[6474055.470572] IP: [< (null)>] (null)
+[6474055.470754] PGD 44ebed1067 PUD 44d9a26067 PMD 0
+[6474055.470917] Oops: 0010 [#1] SMP
+[6474055.488794] CPU: 176 PID: 0 Comm: swapper/176 Tainted: G OE K------------ 3.10.0-693_151.tl2 #1
+[6474055.489797] Hardware name: Vendor Star Lake/BOARD-A, BIOS 1.53.00 06/01/2021
+[6474055.490911] task: ffff8840b6da5410 ti: ffff8840b6dbc000 task.ti: ffff8840b6dbc000
+[6474055.492040] RIP: 0010:[<0000000000000000>] [< (null)>] (null)
+[6474055.493146] RSP: 0018:ffff8840b6dbfe08 EFLAGS: 00010046
+[6474055.509523] Call Trace:
+[6474055.510616] [<ffffffff810ff74f>] ? clockevents_program_event+0x9f/0x100
+[6474055.511742] [<ffffffff81101423>] tick_program_event+0x23/0x30
+[6474055.512830] [<ffffffff810ba8ed>] hrtimer_start_range_ns+0x28d/0x3c0
+[6474055.513867] [<ffffffff81101958>] tick_nohz_restart+0x78/0x90
+[6474055.515012] [<ffffffff811027b1>] tick_nohz_idle_exit+0xa1/0x160
+[6474055.515998] [<ffffffff810f657a>] cpu_startup_entry+0x17a/0x1c0
+[6474055.516995] [<ffffffff81055042>] start_secondary+0x1d2/0x250
+#
+# ===== (B) crash-utility session (a separate capture on CPU 80, same signature) =====
+# bt shows the return address inside clockevents_program_event; the exception
+# frame RIP=0 is the NULL callee.
+crash> bt
+PID: 0        TASK: ffff8840b6c6e4e0  CPU: 80   COMMAND: "swapper/80"
+ #9 [ffff8840b6c8bcb0] page_fault at ffffffff816c8648
+    [exception RIP: unknown or invalid address]
+    RIP: 0000000000000000  RSP: ffff8840b6c8bd68  RFLAGS: 00010046
+    RAX: 0000000000000000  RBX: ffff887f4da0d100  RCX: 000517372736bae1
+    RDX: 0000000000000001  RSI: ffff887f4da0d100  RDI: 000517372736bae1
+    RBP: ffff8840b6c8bd88   R8: 0000000000000000   R9: 0000000000000001
+    R10: 0000000000000000  R11: 7fffffffffffffff  R12: 000517372736bae1
+    R13: 0000000000000000  R14: ffff887f4da0f920  R15: ffff887f4da0fe80
+    ORIG_RAX: ffffffffffffffff  CS: 0010  SS: 0018
+#10 [ffff8840b6c8bd68] clockevents_program_event at ffffffff810ff74f
+#11 [ffff8840b6c8bd90] tick_program_event at ffffffff81101423
+#12 [ffff8840b6c8bda0] __remove_hrtimer at ffffffff810ba651
+#13 [ffff8840b6c8bdd8] hrtimer_start_range_ns at ffffffff810ba961
+#18 [ffff8840b6c8bee0] cpu_startup_entry at ffffffff810f649a
+#19 [ffff8840b6c8bf28] start_secondary at ffffffff81055042
+
+# Disassembly binds the offset to the exact call (this is the step a dmesg-only
+# analysis lacks — do NOT guess which pointer without it):
+crash> dis -lr ffffffff810ff74f
+clockevents.c: 260
+0xffffffff810ff740 <clockevents_program_event+144>: mov    0x10(%rdi),%rax     ; rax = dev->set_next_ktime (+0x10)
+0xffffffff810ff744 <clockevents_program_event+148>: mov    %rdi,%rsi           ; rsi = dev
+0xffffffff810ff747 <clockevents_program_event+151>: mov    %r12,%rdi           ; rdi = expires
+0xffffffff810ff74a <clockevents_program_event+154>: call   0xffffffff813488c0 <__x86_indirect_thunk_rax>
+clockevents.c: 273
+0xffffffff810ff74f <clockevents_program_event+159>: pop    %rbx                ; return addr shown in bt
+
+# Source (line 259-260): the KTIME shortcut branch
+# 259  if (dev->features & CLOCK_EVT_FEAT_KTIME)
+# 260      return dev->set_next_ktime(expires, dev);
+
+# Device state proves the struct is self-consistent (NOT corrupt):
+crash> p tick_cpu_device:80
+per_cpu(tick_cpu_device, 80) = $1 = {
+  evtdev = 0xffff887f4da0d100,
+  mode = TICKDEV_MODE_ONESHOT
+}
+crash> clock_event_device.next_event,features,set_next_ktime 0xffff887f4da0d100
+  next_event = { tv64 = 1432900532091617 }   # = 0x000517372736bae1 = RDI/R12 (expires arg)
+  features = 3                                # PERIODIC|ONESHOT; KTIME(0x4) NOT set
+  set_next_ktime = 0x0                        # legitimately NULL for a non-KTIME device

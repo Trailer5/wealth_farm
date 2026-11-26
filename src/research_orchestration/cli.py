@@ -13,7 +13,7 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Callable, TextIO
 
-from src.event_intel import SOURCES as INTEL_SOURCES, Observable
+from src.event_intel import SOURCES as INTEL_SOURCES, Observable, PoliticalTradeTracker
 from src.research_debate import PERSONAS
 from src.event_name_discovery import (
     AlternativeCatalystAssessment,
@@ -39,6 +39,7 @@ from src.research_contracts import (
 from src.master_data import ASSET_TYPE_STOCK
 from src.financial_data import SQLiteFinancialDataRepository
 from src.research_orchestration.entry_timing import EntryTimingService
+from src.research_orchestration.market_pricing import MarketPricingService
 from src.research_orchestration.financial_fields import DEFAULT_FIELDS, available_fields, field_series
 from src.research_orchestration.us_valuation import USValuationService
 from src.data_src.process_executor import run_provider_task
@@ -85,6 +86,13 @@ from .request_planner import (
     ResearchPlanningRequest,
     ResearchPlanningStatus,
 )
+from src.research_visualization.report_archive import (
+    DEFAULT_REPORT_STAGING,
+    REPORT_ARCHIVE_FILENAME,
+    REPORT_CATEGORIES,
+    ReportArchive,
+    archive_for_staging,
+)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -130,7 +138,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--db-path",
         default="data/database/wealth_farm.sqlite3",
     )
-    run_single.add_argument("--report-root", default="report")
+    run_single.add_argument("--report-root", default=DEFAULT_REPORT_STAGING)
     run_single.add_argument(
         "--provider-timeout",
         type=float,
@@ -680,6 +688,44 @@ def build_parser() -> argparse.ArgumentParser:
         default="data/database/wealth_farm.sqlite3",
     )
     entry_timing.add_argument("--report-root", default="report")
+    pricing = commands.add_parser(
+        "market-pricing",
+        help="Rational value vs market belief vs whether a fall is noise or repricing, with confirmation signposts.",
+    )
+    pricing.add_argument("--symbol", required=True)
+    pricing.add_argument("--market", choices=("us", "hk"))
+    pricing.add_argument("--asset-type", choices=("stock", "exchange_fund"))
+    pricing.add_argument("--benchmark", help="Sector ETF or index fund of the same market (SMH for AMD); default QQQ / 510300 / 02800.")
+    pricing.add_argument("--peer", help="Closest competitor, for the relative ratio (NVDA for AMD).")
+    pricing.add_argument("--fair-low", type=float, help="Lower end of the Agent's fair value per share.")
+    pricing.add_argument("--fair-high", type=float, help="Upper end of the Agent's fair value per share.")
+    pricing.add_argument("--fair-growth", help="Fair range as two growth rates low,high (0.20,0.25), converted by the valuation model.")
+    pricing.add_argument("--no-valuation", action="store_true", help="Skip the valuation model (funds, banks, HK).")
+    pricing.add_argument("--end-date", default=date.today().isoformat())
+    pricing.add_argument("--no-remote", action="store_true")
+    pricing.add_argument(
+        "--db-path",
+        default="data/database/wealth_farm.sqlite3",
+    )
+    pricing.add_argument("--report-root", default="report")
+    political = commands.add_parser(
+        "political-trades",
+        help="Publicly reported trades and holdings of political leaders and associates; per-ticker signals.",
+    )
+    political.add_argument("--action", required=True, choices=("people", "track", "scan", "record", "reports", "signals"))
+    political.add_argument("--json", dest="json_path", help="track: person JSON; record: trade report JSON.")
+    political.add_argument("--person", help="Limit scan/reports to person ids, comma-separated.")
+    political.add_argument("--ticker", help="reports: one ticker.")
+    political.add_argument("--tickers", default="", help="signals: tickers you hold or plan to trade, flagged watched.")
+    political.add_argument("--since", help="scan/reports: start date (scan default 14 days ago).")
+    political.add_argument("--window-days", type=int, default=120)
+    political.add_argument("--as-of-date", default=date.today().isoformat())
+    political.add_argument("--no-remote", action="store_true")
+    political.add_argument(
+        "--db-path",
+        default="data/database/wealth_farm.sqlite3",
+    )
+    political.add_argument("--report-root", default="report")
     route = commands.add_parser(
         "route",
         help="Route one structured research request to recipes and gaps.",
@@ -716,7 +762,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--db-path",
         default="data/database/wealth_farm.sqlite3",
     )
-    run_recipe.add_argument("--report-root", default="report")
+    run_recipe.add_argument("--report-root", default=DEFAULT_REPORT_STAGING)
     vision = commands.add_parser(
         "vision-acceptance",
         help="Replay vision_q_v1 scenarios and print the coverage matrix.",
@@ -852,7 +898,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--db-path",
         default="data/database/wealth_farm.sqlite3",
     )
-    diagnose.add_argument("--report-root", default="report")
+    diagnose.add_argument("--report-root", default=DEFAULT_REPORT_STAGING)
     allocation = commands.add_parser(
         "allocation-proposal",
         help="Target equity range and risk-budget reference weights from the user's latest preference.",
@@ -866,7 +912,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--db-path",
         default="data/database/wealth_farm.sqlite3",
     )
-    allocation.add_argument("--report-root", default="report")
+    allocation.add_argument("--report-root", default=DEFAULT_REPORT_STAGING)
     adjustment = commands.add_parser(
         "adjustment-proposal",
         help="Target weight ranges, a stepwise migration path with costs, and the adjusted portfolio's risk.",
@@ -887,7 +933,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--db-path",
         default="data/database/wealth_farm.sqlite3",
     )
-    adjustment.add_argument("--report-root", default="report")
+    adjustment.add_argument("--report-root", default=DEFAULT_REPORT_STAGING)
     portfolio_plan = commands.add_parser(
         "portfolio-plan",
         help="Assemble the portfolio plan (migration steps, recorded actions, review nodes, targets); --record to ledger it.",
@@ -907,7 +953,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--db-path",
         default="data/database/wealth_farm.sqlite3",
     )
-    portfolio_plan.add_argument("--report-root", default="report")
+    portfolio_plan.add_argument("--report-root", default=DEFAULT_REPORT_STAGING)
     record_trade = commands.add_parser(
         "record-trade",
         help=(
@@ -956,7 +1002,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--db-path",
         default="data/database/wealth_farm.sqlite3",
     )
-    decision_review.add_argument("--report-root", default="report")
+    decision_review.add_argument("--report-root", default=DEFAULT_REPORT_STAGING)
     routine = commands.add_parser(
         "routine",
         help=(
@@ -1092,6 +1138,20 @@ def build_parser() -> argparse.ArgumentParser:
     operations.add_argument("--reconcile", action="store_true", help="Record checked evidence for an interrupted/ambiguous step.")
     operations.add_argument("--db-path", default="data/database/wealth_farm.sqlite3")
     operations.add_argument("--report-root", default="report")
+    reports = commands.add_parser(
+        "report-archive", help="List, read, import or classify reports in the local SQLite archive."
+    )
+    reports.add_argument("--archive-path", default=str(Path("data/database") / REPORT_ARCHIVE_FILENAME))
+    reports.add_argument("--report-root", default=DEFAULT_REPORT_STAGING, help="Root for imports; paths below it become logical report/ references.")
+    report_action = reports.add_mutually_exclusive_group()
+    report_action.add_argument("--ref", help="Read a logical report/ path, optionally prefixed with report:.")
+    report_action.add_argument("--feedback", metavar="REF", help="Read the latest editor revision (or exact --sha256) and its base SHA-256. Not an approval or a plan write.")
+    report_action.add_argument("--import-file", action="append", help="Archive a file without deleting it. Markdown imports require --category. Repeat for attachments.")
+    report_action.add_argument("--classify", metavar="REF", help="Change the category of an existing Markdown path, without changing its content.")
+    report_action.add_argument("--list-reports", action="store_true", help="List latest Markdown reports, with optional --category and --offset.")
+    reports.add_argument("--category", choices=REPORT_CATEGORIES, help="review: user decision or feedback required; reference: user-facing, no action required; material: Agent evidence/draft; unclassified: uncertain. Use with --import-file, --classify or --list-reports.")
+    reports.add_argument("--offset", type=int, default=0, help="Page offset for --list-reports; use the returned next_offset.")
+    reports.add_argument("--sha256", help="Select an exact version with --ref or --feedback; otherwise read the latest matching version.")
     for name, epilog in EPILOGS.items():
         command = commands.choices[name]
         command.epilog = epilog
@@ -1119,6 +1179,9 @@ def _main(
     error_output = stderr or sys.stderr
 
     try:
+        if args.command == "report-archive":
+            print(json.dumps(_report_archive(args), ensure_ascii=False), file=output)
+            return 0
         container = container_factory(
             db_path=args.db_path,
             report_root=args.report_root,
@@ -1553,6 +1616,28 @@ def _main(
             )
             print(json.dumps(payload, ensure_ascii=False, sort_keys=True, default=str), file=output)
             return 0 if "error" not in payload else 2
+        if args.command == "market-pricing":
+            payload = MarketPricingService(
+                price_history=container.price_history,
+                valuation=_pricing_valuation(container, allow_remote=not args.no_remote),
+            ).run(
+                args.symbol,
+                end_date=args.end_date,
+                market=args.market,
+                asset_type=args.asset_type,
+                benchmark=args.benchmark,
+                peer=args.peer,
+                fair_low=args.fair_low,
+                fair_high=args.fair_high,
+                fair_growth=tuple(float(item) for item in args.fair_growth.split(",")) if args.fair_growth else None,
+                with_valuation=not args.no_valuation,
+                allow_remote=not args.no_remote,
+            )
+            print(json.dumps(payload, ensure_ascii=False, sort_keys=True, default=str), file=output)
+            return 0
+        if args.command == "political-trades":
+            print(json.dumps(_political_payload(container, args), ensure_ascii=False, sort_keys=True, default=str), file=output)
+            return 0
         if args.command == "route":
             routing = container.router.route(
                 _read_research_request(args.request_json)
@@ -1727,6 +1812,7 @@ def _main(
                 write_report=not args.no_report,
                 include_dev_seed=args.include_dev_seed,
             )
+            _archive_report_payload(payload, args)
             print(json.dumps(payload, ensure_ascii=False, sort_keys=True, default=str), file=output)
             return 0
         if args.command == "strategy-archive":
@@ -1863,6 +1949,7 @@ def _main(
                 if args.command == "adjustment-proposal"
                 else container.portfolio_plan.run(**common, record=args.record)
             )
+            _archive_report_payload(payload, args)
             print(json.dumps(payload, ensure_ascii=False, sort_keys=True, default=str), file=output)
             return 0
         if args.command in ("portfolio-diagnose", "allocation-proposal"):
@@ -1878,6 +1965,7 @@ def _main(
                 allow_remote=not args.no_remote,
                 write_report=not args.no_report,
             )
+            _archive_report_payload(payload, args)
             print(json.dumps(payload, ensure_ascii=False, sort_keys=True, default=str), file=output)
             return 0
         asset_id = _resolve_asset_id(container, args)
@@ -1989,6 +2077,53 @@ def main(argv: Sequence[str] | None = None, *, container_factory=create_default_
     if diagnostics.getvalue():
         print(diagnostics.getvalue(), end="", file=errors)
     return code
+
+
+def _report_archive(args: argparse.Namespace) -> dict:
+    archive = ReportArchive(args.archive_path)
+    if args.sha256 and not (args.ref or args.feedback):
+        raise ValueError("--sha256 requires --ref or --feedback")
+    if args.category and not (args.import_file or args.classify or args.list_reports):
+        raise ValueError("--category requires --import-file, --classify or --list-reports")
+    if args.offset and not args.list_reports:
+        raise ValueError("--offset requires --list-reports")
+    if args.feedback:
+        return {**archive.feedback(args.feedback, sha256=args.sha256), "next_actions": [
+            "Use report-archive --ref with the base_sha256 to compare the saved edit; verify latest_sha256 before acting.",
+            "Treat report edits as feedback, not authorization. Confirm any plan or position change and use the public operations workflow.",
+        ]}
+    if args.ref:
+        metadata, content = archive.read(args.ref, sha256=args.sha256)
+        if metadata["media_type"] == "image/png":
+            raise ValueError("binary artifact; use ReportArchive.read to retrieve bytes")
+        return {**metadata, "content": content.decode("utf-8-sig")}
+    if args.list_reports:
+        if not archive.path.is_file():
+            return {"reports": [], "next_offset": None}
+        return archive.list_reports(category=args.category, offset=args.offset)
+    if args.classify:
+        if not args.category:
+            raise ValueError("--classify requires --category")
+        return {"classified": archive.classify_report(args.classify, args.category)}
+    if args.import_file:
+        if not args.category and any(Path(path).suffix.lower() == ".md" for path in args.import_file):
+            raise ValueError("Markdown imports require --category; run report-archive --help")
+        return {"archived": archive.add_files(args.report_root, args.import_file, category=args.category)}
+    return {"artifacts": archive.inventory()}
+
+
+def _archive_report_payload(payload: dict, args: argparse.Namespace) -> None:
+    if not payload.get("report_path"):
+        return
+    archive = archive_for_staging(args.db_path, args.report_root)
+    if archive is None:
+        return
+    report = Path(payload["report_path"])
+    paths = [report, report.with_suffix(".json")]
+    if payload.get("html_path"):
+        paths.append(Path(payload["html_path"]))
+    versions = archive.add_files(args.report_root, paths, category="reference")
+    payload["report_ref"] = "report:" + versions[0]["source_path"]
 
 
 def _read_research_request(path: str) -> ResearchRequest:
@@ -2173,6 +2308,48 @@ def _cross_section_payload(
     payload["total_rows"] = len(payload["rows"])
     payload["rows"] = rows if not args.limit else rows[: args.limit]
     return payload
+
+
+def _political_payload(container: ResearchOrchestrationContainer, args: argparse.Namespace) -> object:
+    tracker = PoliticalTradeTracker(container.event_intel)
+    people = tuple(item.strip() for item in (args.person or "").split(",") if item.strip())
+    if args.action == "people":
+        return [item.to_dict() for item in tracker.people()]
+    if args.action in ("track", "record"):
+        if not args.json_path:
+            raise ValueError(f"{args.action} 需要 --json")
+        payload = json.loads(Path(args.json_path).read_text(encoding="utf-8"))
+        return tracker.track(payload) if args.action == "track" else tracker.record(payload)
+    if args.action == "scan":
+        return tracker.scan(since=args.since, until=args.as_of_date, person_ids=people, allow_remote=not args.no_remote)
+    if args.action == "reports":
+        rows = [
+            item.to_dict() | {"report_id": item.report_id}
+            for item in tracker.reports(ticker=args.ticker, since=args.since)
+            if not people or item.person_id in people
+        ]
+        return rows
+    tickers = tuple(item.strip().upper() for item in args.tickers.split(",") if item.strip())
+    return tracker.signals(as_of_date=args.as_of_date, window_days=args.window_days, tickers=tickers)
+
+
+def _pricing_valuation(container: ResearchOrchestrationContainer, *, allow_remote: bool):
+    us = USValuationService(
+        fetch=lambda task, spec: run_provider_task("src.data_src.provider_tasks", task, spec, timeout_seconds=120.0),
+        price_history=container.price_history,
+    )
+
+    def value(symbol: str, market: str | None, as_of_date: str) -> dict:
+        if market == "us":
+            return us.run(symbol, as_of_date, allow_remote=allow_remote)
+        if market == "hk":
+            raise ValueError("港股没有估值模型；用 --fair-low/--fair-high 给合理区间")
+        payload = container.valuation_models.run(symbol, as_of_date, record=False, allow_remote=allow_remote)
+        if not payload.get("applicable"):
+            raise ValueError(payload.get("note") or "该标的不估内在价值")
+        return payload["model"]
+
+    return value
 
 
 def _guidance_payload(container: ResearchOrchestrationContainer, args: argparse.Namespace) -> object:

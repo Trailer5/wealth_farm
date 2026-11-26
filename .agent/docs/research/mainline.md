@@ -18,6 +18,7 @@
 7. 每一轮：为开放问题建 `ResearchQueryPlan` → `container.queries.execute(...)` → 记一轮（结构化发现、证据、假设影响、下一问题）。
 8. 只在范围、目标、约束或用户选择会改变结论时问用户（`user_context_questions.md`）。
 9. 三轨问题闭环后先在内存里装配三轨看 `assembly_gaps`，无误再 `mark_ready`。
+   - 装配何时与多少之前跑 `market-pricing --symbol <代码> --benchmark <行业 ETF> --fair-low <元> --fair-high <元>`（合理区间取自本次研究）：买入、加仓、减持的时点与数量按其 `plan_reading` 拆成估值仓与信念仓，信念仓的条件用 `signposts`；`gaps` 写进局限。
 
 ## 三、装配与发布
 

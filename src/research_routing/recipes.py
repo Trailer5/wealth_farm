@@ -1037,6 +1037,15 @@ def _single_asset_steps(*, holding: bool) -> tuple[RecipeStep, ...]:
             decision_lane=DecisionLane.SUITABILITY,
         ),
         RecipeStep(
+            "market_pricing",
+            "市场定价诊断：理性估值与合理区间的距离、市场信念支撑的价位与持续时间、下跌是板块重新定价、个股重新定价"
+            "还是趋势内回调；仓位分估值仓与信念仓，信念仓按确认条件进出（美股与 A 股普通公司带估值层）",
+            "T2",
+            A,
+            produces=("action",) if holding else ("priced_expectations", "decision_lanes"),
+            entry="cli market-pricing --symbol <代码> --benchmark <行业 ETF> [--peer] [--fair-low --fair-high]",
+        ),
+        RecipeStep(
             "timing",
             "时点计划",
             "R2",

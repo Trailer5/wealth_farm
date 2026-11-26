@@ -51,6 +51,7 @@ from src.research_orchestration.final_decision_models import (
     final_decision_report_id,
 )
 from src.research_visualization import ReportArtifactService
+from src.research_visualization.report_archive import ReportArchive
 from src.research_contracts import (
     DecisionIntent,
     DecisionLane,
@@ -748,8 +749,9 @@ class FinalDecisionReportTests(unittest.TestCase):
                 newline="\n",
             )
             attestations = []
+            archive = ReportArchive(report_root / "reports.sqlite3")
             service = FinalDecisionReportService(
-                publisher=ReportArtifactService(report_root),
+                publisher=ReportArtifactService(report_root, archive=archive),
                 publication_recorder=SimpleNamespace(
                     record_final_publication=attestations.append
                 ),
@@ -763,6 +765,8 @@ class FinalDecisionReportTests(unittest.TestCase):
             self.assertTrue(result.report_path.is_file())
             self.assertIn("完整决策报告", result.report_path.name)
             self.assertNotIn("基础研究包", result.report_path.name)
+            reports = archive.list_reports(category="review")["reports"]
+            self.assertEqual([report["source_path"] for report in reports], [f"report/{result.report_path.name}"])
             self.assertEqual(len(attestations), 1)
             self.assertEqual(
                 attestations[0].report_id,

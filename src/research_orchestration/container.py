@@ -16,7 +16,7 @@ from src.data_access import DataAccessService, SQLiteDataAccessRepository
 from src.data_quality import DataQualityService, SQLiteDataQualityRepository
 from src.data_src.service import DataFetchService
 from src.data_store import SQLiteDataStore
-from src.event_intel import EventIntelService, SQLiteEventIntelRepository
+from src.event_intel import EventIntelService, PoliticalTradeTracker, SQLiteEventIntelRepository
 from src.research_debate import DebateService, SQLiteDebateRepository
 from src.event_knowledge import EventKnowledgeService, SQLiteEventRepository
 from src.event_name_discovery import (
@@ -81,6 +81,7 @@ from src.research_state import (
     SQLiteResearchStateRepository,
 )
 from src.research_visualization import ChartRenderer, ReportArtifactService
+from src.research_visualization.report_archive import DEFAULT_REPORT_STAGING, archive_for_staging
 from src.research_routing import QuestionRouter, RecipeExecutor
 from src.research_contracts import (
     PROFILE_CYCLICAL_RESOURCE,
@@ -234,7 +235,7 @@ class ResearchOrchestrationContainer:
 
 def create_default_container(
     db_path: str | Path = "data/database/wealth_farm.sqlite3",
-    report_root: str | Path = "report",
+    report_root: str | Path = DEFAULT_REPORT_STAGING,
 ) -> ResearchOrchestrationContainer:
     """Build the shared SQLite-backed production research graph."""
 
@@ -492,7 +493,9 @@ def create_default_container(
     suitability = SuitabilityAssessmentService()
     entry = EntryPlanService()
     position = PositionPlanService(portfolio_risk)
-    report_publisher = ReportArtifactService(Path(report_root))
+    report_publisher = ReportArtifactService(
+        report_root, archive=archive_for_staging(database_path, report_root)
+    )
     ledger_repository = SQLiteResearchLedgerRepository(database_path)
     ledger = ResearchLedgerService(ledger_repository)
     market_state = StateArchiveRecorder(
@@ -770,6 +773,10 @@ def create_default_container(
             ),
             guidance=lambda user, as_of: position_guidance.due(user_id=user, as_of_date=as_of),
             debates=lambda user, as_of: debates.watch(user_id=user, as_of_date=as_of),
+            political=lambda as_of, remote: {
+                "scan": PoliticalTradeTracker(event_intel).scan(until=as_of, allow_remote=remote),
+                "signals": PoliticalTradeTracker(event_intel).signals(as_of_date=as_of),
+            },
         ),
         strategy_archive=strategy_archive,
         strategy_backtest=strategy_backtest,

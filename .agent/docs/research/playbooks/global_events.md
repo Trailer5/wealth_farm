@@ -27,5 +27,13 @@
 ## D. 只按比例管理的持仓（雇主股票、海外股票）
 
 1. 用户不报数量、只要推荐比例时：先按 A 更新事实，`prices` 取现价与价格退出线的距离（没有退出线时取历史最大回撤并写明）。
-2. `position-guidance --user-id <id> --symbol <代码> --market us --history` 看上一期；依据写法见 `position-guidance --help`。
-3. 先 `--dry-run` 看结论，再去掉 `--dry-run` 记录；把推荐比例、结论（加持、减持、维持）、执行规则和复评日告诉用户。
+2. `market-pricing --symbol <代码> --market us --benchmark <行业 ETF> [--peer <对手>] --fair-low --fair-high`：推荐比例按估值仓与信念仓写，信念仓的退出与恢复条件用其 `signposts`（读法见 `--help`）。
+3. `position-guidance --user-id <id> --symbol <代码> --market us --history` 看上一期；依据写法见 `position-guidance --help`。
+4. 先 `--dry-run` 看结论，再去掉 `--dry-run` 记录；把推荐比例、结论（加持、减持、维持）、执行规则和复评日告诉用户。
+
+## E. 政要及亲近人士的交易与持仓
+
+1. 新闻报道政要、家族或亲近人士买卖或持有某只股票：`intel --read-items` 读正文，每笔交易或持仓 `political-trades --action record --json <path>`（字段见 `--help`）；人不在名单里先 `--action track`。
+2. 例行：`routine --mode maintain` 的 `steps.political` 列出未记录的新闻，按 `next_actions` 读并记录；单独查用 `political-trades --action scan`。
+3. 做决策或复评持仓时：`political-trades --action signals --tickers <持仓与计划标的>`，按输出 `reading` 处理：触及已有计划的信号写进辩论观察点或执行计划的复核节点。
+4. 跟随政要交易的判断用 `record-view` 入账（价格相对 QQQ），不把它当成已验证的买卖规则。

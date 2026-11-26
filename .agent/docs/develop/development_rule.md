@@ -28,7 +28,8 @@
 ## 文档
 
 - `README.md`：项目用途、安装和使用。
-- `report/`：面向用户的研究报告、图表和同源数据产物。
+- 根目录 `持仓比例.md` 与 `待执行动作.md`：个人交互入口，不进 Git。前者只覆盖展示当前比例，后者记录需手动下单的安排。
+- `data/database/research_reports.sqlite3`：报告正文及需长期保留的附件。生成器默认在 `temp/report/` 暂存导出与校验文件，正式报告用 `report-archive` 入库；`report/` 不再用作日常报告目录。
 - `docs/long_term/长期愿景.md`：项目定位、代表性问题验收集、组织模型、研究纪律和成功标准。
 - `docs/long_term/发展路线图.md`：阶段顺序、各层能力需求和长期 tracking。
 - `docs/long_term/系统模块总图.md`：系统模块拆解、关联拓扑和代码模块归属。

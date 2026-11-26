@@ -58,6 +58,7 @@ MODULE_LAYERS: dict[str, int] = {
     "web_api": 7,
     "web_ui": 7,
     "ai_harness": 7,
+    "oneStopAgent": 7,
 }
 
 ALLOWED_LOWER_LAYERS: dict[int, frozenset[int]] = {

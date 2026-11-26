@@ -1,0 +1,16 @@
+# EXPECT: hardware
+# Sanitized synthetic sample — BERT firmware error record from previous boot
+# (uncorrected memory error that caused a firmware-initiated reset), surfaced
+# on the next boot. No kernel oops was logged because firmware handled it.
+[    0.512334] BERT: Boot Error Record Table support is enabled.
+[    0.512340] BERT: Error records from previous boot:
+[    0.512344] [Hardware Error]: event severity: fatal
+[    0.512347] [Hardware Error]:  Error 0, type: fatal
+[    0.512350] [Hardware Error]:  fru_text: MemoryError
+[    0.512353] [Hardware Error]:  section_type: memory error
+[    0.512356] [Hardware Error]:   error_status: 0x0000000000000400
+[    0.512360] [Hardware Error]:   physical_address: 0x0000003f8a2c0000
+[    0.512364] [Hardware Error]:   node: 0 card: 0 module: 0 rank: 1 device: 3
+[    0.512368] [Hardware Error]:   DIMM location: CPU 0 Channel 1 DIMM 0
+[    0.512372] [Hardware Error]:  section_type: general processor error
+[    0.512375] [Hardware Error]:   error_type: 0x04: micro-architectural error

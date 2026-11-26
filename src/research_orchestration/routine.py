@@ -44,6 +44,7 @@ class RoutineService:
         guidance: Callable[[str, str], list[dict[str, Any]]] | None = None,
         debates: Callable[[str, str], dict[str, Any]] | None = None,
         calendar: Callable[[str, str], dict[str, Any]] | None = None,
+        political: Callable[[str, bool], dict[str, Any]] | None = None,
     ) -> None:
         self.settlement = settlement
         self.market = market
@@ -58,6 +59,7 @@ class RoutineService:
         self.guidance = guidance
         self.debates = debates
         self.calendar = calendar
+        self.political = political
 
     def run(
         self,
@@ -71,7 +73,7 @@ class RoutineService:
     ) -> dict[str, Any]:
         if mode not in {"inspect", "maintain"}:
             raise ValueError("mode must be inspect or maintain")
-        valid = {"calendar", "settlement", "strategies", "events", "guidance", "debates", "market", "macro", "theses", "review"}
+        valid = {"calendar", "settlement", "strategies", "events", "political", "guidance", "debates", "market", "macro", "theses", "review"}
         if only is not None and (not only or set(only) - valid):
             raise ValueError("unknown or empty routine step selection")
         if mode == "inspect":
@@ -97,6 +99,8 @@ class RoutineService:
             steps["strategies"] = _step("策略前向跟踪", gaps, lambda: self.strategies(as_of_date, allow_remote))
         if self.events is not None and "events" in selected:
             steps["events"] = _step("事件核实", gaps, lambda: self.events(user_id, as_of_date, allow_remote))
+        if self.political is not None and "political" in selected:
+            steps["political"] = _step("政要交易跟踪", gaps, lambda: self.political(as_of_date, allow_remote))
         if self.guidance is not None and "guidance" in selected:
             steps["guidance"] = _step("推荐仓位复评", gaps, lambda: self.guidance(user_id, as_of_date))
         if self.debates is not None and "debates" in selected:
@@ -194,6 +198,13 @@ def _summary(steps: dict[str, Any]) -> list[str]:
         due = sum(1 for row in events for item in row["views"] if item["status"] == "due")
         news = sum(len(hit["items"]) for row in events for hit in row["news"])
         lines.append(f"事件核实：{len(events)} 个可观测量，{due} 条观点到期待核实，新闻 {news} 条")
+    political = steps.get("political")
+    if political:
+        flagged = [row["ticker"] for row in political["signals"]["tickers"] if row["signal"] in ("cluster_buy", "cluster_sell", "mixed")]
+        lines.append(
+            f"政要交易：未记录的新闻 {len(political['scan']['unrecorded_item_ids'])} 条"
+            + (f"；多人同向或分歧的标的 {'、'.join(flagged)}" if flagged else "")
+        )
     guidance = steps.get("guidance")
     if guidance:
         lines.append("推荐仓位复评：" + "、".join(str(row["name"] or row["asset_id"]) for row in guidance) + " 已到复评日")
@@ -221,6 +232,16 @@ def _summary(steps: dict[str, Any]) -> list[str]:
 
 def _next_actions(steps: dict[str, Any], user_id: str, as_of_date: str) -> list[dict[str, str]]:
     actions = watch_next_actions(steps.get("events") or [], as_of_date)
+    political = steps.get("political")
+    if political and political["scan"]["unrecorded_item_ids"]:
+        ids = ",".join(political["scan"]["unrecorded_item_ids"][:10])
+        actions.append(
+            {
+                "command": f"{_CLI} intel --read-items {ids}",
+                "reason": "政要及亲近人士有未记录的交易或持仓新闻：读正文，每笔交易或持仓用 political-trades --action record 记录，"
+                "再用 political-trades --action signals --tickers <持仓与计划标的> 看是否触及已有计划",
+            }
+        )
     actions.extend((steps.get("calendar") or {}).get("next_actions", []))
     actions.extend(debate_next_actions(steps.get("debates")))
     for row in steps.get("guidance") or ():

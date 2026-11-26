@@ -1,0 +1,12 @@
+{
+  "model": {
+    "api": "responses",
+    "baseUrl": "https://api.openai.com/v1",
+    "model": "REPLACE_WITH_YOUR_MODEL",
+    "apiKeyEnv": "LOCAL_MODEL_KEY"
+  },
+  "dataDir": "/var/lib/agent-loop",
+  "skills": ["../skills"],
+  "network": false,
+  "instructions": ""
+}

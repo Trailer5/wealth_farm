@@ -33,6 +33,7 @@ from src.research_contracts import (
     ResearchQuestionType,
     ResearchTaskSpec,
 )
+from src.research_visualization.report_archive import ReportArchive
 
 
 class ResearchVisualizationTest(unittest.TestCase):
@@ -59,6 +60,21 @@ class ResearchVisualizationTest(unittest.TestCase):
 
     def tearDown(self):
         self.temp_dir.cleanup()
+
+    def test_archive_preserves_versions_and_legacy_references(self):
+        archive = ReportArchive(self.output_root / "reports.sqlite3")
+        exports = self.output_root / "exports"
+        exports.mkdir(parents=True)
+        path = exports / "report.md"
+        path.write_bytes(b"first\n")
+        first, = archive.add_files(exports, [path])
+        self.assertEqual(archive.add_files(exports, [path]), [first])
+        path.write_bytes(b"second\n")
+        second, = archive.add_files(exports, [path])
+        path.unlink()
+        self.assertEqual(archive.read("report:report/report.md"), (second, b"second\n"))
+        self.assertEqual(archive.read("report/report.md", sha256=first["sha256"]), (first, b"first\n"))
+        self.assertEqual(len(archive.inventory()), 2)
 
     def test_price_chart_outputs_same_source_artifacts(self):
         records = _price_records(11)
@@ -93,8 +109,9 @@ class ResearchVisualizationTest(unittest.TestCase):
         self.assertEqual(metadata["point_count"], 10)
 
     def test_report_service_publishes_markdown_and_auditable_charts(self):
+        archive = ReportArchive(self.output_root / "reports.sqlite3")
         service = ReportArtifactService(
-            self.output_root / "report"
+            self.output_root / "report", archive=archive
         )
         spec = build_price_volume_spec(
             task=self.task,
@@ -141,6 +158,11 @@ class ResearchVisualizationTest(unittest.TestCase):
             charts[0].markdown_path,
             published.report_path.read_text(encoding="utf-8"),
         )
+        self.assertEqual(archive.read("report/茅台报告.md")[1], published.report_path.read_bytes())
+        self.assertEqual(archive.read(f"report/{charts[0].markdown_path}")[1], alias_path.read_bytes())
+        self.assertEqual(len(archive.inventory()), 5)
+        reports = archive.list_reports(category="material")["reports"]
+        self.assertEqual([report["source_path"] for report in reports], ["report/茅台报告.md"])
 
         escaped = replace(
             charts[0],

@@ -6,6 +6,7 @@ publisher's URL first.
 
 from __future__ import annotations
 
+import re
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -41,12 +42,37 @@ def fetch_web_page(url: str, *, timeout: float = 30.0) -> dict[str, Any]:
     if response.status_code >= 400:
         raise DataSourceError(f"HTTP {response.status_code} for {target}")
     content = response.content[:MAX_BYTES]
+    content_type = response.headers.get("Content-Type", "")
     return {
         "url": url,
         "final_url": response.url,
         "status": response.status_code,
-        "content_type": response.headers.get("Content-Type", ""),
-        "html": content.decode(response.encoding or "utf-8", errors="replace"),
+        "content_type": content_type,
+        "html": decode_page(content, content_type),
         "truncated": len(response.content) > MAX_BYTES,
         "resolve_error": resolve_error,
     }
+
+
+_HEADER_CHARSET = re.compile(r"charset\s*=\s*[\"']?([\w.:\-]+)", re.IGNORECASE)
+_META_CHARSET = re.compile(rb"<meta[^>]+charset\s*=\s*[\"']?([\w.:\-]+)", re.IGNORECASE)
+_SUPERSETS = {"gb2312": "gb18030", "gbk": "gb18030", "iso-8859-1": "cp1252"}
+
+
+def decode_page(content: bytes, content_type: str) -> str:
+    """Charset from the header (a Latin-1 header defers to the meta tag), else the meta tag, else UTF-8.
+
+    requests falls back to ISO-8859-1 for text/html without a charset, which garbles UTF-8 and GBK
+    pages (Chinese news sites often declare the charset only in a meta tag).
+    """
+
+    match = _HEADER_CHARSET.search(content_type or "")
+    charset = match.group(1) if match else None
+    if charset is None or charset.lower() in ("iso-8859-1", "latin-1", "latin1"):
+        meta = _META_CHARSET.search(content[:4096])
+        charset = meta.group(1).decode("ascii", "ignore") if meta else (charset or "utf-8")
+    charset = _SUPERSETS.get(charset.lower(), charset)
+    try:
+        return content.decode(charset, errors="replace")
+    except LookupError:
+        return content.decode("utf-8", errors="replace")

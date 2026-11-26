@@ -11,6 +11,7 @@ from typing import Mapping
 
 from .models import ChartArtifact, ChartSpec
 from .renderer import ChartRenderer
+from .report_archive import DEFAULT_REPORT_STAGING, ReportArchive
 
 
 @dataclass(frozen=True)
@@ -27,10 +28,16 @@ class PublishedReport:
 
 
 class ReportArtifactService:
-    """Write user reports to report/ while retaining chart audit artifacts."""
+    """Stage report files for review and optionally archive published artifacts."""
 
-    def __init__(self, report_root: str | Path = "report") -> None:
+    def __init__(
+        self,
+        report_root: str | Path = DEFAULT_REPORT_STAGING,
+        *,
+        archive: ReportArchive | None = None,
+    ) -> None:
         self.report_root = Path(report_root)
+        self.archive = archive
         self.chart_renderer = ChartRenderer(
             self.report_root / "assets"
         )
@@ -79,6 +86,7 @@ class ReportArtifactService:
             filename=safe_filename,
             content=content,
             charts=charts,
+            category="material",
         )
 
     def _publish_reviewed_final_markdown(
@@ -97,6 +105,7 @@ class ReportArtifactService:
             filename=safe_filename,
             content=content,
             charts=(),
+            category="review",
         )
 
     def _write_markdown(
@@ -105,6 +114,7 @@ class ReportArtifactService:
         filename: str,
         content: str,
         charts: tuple[ReportChartArtifact, ...],
+        category: str,
     ) -> PublishedReport:
         if not content.strip():
             raise ValueError("content must not be blank")
@@ -118,6 +128,13 @@ class ReportArtifactService:
             encoding="utf-8",
             newline="\n",
         )
+        if self.archive is not None:
+            chart_paths = [
+                path
+                for chart in published_charts
+                for path in (chart.artifact.png_path, chart.artifact.data_path, chart.artifact.metadata_path)
+            ]
+            self.archive.add_files(self.report_root, [report_path, *chart_paths], category=category)
         return PublishedReport(
             report_path=report_path,
             charts=published_charts,
@@ -165,6 +182,8 @@ class ReportArtifactService:
         self.report_root.mkdir(parents=True, exist_ok=True)
         output_path = self.report_root / safe_filename
         shutil.copyfile(chart.artifact.png_path, output_path)
+        if self.archive is not None:
+            self.archive.add_files(self.report_root, [output_path])
         return output_path
 
     def _publish_chart(
