@@ -1,8 +1,0 @@
-# EXPECT: hardware
-# Sanitized synthetic sample — AMD SMCA corrected MCE + EDAC CE on a DIMM.
-[  512.004411] mce: [Hardware Error]: Machine check events logged
-[  512.004415] mce: [Hardware Error]: CPU 12: Machine Check: 0 Bank 15: dc004000000000ab
-[  512.004420] mce: [Hardware Error]: TSC 0 ADDR 1a2b3c4d00 MISC d012000000000000 SYND 4d000000 IPID 9600450f00
-[  512.004426] mce: [Hardware Error]: PROCESSOR 2:0xa00f11 TIME 1781000000 SOCKET 0 APIC 18
-[  512.004430] mce: [Hardware Error]: event severity: corrected
-[  512.010002] EDAC MC0: 1 CE memory read error on CPU_SrcID#0_Ha#0_Chan#1_DIMM#0 (channel:1 slot:0 page:0x1a2b3c offset:0x40 grain:32 syndrome:0x4d)

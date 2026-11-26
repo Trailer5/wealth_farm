@@ -52,11 +52,11 @@ Webview（静态打包资源） -> VS Code 扩展宿主（postMessage）
 
 ## 本地交接
 
-在 PowerShell 7.3+ 从仓库根目录运行 [安装脚本](../install-manager-review.ps1)。它通过 PATH 中的 `code` 和 `cursor` 分别安装或更新同一个本地 VSIX；缺包或指定 `-Rebuild` 时用 Node 24 LTS 构建。任一客户端缺少 CLI 或安装失败时仍尝试另一个，最终返回非零退出码。远程窗口需让 CLI 将 VSIX 装到 Windows **工作区扩展宿主**，而非客户端 UI 宿主。
+在 PowerShell 7.3+ 从仓库根目录运行 [安装脚本](../install-wealth-farm-reports.ps1)。默认尝试 PATH 中可用的 `code` 和 `cursor`，安装任一个成功即返回零退出码；未找到可用 CLI 或全部失败才报错。指定 `-Editor VSCode` 或 `-Editor Cursor` 时只安装指定目标。缓存 VSIX 的扩展身份和版本与源码一致时可离线复用；没有匹配包时用 Node 24 LTS 构建。同版本改过源码也应传 `-Rebuild`。远程窗口需让 CLI 将 VSIX 装到 Windows **工作区扩展宿主**，而非客户端 UI 宿主。
 
 ```powershell
-.\install-manager-review.ps1
-.\install-manager-review.ps1 -Rebuild
+.\install-wealth-farm-reports.ps1
+.\install-wealth-farm-reports.ps1 -Editor VSCode -Rebuild
 ```
 
 卸载分别执行 `code --uninstall-extension wealth-farm.manager-review` 和 `cursor --uninstall-extension wealth-farm.manager-review`。本包未发布 Marketplace，因此不添加工作区推荐。Manager 仅在受信任的 Windows 工作区扩展宿主调用本机 WSL。默认对应 `Ubuntu-24.04`、WSL `root`、`/usr/local/bin/node`、`/opt/wealth-farm/agent_loop`。从 `0.4.0` 起默认读正式配置 `/etc/wealth-farm/manager-formal/manager.json`。用概览的「切换实例」查看独立的日历知会或历史试点；切换时关闭原目标页，报告 ID 不跨目标解释。日历默认配置 `/etc/wealth-farm/manager-calendar/manager.json`，也可用机器级 `wealthFarm.manager.calendarTargets` 按根绑定。历史试点和日历目标只读。旧部署可读取其支持的报告，不允许扩展写入或控制；按[停机同步流程](modules/7-接口/AI%20API与harness模块.md#源码与更新)更新。

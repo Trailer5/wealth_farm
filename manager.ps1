@@ -48,6 +48,8 @@ Usage: manager.ps1 doctor|start|stop|status
 
 Options: -Distribution, -LinuxUser, -RuntimeRoot, -Node, -Config, -Unit.
 Lifecycle commands use an existing WSL systemd unit. No unit install or enable.
+Defaults select the historical pilot. For another instance, pass the matching
+-Config and -Unit to status or stop.
 start requires explicit -Config and -Unit; the historical pilot cannot be started here.
 sync-runtime copies the current checkout into a dedicated Linux runtime directory.
 The unit must be stopped. It retains the previous runtime and never starts the unit.
@@ -101,6 +103,13 @@ function Invoke-HostCommand([string[]] $Arguments) {
 
 function Write-CommandResult($Result) {
     if ($Result.Text) { Write-Output $Result.Text.TrimEnd("`r", "`n") }
+}
+
+function Assert-ManagerUnitBinding([string] $ExecStart) {
+    $expectedEntry = [regex]::Escape("$RuntimeRoot/node/main.ts manager serve --config $Config")
+    if ($ExecStart.Trim() -cnotmatch "^\{ path=[^;]+; argv\[\]=[^ ;]+ (?:--experimental-strip-types )?(?:--disable-warning=ExperimentalWarning )?$expectedEntry ; ignore_errors=no ; [^}]*\}$") {
+        throw "The unit is not bound to the selected runtime and config: $Unit. Specify the matching -Config and -Unit."
+    }
 }
 
 if ($Action -notin @('report', 'review') -and ($ReportId -or $Decide -or $CommentOn -or $Comment)) {
@@ -228,9 +237,16 @@ if ($Action -eq 'doctor') {
 }
 
 if ($Action -eq 'status') {
-    $service = Invoke-WslCommand @('/usr/bin/systemctl', 'show', '--no-pager', '--property=LoadState,ActiveState,SubState,Result', $Unit)
-    Write-CommandResult $service
+    Write-Output "Config=$Config" "Unit=$Unit"
+    $service = Invoke-WslCommand @('/usr/bin/systemctl', 'show', '--no-pager', '--property=LoadState,ActiveState,SubState,Result,ExecStart', $Unit)
     if ($service.ExitCode -ne 0) { exit $service.ExitCode }
+    $properties = $service.Text.TrimEnd("`r", "`n") -split '\r?\n'
+    if ($properties -ccontains 'LoadState=loaded') {
+        Assert-ManagerUnitBinding (($properties -clike 'ExecStart=*') -creplace '^ExecStart=', '')
+    } elseif ($properties -cnotcontains 'LoadState=not-found') {
+        throw "Unable to verify the selected unit: $Unit ($($properties -clike 'LoadState=*'))."
+    }
+    $properties -cnotlike 'ExecStart=*'
     $result = Invoke-ManagerCommand @('status')
     Write-CommandResult $result
     exit $result.ExitCode
@@ -241,10 +257,8 @@ if ($Action -in @('start', 'stop')) {
     if ($service.ExitCode -ne 0) { exit $service.ExitCode }
     if ($service.Text.Trim() -ne 'loaded') { throw "Install the configured systemd unit first: $Unit" }
     $binding = Invoke-WslCommand @('/usr/bin/systemctl', 'show', '--no-pager', '--property=ExecStart', '--value', $Unit)
-    $expectedEntry = [regex]::Escape("$RuntimeRoot/node/main.ts manager serve --config $Config")
-    if ($binding.ExitCode -ne 0 -or $binding.Text.Trim() -cnotmatch "^\{ path=[^;]+; argv\[\]=[^ ;]+ (?:--experimental-strip-types )?(?:--disable-warning=ExperimentalWarning )?$expectedEntry ; ignore_errors=no ; [^}]*\}$") {
-        throw "The unit is not bound to the selected runtime and config: $Unit"
-    }
+    if ($binding.ExitCode -ne 0) { exit $binding.ExitCode }
+    Assert-ManagerUnitBinding $binding.Text
 
     if ($Action -eq 'start') {
         $check = Invoke-HostCommand @('doctor', '--wsl2')

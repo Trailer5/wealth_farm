@@ -83,7 +83,7 @@ WSL 保活和 Manager 启停是两件事。本机曾观察到只有 systemd 服�
 
 根目录 [agent_loop/](../../../agent_loop/package.json) 和 [One-stop 网关源码](../../../src/oneStopAgent/host.ts) 随 Wealth Farm 的 Git 一起维护，不依赖嵌套仓库、临时参考目录或本机归档。首次导入以 One-stop 提交 `b3c7918835402b3a447d51831cc9eab7efa5c351` 为基线，接线和仅报告限制直接维护在本仓源码，不再另打补丁。旧归档仅作来源备份。源码来自另一个项目，推送到公开远端前由负责人确认发布许可。
 
-Git 更新不会自动替换 WSL 的运行副本。拉取或切换版本后，先对可信工作树运行下述烟测；若服务在运行，先执行 `./manager.ps1 stop`。停机后运行 `./manager.ps1 sync-runtime` 更新运行时，再用 `./manager.ps1 doctor` 和 `./manager.ps1 status` 检查。同步读取当前工作树（含未提交修改），不改变 Git，也不自动启动服务；不要与 `start` 并行执行。只有获得本轮授权才再启动。
+Git 更新不会自动替换 WSL 的运行副本。拉取或切换版本后，先对可信工作树运行下述烟测；若服务在运行，先执行 `./manager.ps1 stop`，传入下方示例中的匹配 `-Config` 和 `-Unit`。停机后运行 `./manager.ps1 sync-runtime` 更新运行时，再对同一目标执行 `doctor` 和 `status`。同步读取当前工作树（含未提交修改），不改变 Git，也不自动启动服务；不要与 `start` 并行执行。只有获得本轮授权才再启动。
 
 同步在 Linux 文件系统暂存并加载 CLI 成功后才替换；运行中或目录不符合专用运行时布局时拒绝替换。默认目录的同步还拒绝任何活跃的 Wealth Farm Manager unit。同步写入部署文件 SHA-256、源 HEAD 和工作树是否含改动，供运行概览核对。配置、凭据、systemd unit、目标和报告状态均保留在运行目录之外。更新时输出 `Previous runtime` 路径，旧版保留在 `/opt/.wealth-farm-runtime-*/previous`。需要回滚时，先确认服务已停，由 Linux 管理员移开当前 `/opt/wealth-farm`，再将指定 `previous` 移回 `/opt/wealth-farm`。这只回滚源码，不回滚状态；涉及状态或配置格式变更的升级须单独备份并验证兼容性。验收完成后可由管理员清理不再需要的旧版。
 
@@ -116,11 +116,16 @@ One-stop 工厂只在选择该来源时加载，局部 ESM 声明随运行时一
 
 ```powershell
 & .\manager.ps1 help
-& .\manager.ps1 status
+$formal = @{
+	Config = '/etc/wealth-farm/manager-formal/manager.json'
+	Unit = 'wealth-farm-manager-formal.service'
+}
+& .\manager.ps1 doctor @formal
+& .\manager.ps1 status @formal
 & .\manager.ps1 report R-20261121-001
 ```
 
-`status` 同时显示 systemd unit 状态、Host 是否能应答及待审报告。`start` 需要显式非试点配置和绑定的 unit，预检通过后才交给 systemd；unit 已启动不等于 Host 已就绪，应再看 `status`。`stop` 请求正常退出并检查停止状态。上例历史报告仅可查看；正式报告用 VS Code 读取并按版本记审阅，导出副本不回写。旧 CLI `review` 不拦截评审期间更新；若批准代码，只有符合独立审阅及宿主复验门禁才尝试合入独立交付仓库。
+Windows CLI 默认仍指向历史试点，正式实例按示例显式指定目标。`status` 显示选定的配置和 unit、systemd 状态、Host 是否能应答及待审报告；unit 已安装但绑定不匹配时拒绝混查，未安装时显示 `LoadState=not-found` 并继续读取配置状态。`start` 需要显式非试点配置和绑定的 unit，预检通过后才交给 systemd；unit 已启动不等于 Host 已就绪，应再看 `status`。`stop` 请求正常退出并检查停止状态。上例历史报告仅可查看；正式报告用 VS Code 读取并按版本记审阅，导出副本不回写。旧 CLI `review` 不拦截评审期间更新；若批准代码，只有符合独立审阅及宿主复验门禁才尝试合入独立交付仓库。
 
 [Wealth Farm Reports 扩展](../../短期开发计划-Manager%20VS%20Code审阅扩展.md)不监听网络端口，可离线安装本地 VSIX。Manager 视图由 Windows 宿主通过固定参数调用 WSL 的 `manager owner-review --config FILE`（先看 `manager owner-review --help`）。独立的研究视图在受信任的工作区宿主通过随扩展打包的标准库 Python 桥访问该根的研究归档，不依赖 Manager 或 WSL。[Next.js 雏形](../../短期开发计划-Manager%20Next.js雏形.md)仅使用合成数据，不接真实宿主。现用 CLI、正式 WSL 部署和下一轮 Manager 主线验收不依赖两者。
 
