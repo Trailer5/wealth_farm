@@ -1,0 +1,22 @@
+{
+  "model": {
+    "api": "chat",
+    "baseUrl": "http://127.0.0.1:1/v1",
+    "model": "REPLACE_WITH_YOUR_MODEL"
+  },
+  "dataDir": "/var/lib/wealth-farm/manager-agent-runtime-formal",
+  "network": false,
+  "manager": {
+    "owner": "wealth-farm-owner",
+    "run": false,
+    "discovery": false,
+    "wakeIntervalMin": 60,
+    "concurrency": 1,
+    "explorationShare": 0,
+    "workerMaxTurns": 25,
+    "workerMaxToolCalls": 50,
+    "workerMaxMinutes": 15,
+    "stopGraceSec": 30,
+    "environment": ["Write reports in Chinese. Use only the capabilities granted by the host."]
+  }
+}

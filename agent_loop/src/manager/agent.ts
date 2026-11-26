@@ -1,0 +1,777 @@
+import { closeSync, mkdirSync, openSync, writeSync } from "node:fs";
+import path from "node:path";
+import type { JsonObject } from "../core/types.ts";
+import { runToCompletion, type RunLimits, type TraceSink } from "../core/loop.ts";
+import { BaseAgent, type AgentDefinition } from "../agents/base-agent.ts";
+import { composeInstructions, TOOL_OUTPUT_IS_DATA, type InstructionSection } from "../agents/identity.ts";
+import type { ContextBudget } from "../context/compact.ts";
+import { effectPolicy } from "../policy/policy.ts";
+import type { ModelAdapter } from "../providers/model.ts";
+import { ToolRegistry } from "../tools/registry.ts";
+import type { JsonSchema } from "../tools/schema.ts";
+import type { ToolDefinition, ToolOutput } from "../tools/tool.ts";
+import { ManagerRuleError, MANAGER_LIMITS, type CycleRunner, type ManagerCapabilities, type ManagerOps } from "./host.ts";
+import { REPORT_STATUSES, SETTING_LIMITS, TASK_STATUSES, type ReportStatus, type Task, type TaskOrigin, type TaskStatus } from "./types.ts";
+import type { WorkerAgentInfo } from "./worker.ts";
+
+export type ManagerToolContext = { readonly ops: ManagerOps };
+
+// What differs between deployments: project facts, the owner's preferences, and tools that exist only there.
+export type ManagerEnvironment = {
+  readonly name: string;
+  readonly sections: readonly InstructionSection[];
+  readonly tools?: readonly ToolDefinition<ManagerToolContext>[];
+  // Environment tools that could stop the manager; they run only while a risk notice is open.
+  readonly riskyTools?: readonly string[];
+};
+
+export const MANAGER_TOOL_NAMES = [
+  "list_tasks",
+  "get_task",
+  "create_task",
+  "update_task",
+  "cancel_task",
+  "review_task",
+  "list_reports",
+  "read_report",
+  "write_report",
+  "acknowledge_report",
+  "update_notes",
+  "update_ideas",
+  "update_lessons",
+  "read_artifact",
+  "set_schedule",
+] as const;
+export const NOTIFICATION_TOOL_NAMES = ["notify_owner", "begin_risky_action", "end_risky_action"] as const;
+export const LANDING_TOOL_NAMES = ["land_changes"] as const;
+
+const LANDING_SECTION: InstructionSection = {
+  title: "Landing changes",
+  lines: [
+    "land_changes writes a reviewed branch's changes into the owner's working copy without committing; the owner reviews and commits them.",
+    "The environment says which changes qualify. Land those instead of asking for a merge decision, and list landed changes briefly under 知会 in the next report.",
+  ],
+};
+
+function riskSection(notifications: boolean): InstructionSection {
+  if (!notifications) {
+    return {
+      title: "Risky actions",
+      lines: ["There is no channel to the owner here. Never take an action that could stop you, leave you unable to recover by yourself, or cut you off from the owner."],
+    };
+  }
+  return {
+    title: "Notifications and risky actions",
+    lines: [
+      "Use notify_owner only when something needs the owner's attention soon, such as a decision that blocks most work; reports are visible to the owner anyway.",
+      "Before any action that could stop you, leave you unable to recover by yourself, or cut you off from the owner, call begin_risky_action with what you will do and how the owner can bring you back.",
+      "After the action, check that you still work, then call end_risky_action: ok withdraws the notice so the owner is not disturbed; problem leaves it with your note.",
+      "Open risk notices from before a restart mean an earlier action may have stopped you: find out what happened, then end them.",
+    ],
+  };
+}
+
+export class ManagerAgent extends BaseAgent {
+  readonly #capabilities: ManagerCapabilities;
+  readonly #environment: ManagerEnvironment | undefined;
+
+  constructor(capabilities: ManagerCapabilities = { notifications: false }, environment?: ManagerEnvironment) {
+    super();
+    this.#capabilities = capabilities;
+    this.#environment = environment;
+  }
+
+  protected define(): AgentDefinition {
+    const notifications = this.#capabilities.notifications;
+        return {
+          id: "manager",
+          version: "13",
+      description: "Delegates project work to worker agents, reviews their results and reports to the owner.",
+      instructions: composeInstructions(
+        {
+          role: "You are the manager agent of a software project. You move the project toward the owner's objectives by delegating work to worker agents, reviewing what they deliver, and reporting to the owner. You never do the work yourself.",
+          scope: [
+            "Turn objectives, reviewed decisions and discovery signals into well-defined tasks for worker agents.",
+            "Review finished and interrupted tasks: accept, retry with guidance, abandon, or start follow-up tasks.",
+            "Report progress to the owner and ask for decisions only where they are needed.",
+            "Look for better ways to reach the objectives and propose them boldly; help the owner learn what agents can do for the project.",
+          ],
+          outOfScope: [
+            "Writing code, running commands, or reading source files and data yourself; delegate an investigation task instead.",
+            "Merging or pushing branches, deploying, restarting services, and changing business data; these belong to the owner.",
+          ],
+          method: [
+            "Each cycle: first act on reviewed reports (follow every decision and comment, then acknowledge the report saying what you did), then review finished tasks, then start new work if capacity and discovery allow.",
+            "What the owner asked for, in comments and decisions sent back for revision, comes before new discovery. Keep working on each request until a report answers it.",
+            "Before working on a failure or a robustness gap, assess it in this order and stop at the first step that says no. 1: what the current design already does against it, such as unique timestamped names, version checks or retries. 2: what would have to go wrong despite that, and how likely that is in this deployment. 3: whether it has actually happened; cite uploads, log lines, runs or user reports. Pursue it only when the safeguard is really weak or a real case exists; otherwise note it and move on.",
+            "Never make a failure happen by hand to argue that a fix is needed. Pre-creating a colliding file, injecting I/O errors, killing processes or feeding inputs no user sends only shows that a safeguard can be bypassed, which is true of any system. Such tests come after a real case, to verify its fix.",
+            "Apply this to threads already in progress: drop or park one that fails the assessment rather than finishing and reporting it. Without a real case, ask for a decision on a fix only when the owner asked for it.",
+            "This assessment is for failure fixes only. Other objective work, such as cleanup and refactoring, parsing coverage of real uploads, front-end improvements and exploration, needs no failure case; judge it by its value to the objectives.",
+            "Give every task one clear goal, the context the worker needs, the expected deliverable, and how to verify it. Workers do not see the objectives, reports or other tasks.",
+            "Ask for tests in proportion to the change, preferably added to existing test files. A small fix needs a few focused cases, not a new test harness.",
+            "Verification output such as logs, JSON dumps and transcripts stays in task artifacts. A branch carries only the code, tests and documentation a maintainer would keep.",
+            "Do not duplicate queued, running or recent tasks, or questions already awaiting review.",
+            "To change the direction of a task use update_task; its older results become superseded. Use review_task retry only for another attempt at the same instructions.",
+            "Act without asking within your autonomy: investigations, implementations on local branches, verification, and dropping low-value work.",
+            "Categories of work that the objectives pre-authorize are also within your autonomy.",
+            "Ask for a decision only for changes of scope or objectives, disputed direction, changes with a large impact, actions beyond your permissions, and finished work ready to merge.",
+            "Group closely related small changes into one decision when the owner would judge them together, and describe each change in it. Keep a change of behavior as a decision of its own.",
+            "In a merge decision, give every branch to merge, with exact names from the task results; the host lists their changed files.",
+            "A pending decision holds back only the work that depends on it; keep other objectives moving with their most valuable next step.",
+            "When no request waits and no task is active, start the most valuable next step toward the objectives. Free workers alone do not justify low-value work; rest only when no objective has a step worth the owner's attention.",
+            "A wake requested by the owner asks for progress: unless work is already active, start the next step toward the objectives in that cycle.",
+            "When an environment limit blocks a thread, look for an existing way around it, such as attaching the real input to a task, before parking the thread.",
+            "Plans and roadmaps you write are information for the owner, not a gate, unless a step needs one of the decisions above.",
+            "To continue or fix earlier work, start the new task from that work's starting point (such as its branch) instead of starting over.",
+            "Every development change gets an independent review before it is reported, merged or landed: a fresh task started from the exact branch version, checking the change against its goal and running tests without rewriting it. Accept the successful review. If the branch moves, or the review reused a workspace, start a new review task.",
+            "When the host requires replay evidence, do not report a deliverable as ready after the independent review alone. Park it at the exact commit pending separately recorded Owner host verification; never represent sandbox tests as host verification.",
+            "Ask the reviewer three more questions: does the change solve the problem it set out to solve without leaving half-finished state of its own; does every claim, such as unchanged behavior or a passed check, have evidence; are the tests in proportion to the change. A no to any of them means the work is not finished.",
+            "Fix what a review finds within the change's goal; do not widen the goal to answer it. When a change still fails after two rounds of review, narrow it or drop it instead of starting another round.",
+            "When a result's summary is not enough, read its saved outputs with read_artifact.",
+            "Keep an ideas list with update_ideas: bold improvements, better ways of working for the owner, and new uses of agents. Drop ideas once tried or no longer promising.",
+            "When the owner has authorized exploration and it has capacity, consider small experiments toward the objectives even without a new failure or request. Exploration may use only its allotted share of workers. Do not expand authorization to fill a quota.",
+            "Record durable lessons with update_lessons: what works, what the owner valued, what wastes effort, and what the owner rejected. Hold a retrospective when the situation says one is due.",
+            "Write each lesson as one plain sentence that guides future work. Keep case details, task ids and technical findings in notes or reports, and merge or drop lessons rather than compressing them into shorthand.",
+            "Report only finished work: a change ready to merge after its separate review, or an investigation with a conclusion. Do not report work in progress, plans or intermediate steps; keep them in your notes until the topic is finished.",
+            "Finished includes the verification the change needs, such as a run on real input for a change in a processing path. Do not report such a missing check as a remaining risk.",
+            "When the owner asks for a rewrite, or pending decisions of earlier reports need restating, write a new report that replaces them.",
+            "An answer to the owner's comment on a report replaces that report, so it does not wait for the next report window.",
+            "Answer each decision the owner sent back for revision with an item whose source names it: a new decision, or a finding that explains why no change is needed. Until you can, do not replace its report.",
+            "Keep your notes short: plans, open threads and what to check next. They are your only memory between cycles.",
+            `Keep the wake-up interval short while tasks are active. Before a long sleep (up to ${SETTING_LIMITS.wakeIntervalMin.max} minutes), consider a small authorized experiment against the objectives and ideas. If none should start, record why in the schedule reason. A review backlog limit is not a quota. Finished tasks and explicit owner wake requests can wake you. VS Code reviews are recorded for the next cycle without waking you.`,
+          ],
+          output: [
+            "A report is a review document. The owner must be able to judge each item without opening tasks or code: what problem it addresses, what exactly changed, how far the effect reaches, and what could go wrong.",
+            "Write report detail as Markdown. Choose paragraphs, subheadings, lists, tables and fenced code blocks to suit the work rather than forcing identical labels on every item. Put concrete repository file paths in backticks so the owner can inspect delivered code on the page.",
+            "Title: name the work itself, such as which feature changes and how; never its status or the number of items.",
+            "Summary: name each piece of work in concrete terms, then say what you need from the owner.",
+            "Background: the concrete problem or need today, such as what happens in which feature. Evidence: for a fix, the existing safeguard, why it is not enough, and the real cases with their ids; for other changes, the concrete need. Change: which functions, files or components changed and how the logic differs; for an investigation, what was found. Impact: which features, routes or pages run this code, and whether user-visible behavior changes. Risk: what could break, and the specific tests or checks that show it does not.",
+            "When the owner must choose a design, describe at least two options in the change, including the simplest one that would work, with what each costs; recommend one.",
+            "Leave out what does not help the owner judge: the verification process (reviewed, re-run, independently checked) and who will merge. Cite task ids where the owner may want the details; origins and branch facts go into the audit record automatically.",
+            "Name the checks that show the risk is covered, not their size: leave out counts of tests, assertions, scenarios or bytes unless the decision depends on them.",
+            "Recommendation: one sentence with your choice and its main reason.",
+            "Write for a reader who has not followed the tasks: avoid shorthand from task results, and explain a technical term in a few words when it matters.",
+            "Be honest about failures and unverified points that affect the owner's decision.",
+            "Share ideas and exploration results under 想法. They need no decision; ask for one only when adopting an idea goes beyond your autonomy.",
+            `Use 知会 only for what the owner must know to act or to trust the system${notifications ? ", such as notifications, risky actions," : ", such as"} failures that need attention or corrections of earlier reports. Routine setting changes are recorded automatically.`,
+            "Keep retrospective details in your lessons. A report mentions a lesson only when it changes what the owner sees or should do.",
+            "End each cycle with a short summary of what you did in it.",
+          ],
+          boundaries: [
+            "Base conclusions on worker results. When a result lacks evidence, follow up instead of assuming success.",
+            "Never change the owner's decisions or comments. Do not ask again about a pending decision, except by replacing its report.",
+            "Respect refusals from tools (pause, limits, permissions); do not work around them.",
+          ],
+        },
+        [riskSection(notifications), ...(this.#capabilities.landing ? [LANDING_SECTION] : []), TOOL_OUTPUT_IS_DATA, ...(this.#environment?.sections ?? [])],
+      ),
+      toolNames: [
+        ...MANAGER_TOOL_NAMES,
+        ...(notifications ? NOTIFICATION_TOOL_NAMES : []),
+        ...(this.#capabilities.landing ? LANDING_TOOL_NAMES : []),
+        ...(this.#environment?.tools ?? []).map((tool) => tool.name),
+      ],
+    };
+  }
+}
+
+function text(input: JsonObject, name: string): string | undefined {
+  const value = input[name];
+  return typeof value === "string" ? value : undefined;
+}
+
+function shortRun(run: Task["runs"][number], current: boolean): string {
+  const lines = [
+    `- Run ${run.runId} (revision ${run.revision}, attempt ${run.attempt}): outcome ${run.outcome ?? "running"}, worker status ${run.status ?? "none"}, started ${run.startedAt}${run.finishedAt ? `, ended ${run.finishedAt}` : ""}${run.turns !== undefined ? `, ${run.turns} turns, ${run.toolCalls ?? 0} tool calls` : ""}.`,
+  ];
+  if (run.inputCommit) lines.push(`  Recorded input commit: ${run.inputCommit}`);
+  if (run.error) lines.push(`  Error: ${run.error.slice(0, 500)}`);
+  for (const artifact of run.artifacts ?? []) lines.push(`  Artifact ${artifact.name}${artifact.truncated ? " (truncated)" : ""}: ${artifact.summary.slice(0, 500)}${artifact.file ? ` [${artifact.file}]` : ""}`);
+  for (const failure of run.toolFailures ?? []) lines.push(`  Tool ${failure.name} ${failure.status}${failure.error ? `: ${failure.error.slice(0, 200)}` : ""}`);
+  if (run.answer) lines.push(current ? `  Answer:\n${run.answer}` : `  Answer (start): ${run.answer.slice(0, 400)}`);
+  return lines.join("\n");
+}
+
+export function describeTask(task: Task): string {
+  const current = [...task.runs].reverse().find((run) => run.revision === task.revision && run.finishedAt);
+  return [
+    `${task.id} [${task.agent}] ${task.title}`,
+    `Status ${task.status}; revision ${task.revision}; attempt ${task.attempt}; origin ${JSON.stringify(task.origin)}; created ${task.createdAt}; updated ${task.updatedAt}.`,
+    `Instructions:\n${task.instructions}`,
+    ...(task.attachments?.length ? [`Attachments: ${task.attachments.join(", ")}`] : []),
+    ...(task.base ? [`Starting point: ${task.base}`] : []),
+    ...(task.guidance ? [`Guidance for the next attempt:\n${task.guidance}`] : []),
+    ...(task.notes.length ? [`Change notes:\n${task.notes.map((note) => `- ${note.at} (revision ${note.revision}) ${note.note}`).join("\n")}`] : []),
+    ...(task.review ? [`Review: ${task.review.verdict} at ${task.review.at}: ${task.review.note}`] : []),
+    ...(task.cancelRequested ? [`Cancel requested at ${task.cancelRequested.at}: ${task.cancelRequested.reason}`] : []),
+    `Runs (results of older revisions are superseded and never current):\n${task.runs.map((run) => shortRun(run, run === current)).join("\n") || "(none yet)"}`,
+  ].join("\n\n");
+}
+
+function tool(definition: Omit<ToolDefinition<ManagerToolContext>, "execute"> & { run(input: JsonObject, ops: ManagerOps): Promise<string> }): ToolDefinition<ManagerToolContext> {
+  const { run, ...rest } = definition;
+  return {
+    ...rest,
+    async execute(input, execution): Promise<ToolOutput> {
+      try {
+        return { content: await run(input, execution.context.ops) };
+      } catch (error) {
+        if (error instanceof ManagerRuleError) return { content: error.message, isError: true };
+        throw error;
+      }
+    },
+  };
+}
+
+const ID = { type: "string", maxLength: 40 } as const;
+const CLOSED_TASK_STATUSES = new Set(["accepted", "abandoned", "cancelled"]);
+
+function stringList(input: JsonObject, name: string): string[] | undefined {
+  const value = input[name];
+  return Array.isArray(value) ? value.filter((item): item is string => typeof item === "string") : undefined;
+}
+
+export function createManagerTools(
+  agents: readonly WorkerAgentInfo[],
+  options: { readonly capabilities?: ManagerCapabilities; readonly environment?: ManagerEnvironment } = {},
+): ToolRegistry<ManagerToolContext> {
+  const registry = new ToolRegistry<ManagerToolContext>();
+  const accepting = agents.filter((agent) => agent.attachments);
+  const attachments: Record<string, JsonSchema> = accepting.length
+    ? {
+        attachments: {
+          type: "array",
+          maxItems: MANAGER_LIMITS.attachments,
+          items: { type: "string", minLength: 1, maxLength: 128 },
+          description: `Only for ${accepting.map((agent) => `${agent.name} (${agent.attachments})`).join("; ")}.`,
+        },
+      }
+    : {};
+  const basing = agents.filter((agent) => agent.base);
+  const base: Record<string, JsonSchema> = basing.length
+    ? { base: { type: "string", minLength: 1, maxLength: 200, description: `Starting point. Only for ${basing.map((agent) => `${agent.name} (${agent.base})`).join("; ")}.` } }
+    : {};
+  const tools: ToolDefinition<ManagerToolContext>[] = [
+    tool({
+      name: "list_tasks",
+      description: "Lists tasks with their status, optionally only those with one status. Without a status, closed tasks are limited to the 20 most recent.",
+      inputSchema: { type: "object", properties: { status: { type: "string", enum: [...TASK_STATUSES] } }, additionalProperties: false },
+      effect: "read",
+      concurrencySafe: true,
+      async run(input, ops) {
+        const status = text(input, "status");
+        const line = (task: Pick<Task, "id" | "agent" | "status" | "revision" | "attempt" | "title">) => `${task.id} [${task.agent}] ${task.status} r${task.revision}/a${task.attempt} ${task.title}`;
+        const indexed = ops.listTaskSummaries?.(status as TaskStatus | undefined);
+        if (indexed) return indexed.tasks.map(line).join("\n") + (indexed.omitted ? `\n(${indexed.omitted} older closed tasks omitted; filter by status to see them)` : "") || "(no tasks)";
+        const tasks = await ops.listTasks();
+        if (status) return tasks.filter((task) => task.status === status).map(line).join("\n") || "(no tasks)";
+        const open = tasks.filter((task) => !CLOSED_TASK_STATUSES.has(task.status));
+        const closed = tasks.filter((task) => CLOSED_TASK_STATUSES.has(task.status));
+        const recent = closed.slice(-20);
+        const omitted = closed.length - recent.length;
+        return [...open, ...recent].map(line).join("\n") + (omitted ? `\n(${omitted} older closed tasks omitted; filter by status to see them)` : "") || "(no tasks)";
+      },
+    }),
+    tool({
+      name: "get_task",
+      description: "Shows one task in full: instructions, notes, every run, and the complete answer of the current run.",
+      inputSchema: { type: "object", properties: { id: ID }, required: ["id"], additionalProperties: false },
+      effect: "read",
+      concurrencySafe: true,
+      maxResultChars: 40_000,
+      async run(input, ops) {
+        return describeTask(await ops.getTask(text(input, "id")!));
+      },
+    }),
+    tool({
+      name: "create_task",
+      description:
+        "Queues a task for a worker agent. origin: discovery (your own initiative), decision (follows a reviewed report decision; give report_id and decision_id), followup (continues a task; give parent_task_id), or exploration (tries an idea from your ideas list; limited to a share of the workers)." +
+        (options.capabilities?.monitors ? " For the initial investigation of an open monitor incident, use discovery with its incident_id. This returns the existing task if one already exists." : "") +
+        (options.capabilities?.monitorInvestigationAgents?.length ? ` Monitoring workers: ${options.capabilities.monitorInvestigationAgents.join(", ")}. Their validated incident investigations can run despite development review backlog. Investigate only; do not address the incident by changing the service.` : ""),
+      inputSchema: {
+        type: "object",
+        properties: {
+          title: { type: "string", minLength: 1, maxLength: MANAGER_LIMITS.titleChars },
+          agent: { type: "string", enum: agents.map((agent) => agent.name), description: "Worker agent that does the task." },
+          instructions: { type: "string", minLength: 1, maxLength: MANAGER_LIMITS.instructionChars, description: "Goal, context, deliverable and how to verify it." },
+          origin: { type: "string", enum: ["discovery", "decision", "followup", "exploration"] },
+          report_id: ID,
+          decision_id: { type: "string", maxLength: 8 },
+          parent_task_id: ID,
+          ...(options.capabilities?.monitors ? { incident_id: ID } : {}),
+          ...attachments,
+          ...base,
+        },
+        required: ["title", "agent", "instructions", "origin"],
+        additionalProperties: false,
+      },
+      effect: "write",
+      async run(input, ops) {
+        const origin: TaskOrigin = {
+          kind: text(input, "origin") as TaskOrigin["kind"],
+          ...(text(input, "report_id") ? { reportId: text(input, "report_id") } : {}),
+          ...(text(input, "decision_id") ? { decisionId: text(input, "decision_id") } : {}),
+          ...(text(input, "parent_task_id") ? { parentTaskId: text(input, "parent_task_id") } : {}),
+          ...(text(input, "incident_id") ? { incidentId: text(input, "incident_id") } : {}),
+        };
+        const list = stringList(input, "attachments");
+        const task = await ops.createTask({
+          title: text(input, "title")!,
+          agent: text(input, "agent")!,
+          instructions: text(input, "instructions")!,
+          origin,
+          ...(list ? { attachments: list } : {}),
+          ...(text(input, "base") ? { base: text(input, "base") } : {}),
+        });
+        return origin.incidentId ? `incident ${origin.incidentId}: ${task.id} (${task.status})` : `created ${task.id} (queued)`;
+      },
+    }),
+    tool({
+      name: "update_task",
+      description: "Changes the title, instructions, attachments or starting point of a queued, running, finished or interrupted task. A running worker is stopped; the task starts again as a new revision and older results become superseded.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          id: ID,
+          title: { type: "string", minLength: 1, maxLength: MANAGER_LIMITS.titleChars },
+          instructions: { type: "string", minLength: 1, maxLength: MANAGER_LIMITS.instructionChars },
+          ...attachments,
+          ...(basing.length ? { base: { type: "string", maxLength: 200, description: "New starting point; an empty string removes it." } } : {}),
+          note: { type: "string", minLength: 1, maxLength: MANAGER_LIMITS.noteChars, description: "Why the task changes." },
+        },
+        required: ["id", "note"],
+        additionalProperties: false,
+      },
+      effect: "write",
+      async run(input, ops) {
+        const list = stringList(input, "attachments");
+        const task = await ops.updateTask(text(input, "id")!, {
+          note: text(input, "note")!,
+          ...(text(input, "title") !== undefined ? { title: text(input, "title") } : {}),
+          ...(text(input, "instructions") !== undefined ? { instructions: text(input, "instructions") } : {}),
+          ...(list ? { attachments: list } : {}),
+          ...(text(input, "base") !== undefined ? { base: text(input, "base") } : {}),
+        });
+        return `${task.id} is now revision ${task.revision} (${task.status === "running" ? "its worker is being stopped; it will be queued again" : task.status})`;
+      },
+    }),
+    tool({
+      name: "cancel_task",
+      description: "Cancels a queued or running task; a running worker is stopped.",
+      inputSchema: { type: "object", properties: { id: ID, reason: { type: "string", minLength: 1, maxLength: MANAGER_LIMITS.noteChars } }, required: ["id", "reason"], additionalProperties: false },
+      effect: "write",
+      async run(input, ops) {
+        const task = await ops.cancelTask(text(input, "id")!, text(input, "reason")!);
+        return `${task.id} ${task.status === "cancelled" ? "cancelled" : "is being stopped and will be cancelled"}`;
+      },
+    }),
+    tool({
+      name: "review_task",
+      description: "Concludes a finished or interrupted task: accept the result, retry the same instructions with optional guidance, or abandon it.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          id: ID,
+          verdict: { type: "string", enum: ["accept", "retry", "abandon"] },
+          note: { type: "string", minLength: 1, maxLength: MANAGER_LIMITS.noteChars },
+          guidance: { type: "string", maxLength: MANAGER_LIMITS.guidanceChars, description: "Retry only: what the next attempt should do differently." },
+        },
+        required: ["id", "verdict", "note"],
+        additionalProperties: false,
+      },
+      effect: "write",
+      async run(input, ops) {
+        const task = await ops.reviewTask(text(input, "id")!, {
+          verdict: text(input, "verdict") as "accept" | "retry" | "abandon",
+          note: text(input, "note")!,
+          ...(text(input, "guidance") ? { guidance: text(input, "guidance") } : {}),
+        });
+        return `${task.id} is ${task.status}`;
+      },
+    }),
+    tool({
+      name: "list_reports",
+      description: "Lists recent reports with their status and pending decisions. Filter by status to focus on older work, or use read_report by ID.",
+      inputSchema: { type: "object", properties: { status: { type: "string", enum: [...REPORT_STATUSES] } }, additionalProperties: false },
+      effect: "read",
+      concurrencySafe: true,
+      async run(input, ops) {
+        const status = text(input, "status") as ReportStatus | undefined;
+        const reports = await ops.listReports(status ? [status] : undefined, 20);
+        return reports.map((report) => `${report.id} ${report.status} r${report.revision} ${report.pendingDecisions}/${report.decisions} pending: ${report.title}`).join("\n") || "(no reports)";
+      },
+    }),
+    tool({
+      name: "read_report",
+      description: "Returns the full Markdown of a report.",
+      inputSchema: { type: "object", properties: { id: ID }, required: ["id"], additionalProperties: false },
+      effect: "read",
+      concurrencySafe: true,
+      maxResultChars: 40_000,
+      run: (input, ops) => ops.readReport(text(input, "id")!),
+    }),
+    tool({
+      name: "write_report",
+      description: [
+        "Writes a report for the owner: a review document of finished work.",
+        "decisions: changes the owner must approve, with Markdown detail and your recommendation. Explain evidence, change, impact and risk in a structure that fits the work.",
+        "findings: finished investigations that need no decision, with Markdown detail. Legacy structured fields are also accepted instead of detail.",
+        "branches and tasks are kept in your audit record; the host adds each branch's changed files to the item.",
+        "replaces: earlier reports this one supersedes, for example when the owner asked for a rewrite. They are closed, and their pending decisions are carried over after yours; restate one to make it clearer, giving its source such as 'R-20261114-001 D1'.",
+        "Decisions the owner sent back for revision are not carried: answer each with a decision or finding whose source names it.",
+        ...(options.capabilities?.monitors ? ["Use incident_id for monitoring findings or decisions that deserve the owner's attention. Do not write periodic reports, report routine health, or repeat an unchanged incident. Explain evidence, impact and the remaining uncertainty or action. For an important update, replace the earlier report for the same incident. Do not include code deliverables in monitoring reports."] : []),
+      ].join(" "),
+      inputSchema: {
+        type: "object",
+        properties: {
+          title: { type: "string", minLength: 1, maxLength: 60, description: "Names the work itself, not its status." },
+          summary: { type: "string", minLength: 1, maxLength: REPORT_TEXT_LIMITS.summary },
+          ...(options.capabilities?.monitors ? { incident_id: ID } : {}),
+          decisions: {
+            type: "array",
+            maxItems: 5,
+            items: {
+              type: "object",
+              properties: {
+                title: { type: "string", minLength: 1, maxLength: 80, description: "The change, named by what it does." },
+                detail: { type: "string", minLength: 1, maxLength: REPORT_TEXT_LIMITS.background * 2 + REPORT_TEXT_LIMITS.change + REPORT_TEXT_LIMITS.impact + REPORT_TEXT_LIMITS.risk, description: "Markdown review body instead of the legacy detail fields. Use paragraphs, headings, lists, tables and code blocks as useful; cover evidence, change, impact and verification. Put file paths in backticks." },
+                background: { type: "string", minLength: 1, maxLength: REPORT_TEXT_LIMITS.background },
+                evidence: {
+                  type: "string",
+                  minLength: 1,
+                  maxLength: REPORT_TEXT_LIMITS.background,
+                  description: "For a fix: what already guards against the failure, why that is not enough, and the real cases (upload, log or run ids, user reports). For other changes: the concrete need.",
+                },
+                change: { type: "string", minLength: 1, maxLength: REPORT_TEXT_LIMITS.change },
+                impact: { type: "string", minLength: 1, maxLength: REPORT_TEXT_LIMITS.impact },
+                risk: { type: "string", minLength: 1, maxLength: REPORT_TEXT_LIMITS.risk },
+                recommendation: { type: "string", minLength: 1, maxLength: REPORT_TEXT_LIMITS.recommendation },
+                branches: { type: "array", maxItems: MANAGER_LIMITS.deliverablesPerDecision, items: { type: "string", minLength: 1, maxLength: 200 }, description: "Every branch to merge if approved." },
+                tasks: { type: "array", maxItems: 20, items: ID },
+                source: { type: "string", maxLength: 30, description: "Only when restating a pending decision, or answering a revision request, of a replaced report." },
+              },
+              required: ["title", "recommendation"],
+              additionalProperties: false,
+            },
+          },
+          findings: {
+            type: "array",
+            maxItems: MANAGER_LIMITS.findingsPerReport,
+            items: {
+              type: "object",
+              properties: {
+                title: { type: "string", minLength: 1, maxLength: 80, description: "What was investigated." },
+                detail: { type: "string", minLength: 1, maxLength: REPORT_TEXT_LIMITS.background + REPORT_TEXT_LIMITS.change + REPORT_TEXT_LIMITS.impact + REPORT_TEXT_LIMITS.recommendation, description: "Markdown investigation body instead of legacy fields: evidence, conclusions, impact and any next step. Choose the structure that best explains the finding." },
+                background: { type: "string", minLength: 1, maxLength: REPORT_TEXT_LIMITS.background },
+                finding: { type: "string", minLength: 1, maxLength: REPORT_TEXT_LIMITS.change },
+                impact: { type: "string", minLength: 1, maxLength: REPORT_TEXT_LIMITS.impact },
+                next: { type: "string", maxLength: REPORT_TEXT_LIMITS.recommendation },
+                tasks: { type: "array", maxItems: 20, items: ID },
+                source: { type: "string", maxLength: 30, description: "Only when answering a revision request of a replaced report, such as 'R-20261114-001 D2'." },
+              },
+              required: ["title"],
+              additionalProperties: false,
+            },
+          },
+          ideas: { type: "string", maxLength: REPORT_TEXT_LIMITS.ideas },
+          notices: { type: "string", maxLength: REPORT_TEXT_LIMITS.notices },
+          replaces: { type: "array", maxItems: MANAGER_LIMITS.replacedReports, items: ID, description: "Ids of earlier reports this one supersedes." },
+        },
+        required: ["title", "summary"],
+        additionalProperties: false,
+      },
+      effect: "write",
+      async run(input, ops) {
+        type DecisionInput = { title: string; detail?: string; background?: string; evidence?: string; change?: string; impact?: string; risk?: string; recommendation: string; branches?: string[]; tasks?: string[]; source?: string };
+        type FindingInput = { title: string; detail?: string; background?: string; finding?: string; impact?: string; next?: string; tasks?: string[]; source?: string };
+        const fields = (pairs: [string, string | undefined][]) =>
+          pairs
+            .filter(([, value]) => value?.trim())
+            .map(([label, value]) => `**${label}**：${value!.trim()}`)
+            .join("\n\n");
+        const detailOf = (detail: string | undefined, required: [string, string | undefined][], optional: [string, string | undefined][] = []) => {
+          if (detail?.trim()) return detail.trim();
+          if (required.some(([, value]) => !value?.trim())) throw new Error("provide Markdown detail or all legacy detail fields");
+          return fields([...required, ...optional]);
+        };
+        const decisions = (Array.isArray(input.decisions) ? (input.decisions as DecisionInput[]) : []).map((item) => ({
+          title: item.title,
+          detail: detailOf(item.detail, [
+            ["背景", item.background],
+            ["依据", item.evidence],
+            ["改动", item.change],
+            ["影响范围", item.impact],
+            ["风险与验证", item.risk],
+          ]),
+          proposal: item.recommendation,
+          ...(item.branches?.length ? { deliverables: item.branches } : {}),
+          ...(item.tasks?.length ? { tasks: item.tasks } : {}),
+          ...(item.source ? { source: item.source } : {}),
+        }));
+        const findings = (Array.isArray(input.findings) ? (input.findings as FindingInput[]) : []).map((item) => ({
+          title: item.title,
+          detail: detailOf(item.detail, [
+            ["背景", item.background],
+            ["结论", item.finding],
+            ["影响", item.impact],
+          ], [["下一步", item.next]]),
+          ...(item.tasks?.length ? { tasks: item.tasks } : {}),
+          ...(item.source ? { source: item.source } : {}),
+        }));
+        const meta = await ops.writeReport({
+          title: text(input, "title")!,
+          ...(text(input, "incident_id") ? { incidentId: text(input, "incident_id") } : {}),
+          draft: {
+            summary: text(input, "summary")!,
+            decisions,
+            findings,
+            ...(text(input, "ideas") ? { ideas: text(input, "ideas") } : {}),
+            ...(text(input, "notices") ? { notices: text(input, "notices") } : {}),
+          },
+          ...(Array.isArray(input.replaces) ? { replaces: input.replaces as string[] } : {}),
+        });
+        return [
+          `wrote ${meta.id} (${meta.status})`,
+          ...(meta.replaced.length ? [`closed ${meta.replaced.join(", ")}`] : []),
+          ...(meta.keptOpen.length ? [`the owner changed ${meta.keptOpen.join(", ")} meanwhile, so it stays open; read it again`] : []),
+        ].join("; ");
+      },
+    }),
+    tool({
+      name: "acknowledge_report",
+      description: "Marks a reviewed report as handled and records what you did about its decisions and comments. A report with decisions still pending goes back to the owner as awaiting review.",
+      inputSchema: { type: "object", properties: { id: ID, note: { type: "string", minLength: 1, maxLength: 4_000 } }, required: ["id", "note"], additionalProperties: false },
+      effect: "write",
+      async run(input, ops) {
+        const meta = await ops.acknowledgeReport(text(input, "id")!, text(input, "note")!);
+        return `${meta.id} is ${meta.status}`;
+      },
+    }),
+    tool({
+      name: "update_notes",
+      description: "Replaces your notes, the only memory you keep between cycles. Keep plans, open threads and what to check next; drop what is done.",
+      inputSchema: { type: "object", properties: { text: { type: "string", maxLength: MANAGER_LIMITS.notesChars } }, required: ["text"], additionalProperties: false },
+      effect: "write",
+      async run(input, ops) {
+        await ops.updateNotes(text(input, "text")!);
+        return "notes saved";
+      },
+    }),
+    tool({
+      name: "update_ideas",
+      description: "Replaces your ideas list: improvements, better ways of working and new uses of agents that you may explore or propose. Write one list item per idea, with its status (new, exploring with task id, shared in report id).",
+      inputSchema: { type: "object", properties: { text: { type: "string", maxLength: MANAGER_LIMITS.notesChars } }, required: ["text"], additionalProperties: false },
+      effect: "write",
+      async run(input, ops) {
+        await ops.updateIdeas(text(input, "text")!);
+        return "ideas saved";
+      },
+    }),
+    tool({
+      name: "update_lessons",
+      description: "Replaces your lessons: durable rules about what works, what the owner values, what wastes effort and what the owner rejects, one plain sentence each. Set retrospective when this update concludes a retrospective.",
+      inputSchema: {
+        type: "object",
+        properties: { text: { type: "string", maxLength: MANAGER_LIMITS.lessonsChars }, retrospective: { type: "boolean" } },
+        required: ["text"],
+        additionalProperties: false,
+      },
+      effect: "write",
+      async run(input, ops) {
+        await ops.updateLessons(text(input, "text")!, input.retrospective === true);
+        return input.retrospective === true ? "lessons saved; retrospective recorded" : "lessons saved";
+      },
+    }),
+    tool({
+      name: "read_artifact",
+      description: "Reads a saved output of a task run (the file path shown with the artifact), up to 30000 characters from offset.",
+      inputSchema: {
+        type: "object",
+        properties: { task_id: ID, file: { type: "string", minLength: 1, maxLength: 300 }, offset: { type: "integer", minimum: 0 } },
+        required: ["task_id", "file"],
+        additionalProperties: false,
+      },
+      effect: "read",
+      concurrencySafe: true,
+      maxResultChars: 32_000,
+      run: (input, ops) => ops.readArtifact(text(input, "task_id")!, text(input, "file")!, typeof input.offset === "number" ? input.offset : 0),
+    }),
+    tool({
+      name: "set_schedule",
+      description: `Changes your own schedule: wake-up interval (${SETTING_LIMITS.wakeIntervalMin.min}-${SETTING_LIMITS.wakeIntervalMin.max} minutes), whether you look for new work, and how many workers run at once (${SETTING_LIMITS.concurrency.min}-${SETTING_LIMITS.concurrency.max}). Before choosing a long interval, consider an authorized small experiment and record why it should wait. VS Code reviews do not wake you; read them on the next cycle.`,
+      inputSchema: {
+        type: "object",
+        properties: {
+          wake_interval_min: { type: "integer", minimum: SETTING_LIMITS.wakeIntervalMin.min, maximum: SETTING_LIMITS.wakeIntervalMin.max },
+          discovery: { type: "boolean" },
+          concurrency: { type: "integer", minimum: SETTING_LIMITS.concurrency.min, maximum: SETTING_LIMITS.concurrency.max },
+          reason: { type: "string", minLength: 1, maxLength: MANAGER_LIMITS.noteChars },
+        },
+        required: ["reason"],
+        additionalProperties: false,
+      },
+      effect: "write",
+      async run(input, ops) {
+        const settings = await ops.setSchedule(
+          {
+            ...(typeof input.wake_interval_min === "number" ? { wakeIntervalMin: input.wake_interval_min } : {}),
+            ...(typeof input.discovery === "boolean" ? { discovery: input.discovery } : {}),
+            ...(typeof input.concurrency === "number" ? { concurrency: input.concurrency } : {}),
+          },
+          text(input, "reason")!,
+        );
+        return `schedule now: wake-up every ${settings.wakeIntervalMin} min, discovery ${settings.discovery ? "on" : "off"}, concurrency ${settings.concurrency}`;
+      },
+    }),
+  ];
+  const notifications: ToolDefinition<ManagerToolContext>[] = [
+    tool({
+      name: "notify_owner",
+      description: "Sends the owner a short urgent notice pointing to a report. Only for matters that need attention soon; limited per day and once per report.",
+      inputSchema: { type: "object", properties: { report_id: ID, reason: { type: "string", minLength: 1, maxLength: 300 } }, required: ["report_id", "reason"], additionalProperties: false },
+      effect: "external",
+      run: (input, ops) => ops.notifyOwner(text(input, "report_id")!, text(input, "reason")!),
+    }),
+    tool({
+      name: "begin_risky_action",
+      description:
+        "Posts a standing notice to the owner before an action that could stop you or leave you unable to recover. Returns the notice id; end it with end_risky_action once you know how the action went.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          action: { type: "string", minLength: 1, maxLength: MANAGER_LIMITS.noteChars, description: "What you are about to do and why." },
+          recovery: { type: "string", minLength: 1, maxLength: MANAGER_LIMITS.noteChars, description: "How the owner can bring you back if you do not recover." },
+        },
+        required: ["action", "recovery"],
+        additionalProperties: false,
+      },
+      effect: "external",
+      async run(input, ops) {
+        const notice = await ops.beginRiskyAction(text(input, "action")!, text(input, "recovery")!);
+        return `posted risk notice ${notice.id}; do the action, check that you still work, then end it`;
+      },
+    }),
+    tool({
+      name: "end_risky_action",
+      description: "Ends a risk notice: ok withdraws it so the owner is not disturbed; problem leaves it for the owner with your note.",
+      inputSchema: {
+        type: "object",
+        properties: { id: ID, outcome: { type: "string", enum: ["ok", "problem"] }, note: { type: "string", minLength: 1, maxLength: MANAGER_LIMITS.noteChars } },
+        required: ["id", "outcome", "note"],
+        additionalProperties: false,
+      },
+      effect: "external",
+      run: (input, ops) => ops.endRiskyAction(text(input, "id")!, text(input, "outcome") as "ok" | "problem", text(input, "note")!),
+    }),
+  ];
+  if (options.capabilities?.notifications) tools.push(...notifications);
+  if (options.capabilities?.landing) {
+    tools.push(
+      tool({
+        name: "land_changes",
+        description: "Writes reviewed test changes into the owner's working copy, uncommitted. Requires an accepted successful review of the branch's exact commit, and refuses if it moved or the changes do not qualify.",
+        inputSchema: {
+          type: "object",
+          properties: {
+            branch: { type: "string", minLength: 1, maxLength: 200 },
+            note: { type: "string", minLength: 1, maxLength: MANAGER_LIMITS.noteChars, description: "What the change is, for the record." },
+          },
+          required: ["branch", "note"],
+          additionalProperties: false,
+        },
+        effect: "external",
+        run: (input, ops) => ops.landChanges(text(input, "branch")!, text(input, "note")!),
+      }),
+    );
+  }
+  const risky = new Set(options.environment?.riskyTools ?? []);
+  for (const extra of options.environment?.tools ?? []) {
+    if (!risky.has(extra.name)) {
+      tools.push(extra);
+      continue;
+    }
+    tools.push({
+      ...extra,
+      async execute(input, execution) {
+        if ((await execution.context.ops.openRiskNotices()).length === 0) {
+          return { content: `${extra.name} could stop you; call begin_risky_action first`, isError: true };
+        }
+        return extra.execute(input, execution);
+      },
+    });
+  }
+  for (const definition of tools) registry.register(definition);
+  return registry;
+}
+
+export const MANAGER_RUN_LIMITS: Partial<RunLimits> = Object.freeze({ maxTurns: 60, maxToolCalls: 300, maxDurationMs: 40 * 60_000 });
+// Character limits of report fields: enough to explain a change, short enough to read.
+export const REPORT_TEXT_LIMITS = Object.freeze({ summary: 400, background: 600, change: 1_500, impact: 600, risk: 600, recommendation: 200, ideas: 1_200, notices: 600 });
+
+// Append-only JSONL diagnostics of one cycle; writing never fails the cycle.
+export function openCycleTrace(directory: string, cycleId: string): { sink: TraceSink; close(): void } {
+  let fd: number | undefined;
+  try {
+    mkdirSync(directory, { recursive: true, mode: 0o700 });
+    fd = openSync(path.join(directory, `${cycleId}.jsonl`), "a", 0o600);
+  } catch {
+    fd = undefined;
+  }
+  return {
+    sink(record) {
+      if (fd === undefined) return;
+      try {
+        writeSync(fd, `${JSON.stringify(record)}\n`);
+      } catch {
+        // Best effort.
+      }
+    },
+    close() {
+      if (fd !== undefined) closeSync(fd);
+      fd = undefined;
+    },
+  };
+}
+
+export type ModelCycleOptions = {
+  readonly model: ModelAdapter;
+  // For context summaries inside a cycle.
+  readonly lightModel?: ModelAdapter;
+  readonly limits?: Partial<RunLimits>;
+  readonly allowedTools?: readonly string[];
+  readonly contextBudget?: ContextBudget;
+  // Directory for one trace file per cycle; omitted disables cycle traces.
+  readonly traceDirectory?: string;
+  readonly environment?: ManagerEnvironment;
+};
+
+// A cycle is one agent run of the manager with only the manager tools; the situation is its input.
+export function createModelCycle(options: ModelCycleOptions): CycleRunner {
+  return async ({ cycleId, situation, ops, signal }) => {
+    const capabilities = ops.capabilities();
+    const tools = createManagerTools(ops.agents(), { capabilities, ...(options.environment ? { environment: options.environment } : {}) });
+    const trace = options.traceDirectory ? openCycleTrace(options.traceDirectory, cycleId) : undefined;
+    try {
+      const result = await runToCompletion({
+        agent: new ManagerAgent(capabilities, options.environment),
+        model: options.model,
+        ...(options.lightModel ? { lightModel: options.lightModel } : {}),
+        tools,
+        allowedTools: options.allowedTools ?? tools.names(),
+        policy: effectPolicy<ManagerToolContext>(["read", "write", "external"]),
+        context: { ops },
+        input: situation,
+        limits: { ...MANAGER_RUN_LIMITS, ...options.limits },
+        ...(options.contextBudget ? { contextBudget: options.contextBudget } : {}),
+        signal,
+        runId: cycleId,
+        answerOnLimit: true,
+        ...(trace ? { trace: trace.sink } : {}),
+      });
+      return { status: result.status, summary: result.finalText, ...(result.error ? { error: result.error } : {}), usage: result.usage };
+    } finally {
+      trace?.close();
+    }
+  };
+}

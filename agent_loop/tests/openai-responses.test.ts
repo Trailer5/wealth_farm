@@ -1,0 +1,170 @@
+import assert from "node:assert/strict";
+import { describe, it } from "node:test";
+import { runToCompletion } from "../src/core/loop.ts";
+import type { Message } from "../src/core/types.ts";
+import { allow } from "../src/policy/policy.ts";
+import { OpenAIResponsesModel, parseResponse } from "../src/providers/openai-responses.ts";
+import { ToolRegistry } from "../src/tools/registry.ts";
+import { TestAgent } from "./helpers.ts";
+
+type Captured = { url: string; body: Record<string, unknown> };
+
+function fakeFetch(responses: Response[], captured: Captured[]): typeof fetch {
+  return (async (url: string | URL | Request, init?: RequestInit) => {
+    captured.push({ url: String(url), body: JSON.parse(String(init?.body)) });
+    const next = responses.shift();
+    if (!next) throw new Error("no fake response left");
+    return next;
+  }) as typeof fetch;
+}
+
+const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
+const reasoning = { type: "reasoning", id: "rs_1", summary: [], encrypted_content: "opaque" };
+
+describe("OpenAIResponsesModel", () => {
+  it("preserves cache reads, writes and reasoning without inventing missing metrics", () => {
+    const usage = (details: unknown) => parseResponse({ status: "completed", output: [], usage: { input_tokens: 100, output_tokens: 20, ...details as object } }).usage;
+    assert.deepEqual(usage({ input_tokens_details: { cached_tokens: 90, cache_write_tokens: 5 }, output_tokens_details: { reasoning_tokens: 12 } }), {
+      inputTokens: 100, outputTokens: 20, cachedInputTokens: 90, cacheReportedInputTokens: 100, cacheWriteInputTokens: 5, reasoningTokens: 12,
+    });
+    assert.deepEqual(usage({ input_tokens_details: { cached_tokens: 0, cache_write_tokens: 0 }, output_tokens_details: { reasoning_tokens: 0 } }), {
+      inputTokens: 100, outputTokens: 20, cachedInputTokens: 0, cacheReportedInputTokens: 100, cacheWriteInputTokens: 0, reasoningTokens: 0,
+    });
+    for (const cached_tokens of [undefined, null, "90", -1, 101, 1.5]) {
+      assert.deepEqual(usage({ input_tokens_details: { cached_tokens } }), { inputTokens: 100, outputTokens: 20 });
+    }
+    assert.deepEqual(usage({}), { inputTokens: 100, outputTokens: 20 });
+  });
+
+  it("sends instructions, items, tools and effort, and maps calls, reasoning and cost back", async () => {
+    const captured: Captured[] = [];
+    const model = new OpenAIResponsesModel({
+      baseUrl: "https://gateway.example/v1/",
+      model: "m",
+      reasoningEffort: "xhigh",
+      fetch: fakeFetch(
+        [
+          json({
+            status: "completed",
+            output: [reasoning, { type: "function_call", call_id: "call_2", name: "echo", arguments: '{"text":"b"}' }],
+            usage: { input_tokens: 30, output_tokens: 5, total_cost: 0.002 },
+          }),
+        ],
+        captured,
+      ),
+    });
+    const messages: Message[] = [
+      { role: "system", content: "sys" },
+      { role: "user", content: "hi" },
+      { role: "assistant", content: "", toolCalls: [{ id: "call_1", name: "echo", arguments: '{"text":"a"}' }], providerItems: [{ type: "reasoning", id: "rs_0", encrypted_content: "x" }] },
+      { role: "tool", toolCallId: "call_1", content: "echo:a" },
+    ];
+    const response = await model.generate(
+      { messages, tools: [{ name: "echo", description: "Echo", inputSchema: { type: "object", additionalProperties: false, properties: {} } }] },
+      new AbortController().signal,
+    );
+    assert.equal(captured[0]!.url, "https://gateway.example/v1/responses");
+    const body = captured[0]!.body;
+    assert.equal(body.instructions, "sys");
+    assert.deepEqual(body.input, [
+      { role: "user", content: "hi" },
+      { type: "reasoning", id: "rs_0", encrypted_content: "x" },
+      { type: "function_call", call_id: "call_1", name: "echo", arguments: '{"text":"a"}' },
+      { type: "function_call_output", call_id: "call_1", output: "echo:a" },
+    ]);
+    assert.deepEqual(body.reasoning, { effort: "xhigh" });
+    assert.deepEqual(body.include, ["reasoning.encrypted_content"]);
+    assert.equal(body.store, false);
+    assert.equal((body.tools as { name: string }[])[0]!.name, "echo");
+    assert.deepEqual(response, {
+      content: "",
+      toolCalls: [{ id: "call_2", name: "echo", arguments: '{"text":"b"}' }],
+      finishReason: "tool_calls",
+      usage: { inputTokens: 30, outputTokens: 5, cost: 0.002 },
+      providerItems: [reasoning],
+    });
+  });
+
+  it("streams text deltas and returns the final response", async () => {
+    const events = [
+      { type: "response.created", response: { status: "in_progress", output: [] } },
+      { type: "response.output_text.delta", delta: "Hel" },
+      { type: "response.output_text.delta", delta: "lo" },
+      { type: "response.completed", response: { status: "completed", model: "resolved-model", output: [{ type: "message", content: [{ type: "output_text", text: "Hello" }] }], usage: { input_tokens: 3, output_tokens: 1, input_tokens_details: { cached_tokens: 2 }, output_tokens_details: { reasoning_tokens: 0 } } } },
+    ];
+    const stream = events.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join("");
+    const deltas: string[] = [];
+    const model = new OpenAIResponsesModel({
+      baseUrl: "https://gateway.example/v1",
+      model: "m",
+      stream: true,
+      fetch: fakeFetch([new Response(stream, { headers: { "Content-Type": "text/event-stream" } })], []),
+    });
+    const response = await model.generate({ messages: [{ role: "user", content: "hi" }], tools: [] }, new AbortController().signal, { onTextDelta: (text) => deltas.push(text) });
+    assert.deepEqual(deltas, ["Hel", "lo"]);
+    assert.equal(response.content, "Hello");
+    assert.equal(response.finishReason, "stop");
+    assert.equal(response.model, "resolved-model");
+    assert.deepEqual(response.usage, { inputTokens: 3, outputTokens: 1, cachedInputTokens: 2, cacheReportedInputTokens: 3, reasoningTokens: 0 });
+  });
+
+  it("reports truncation and failures", () => {
+    assert.equal(parseResponse({ status: "incomplete", incomplete_details: { reason: "max_output_tokens" }, output: [] }).finishReason, "length");
+    assert.throws(() => parseResponse({ status: "failed", error: { message: "boom" }, output: [] }), /boom/);
+    assert.throws(() => parseResponse({ status: "completed" }), /no output/);
+  });
+
+  it("traces bounded stream diagnostics without retrying a partial response", async () => {
+    const created = 'data: {"type":"response.created","response":{"id":"resp_test"}}\n\n';
+    const delta = 'data: {"type":"response.output_text.delta","delta":"partial text"}\n\n';
+    const interrupted = new ReadableStream<Uint8Array>({
+      pull(controller) { controller.error(new Error("terminated")); },
+    });
+    for (const fixture of [
+      { body: created + delta, end: "eof", events: 2, lastEvent: "response.output_text.delta" },
+      { body: created + delta + "data: [DONE]\n\n", end: "done", events: 2, lastEvent: "response.output_text.delta" },
+      { body: created + 'data: {"type":"error","message":"rate limit"}\n\n', end: "stream_error", events: 2, lastEvent: "error" },
+      { body: created + "data: not JSON\n\n", end: "invalid_event", events: 2, lastEvent: "response.created" },
+      { body: created + 'data: {"type":"response.failed","response":{"status":"failed","error":{"message":"failed"}}}\n\n', end: "terminal", events: 2, lastEvent: "response.failed" },
+      { body: interrupted, end: "read_error", events: 0 },
+    ]) {
+      const captured: Captured[] = [];
+      const headers = { "Content-Type": "text/event-stream", "apim-request-id": "gateway-test", "x-request-id": "invalid id", "x-private": "not recorded" };
+      const model = new OpenAIResponsesModel({
+        baseUrl: "https://gateway.example/v1", model: "m", stream: true,
+        fetch: fakeFetch([new Response(fixture.body, { headers })], captured),
+      });
+      const failures: unknown[] = [];
+      const result = await runToCompletion({
+        agent: new TestAgent([]), model, tools: new ToolRegistry(), allowedTools: [],
+        policy: { name: "allow", decide: () => allow() }, context: {}, input: "go",
+        trace: (event) => { if (event.type === "model_call") failures.push(event.streamDiagnostics); },
+      });
+      assert.equal(result.status, "model_error");
+      assert.equal(captured.length, 1);
+      assert.deepEqual(failures, [{ httpStatus: 200, requestIds: { "apim-request-id": "gateway-test" }, events: fixture.events,
+        end: fixture.end, ...(fixture.lastEvent ? { responseId: "resp_test", lastEvent: fixture.lastEvent } : {}) }]);
+    }
+  });
+
+  it("keeps reasoning items across turns of a run and sums the reported cost", async () => {
+    const captured: Captured[] = [];
+    const model = new OpenAIResponsesModel({
+      baseUrl: "https://gateway.example/v1",
+      model: "m",
+      reasoningEffort: "high",
+      fetch: fakeFetch(
+        [
+          json({ status: "completed", output: [reasoning, { type: "function_call", call_id: "c1", name: "echo", arguments: "{}" }], usage: { input_tokens: 10, output_tokens: 2, total_cost: 0.01 } }),
+          json({ status: "completed", output: [{ type: "message", content: [{ type: "output_text", text: "done" }] }], usage: { input_tokens: 20, output_tokens: 3, total_cost: 0.02 } }),
+        ],
+        captured,
+      ),
+    });
+    const tools = new ToolRegistry().register({ name: "echo", description: "Echo", effect: "read", inputSchema: { type: "object", additionalProperties: true, properties: {} }, execute: () => ({ content: "ok" }) });
+    const result = await runToCompletion({ agent: new TestAgent(["echo"]), model, tools, allowedTools: ["echo"], policy: { name: "allow", decide: () => allow() }, context: {}, input: "go" });
+    assert.equal(result.status, "completed");
+    assert.deepEqual((captured[1]!.body.input as unknown[])[1], reasoning, "the reasoning item goes back with the next request");
+    assert.deepEqual(result.usage, { inputTokens: 30, outputTokens: 5, cost: 0.03 });
+  });
+});

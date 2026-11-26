@@ -1,0 +1,27 @@
+import assert from "node:assert/strict";
+import { REVIEW_VERSION } from "../../../ai_harness/manager/review_contract/protocol.ts";
+import { requestWsl, validateTarget } from "../../../ai_harness/manager/vscode/src/wsl.ts";
+
+const [runtimeRoot, config, id, title] = process.argv.slice(2);
+assert.match(config, /^\/var\/tmp\/wfm-[a-zA-Z0-9]{6}\/manager\.json$/);
+assert.equal(runtimeRoot, `${config.slice(0, -"/manager.json".length)}/runtime/agent_loop`);
+const target = validateTarget({ runtimeRoot, config });
+assert.ok(target);
+const version = REVIEW_VERSION;
+const signal = new AbortController().signal;
+const list = await requestWsl(target, { version, op: "listReports", query: title, offset: 0, limit: 1 }, signal);
+if (!list.ok) assert.fail(JSON.stringify(list.error));
+assert.equal(list.op, "listReports");
+assert.ok("reports" in list.data);
+assert.deepEqual(list.data.reports.map((report) => report.id), [id]);
+const loaded = await requestWsl(target, { version, op: "getReport", id }, signal);
+assert.ok(loaded.ok && "tag" in loaded.data);
+const comment = "\u5ba1\u9605\u4f20\u8f93 'quotes' & spaces";
+const request = { version, op: "saveReview", id, tag: loaded.data.tag, decisions: [{ id: "D1", decision: "revise", comment }] } as const;
+const save = { ...request, decisions: [...request.decisions] };
+const saved = await requestWsl(target, save, signal);
+assert.ok(saved.ok && "report" in saved.data);
+assert.equal(saved.data.report.decisions[0]?.comment, comment);
+const stale = await requestWsl(target, save, signal);
+assert.ok(!stale.ok && stale.error.code === "conflict");
+console.log("Windows extension WSL transport: UTF-8 list/detail, review round-trip, stale-tag conflict passed.");
