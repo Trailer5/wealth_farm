@@ -68,7 +68,7 @@ export async function executeOwnerReview(configFile: string, input: unknown): Pr
     }
     if (request.op === "controlManager") {
       if (!await control(store, configFile, { ...config, manager: config.manager }, request.action)) {
-        return reviewFailure("unavailable", "此实例或运行状态不支持该操作。正式启动请使用绑定配置和服务的宿主命令。");
+        return reviewFailure("unavailable", "此实例或服务状态不支持该操作。启动需要已安装且绑定正确的正式服务。");
       }
       return { version: REVIEW_VERSION, ok: true, op: request.op, data: { accepted: true } };
     }
@@ -129,7 +129,7 @@ export async function executeOwnerReview(configFile: string, input: unknown): Pr
 
 export async function ownerReviewMain(args: readonly string[]): Promise<number> {
   if (args.length === 1 && args[0] === "--help") {
-    stdout.write("Usage: manager owner-review --config FILE\nRead one bounded UTF-8 JSON request from stdin (version 1).\nRead: listReports [group: active|completed], getReport, getOverview, getTask (report id, task, optional audited run), getDiff (report id, decision, commit, reference, file).\nWrite: saveReview (requires read tag, does not wake or merge; pilot/calendar are read-only); controlManager (wake a running non-pilot host or stop a bound systemd unit; never starts).\nResponds with one versioned JSON envelope.\n");
+    stdout.write("Usage: manager owner-review --config FILE\nRead one bounded UTF-8 JSON request from stdin (version 1).\nRead: listReports [group: active|completed], getReport, getOverview, getTask (report id, task, optional audited run), getDiff (report id, decision, commit, reference, file).\nWrite: saveReview (requires read tag, does not wake or merge; pilot/calendar are read-only); controlManager (wake a running non-pilot host, stop a bound unit, or start the bound formal unit after host preflight).\nResponds with one versioned JSON envelope.\n");
     return 0;
   }
   let response: ReviewResponse;

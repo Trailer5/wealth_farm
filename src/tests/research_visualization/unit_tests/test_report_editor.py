@@ -1,5 +1,6 @@
 import base64
 import json
+import sqlite3
 import subprocess
 import sys
 import unittest
@@ -46,7 +47,8 @@ class TestReportEditor(unittest.TestCase):
         page = self.archive.list_reports(limit=1)
         self.assertEqual(page["reports"][0]["sha256"], saved["sha256"])
         self.assertEqual(self.archive.list_reports(offset=page["next_offset"])["reports"][0]["source_path"], "report/second.md")
-        self.assertEqual(self.send("list", query="NEW BODY 5%_ \u6d4b\u8bd5")["data"]["reports"], [{**saved, "category": "unclassified"}])
+        self.assertEqual(self.send("list", query="NEW BODY 5%_ \u6d4b\u8bd5")["data"]["reports"],
+                 [{**saved, "category": "unclassified", "audience": "material", "published_at": older["archived_at"], "tags": []}])
         self.assertEqual(self.send("list", query="old body")["data"]["reports"], [])
         self.assertEqual(self.send("list", since="2999-01-01")["data"]["reports"], [])
         self.assertEqual(self.send("save", ref=ref, sha256=older["sha256"], body="stale")["code"], "conflict")
@@ -79,15 +81,37 @@ class TestReportEditor(unittest.TestCase):
         material = self.add("stock-\u57fa\u7840\u7814\u7a76\u5305-2026.md", b"shared")
         unclassified = self.add("unknown.md", b"shared")
         before = self.db.read_bytes()
-        self.assertEqual(self.archive.list_reports(category="review", query="shared", limit=1)["reports"], [{**review, "category": "review"}])
-        self.assertEqual(self.archive.list_reports(category="material")["reports"], [{**material, "category": "material"}])
-        self.assertEqual(self.archive.list_reports(category="unclassified")["reports"], [{**unclassified, "category": "unclassified"}])
+        self.assertEqual(self.archive.list_reports(category="review", query="shared", limit=1)["reports"][0]["sha256"], review["sha256"])
+        self.assertEqual({row["source_path"] for row in self.archive.list_reports(audience="material")["reports"]},
+                 {material["source_path"], unclassified["source_path"]})
         self.assertEqual(self.db.read_bytes(), before)
         self.assertTrue(self.send("classify", ref=review["source_path"], category="reference")["ok"])
         self.archive.add_files(self.root, [self.root / "\u4e8b\u4ef6\u7814\u7a76-case.md"], category="review")
         self.archive.add_files(self.root, [self.root / "unknown.md"], category="review")
         revised = self.archive.revise_markdown(unclassified["source_path"], unclassified["sha256"], b"updated")
-        self.assertEqual(self.send("list", category="review")["data"]["reports"], [{**revised, "category": "review"}])
+        self.assertEqual([row["sha256"] for row in self.send("list", category="review")["data"]["reports"]], [revised["sha256"]])
         self.assertEqual(self.send("classify", ref="report/missing.md", category="review")["code"], "not_found")
-        self.assertEqual(self.archive.list_reports(category="reference")["reports"], [{**review, "category": "reference"}])
+        self.assertEqual([row["source_path"] for row in self.archive.list_reports(audience="user")["reports"]],
+                         [revised["source_path"], review["source_path"]])
         self.assertEqual(self.archive.read(review["source_path"]), (review, b"shared"))
+
+    def test_catalog_tags_and_first_publication_survive_revisions(self):
+        published = self.add("publication.md", b"old publication")
+        material = self.add("material.md", b"other material")
+        ref = published["source_path"]
+        with sqlite3.connect(self.db) as connection:
+            connection.execute("UPDATE report_artifacts SET archived_at = '2025-01-01T00:00:00Z' WHERE source_path = ?", (ref,))
+        self.archive.add_files(self.root, [self.root / "publication.md"], audience="user", tags=["AI", "ai", "Review"])
+        self.archive.add_files(self.root, [self.root / "material.md"], audience="material", tags=["ai"])
+        revised = self.archive.revise_markdown(ref, published["sha256"], b"new publication")
+        self.assertEqual(self.archive.list_reports(audience="user", since="2025-01-02")["reports"], [])
+        rows = self.send("list", audience="user", before="2025-01-02", query="New", tag="ai")["data"]["reports"]
+        self.assertEqual([(row["sha256"], row["tags"]) for row in rows], [(revised["sha256"], ["AI", "Review"])])
+        self.assertTrue(self.send("metadata", ref=ref, audience="material", tags=["Research"])["ok"])
+        self.assertEqual(self.send("metadata", ref=ref, audience="user", tags=["a,b"])["code"], "invalid")
+        self.archive.add_files(self.root, [self.root / "publication.md"], audience="user", tags=["New"])
+        self.assertEqual(self.archive.list_reports(audience="user")["reports"], [])
+        self.assertEqual(self.archive.list_reports(audience="material", tag="research")["reports"][0]["source_path"], ref)
+        with sqlite3.connect(self.db) as connection:
+            self.assertEqual(connection.execute("SELECT count(*) FROM user_reports").fetchone()[0], 0)
+            self.assertEqual({row[0] for row in connection.execute("SELECT source_path FROM research_materials")}, {ref, material["source_path"]})

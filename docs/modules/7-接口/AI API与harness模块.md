@@ -127,7 +127,7 @@ $formal = @{
 
 Windows CLI 默认仍指向历史试点，正式实例按示例显式指定目标。`status` 显示选定的配置和 unit、systemd 状态、Host 是否能应答及待审报告；unit 已安装但绑定不匹配时拒绝混查，未安装时显示 `LoadState=not-found` 并继续读取配置状态。`start` 需要显式非试点配置和绑定的 unit，预检通过后才交给 systemd；unit 已启动不等于 Host 已就绪，应再看 `status`。`stop` 请求正常退出并检查停止状态。上例历史报告仅可查看；正式报告用 VS Code 读取并按版本记审阅，导出副本不回写。旧 CLI `review` 不拦截评审期间更新；若批准代码，只有符合独立审阅及宿主复验门禁才尝试合入独立交付仓库。
 
-[Wealth Farm Reports 扩展](../../短期开发计划-Manager%20VS%20Code审阅扩展.md)不监听网络端口，可离线安装本地 VSIX。Manager 视图由 Windows 宿主通过固定参数调用 WSL 的 `manager owner-review --config FILE`（先看 `manager owner-review --help`）。独立的研究视图在受信任的工作区宿主通过随扩展打包的标准库 Python 桥访问该根的研究归档，不依赖 Manager 或 WSL。[Next.js 雏形](../../短期开发计划-Manager%20Next.js雏形.md)仅使用合成数据，不接真实宿主。现用 CLI、正式 WSL 部署和下一轮 Manager 主线验收不依赖两者。
+[Wealth Farm Reports 扩展](../../短期开发计划-Manager%20VS%20Code审阅扩展.md)不监听网络端口，可离线安装本地 VSIX。Manager 视图由 Windows 宿主通过固定参数调用 WSL 的 `manager owner-review --config FILE`（先看 `manager owner-review --help`）。启动只对与运行入口和正式配置绑定的既有 systemd unit 开放，要求用户确认和同等的宿主预检；不会安装或启用 unit。独立的研究视图在受信任的工作区宿主通过随扩展打包的标准库 Python 桥访问该根的研究归档，不依赖 Manager 或 WSL。[Next.js 雏形](../../短期开发计划-Manager%20Next.js雏形.md)仅使用合成数据，不接真实宿主。现用 CLI、正式 WSL 部署和下一轮 Manager 主线验收不依赖两者。
 
 **审阅设计说明。** 两端共享[纯审阅协议](../../../src/ai_harness/manager/review_contract/protocol.ts)，记录的唯一来源仍是 ManagerStore。`listReports` 搜索最近 200 份报告的标题、正文和决定，按报告 ID 倒序、可分页；并发更新列表时分页不提供快照，写入以详情的 `tag` 为准。`getReport` 将任务和已复核的提交投影为引用，审计缺失时不读取分支当前 HEAD。`saveReview` 在存储更新锁或 SQLite 事务内查验 `tag`，使用配置中的 Owner 记录入口、版本和决定；扩展入口不传交付仓库，也明确不唤醒宿主。保存只记录决定，不等于合入。报告与事件沿用现有存储写入顺序；超时或后续读取失败时先回读报告和审计，不自动重试。浏览器和 Webview 不执行报告中的 HTML 或链接。正式写入或公开服务不在网页雏形范围内。
 

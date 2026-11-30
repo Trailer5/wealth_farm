@@ -9,10 +9,12 @@ import { UsageObserver } from "../src/observability/usage.ts";
 import { hostGit } from "../src/repo/git.ts";
 import { WORKER_RUN_ID, WORKER_TASK_ID, type ControlManager, type GetDiff, type GetTask, type ManagerOverview, type ReviewDiff, type WorkerDetail } from "../../src/ai_harness/manager/review_contract/protocol.ts";
 import type { HostConfig, ManagerConfig } from "./config.ts";
+import { diagnoseHost } from "./platform.ts";
 
 const exec = promisify(execFile);
 export const PILOT_CONFIG = "/etc/wealth-farm/manager.json";
-const UNITS = new Map([[PILOT_CONFIG, "wealth-farm-manager.service"], ["/etc/wealth-farm/manager-formal/manager.json", "wealth-farm-manager-formal.service"]]);
+const FORMAL_CONFIG = "/etc/wealth-farm/manager-formal/manager.json";
+const UNITS = new Map([[PILOT_CONFIG, "wealth-farm-manager.service"], [FORMAL_CONFIG, "wealth-farm-manager-formal.service"]]);
 const ENTRY = fileURLToPath(new URL("./main.ts", import.meta.url));
 const SHA = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/;
 const WEEK = 7 * 24 * 60 * 60 * 1000;
@@ -39,10 +41,14 @@ async function runtimeIdentity(): Promise<ManagerOverview["runtime"]> {
   } catch { return; }
 }
 
+function mayStart(configFile: string, calendar: boolean, service: string | null, hasHost: boolean): boolean {
+  return configFile === FORMAL_CONFIG && !calendar && !hasHost && (service === "inactive" || service === "failed");
+}
+
 export async function overview(store: ManagerStore, configFile: string, manager: ManagerConfig): Promise<ManagerOverview> {
-  const [service, response, state, sample, queued, runtime] = await Promise.all([
+  const [service, response, state, sample, queued, runtime, events] = await Promise.all([
     serviceState(configFile), callHostApi(store.paths.socket, "GET", "/status", undefined, 2_000).catch(() => undefined),
-    store.readState(), store.listTasks(undefined, 100), store.listTasks(["queued"]), runtimeIdentity(),
+    store.readState(), store.listTasks(undefined, 100), store.listTasks(["queued"]), runtimeIdentity(), store.recentEvents(1_000),
   ]);
   const host = response?.status === 200 ? response.body as { paused: boolean; running: { task: string }[];
     cycle: { running: boolean; nextWakeAt: string | null }; settings: { concurrency: number } } : undefined;
@@ -60,31 +66,45 @@ export async function overview(store: ManagerStore, configFile: string, manager:
     }
   }
   const { reportedCacheHitRate, tokenCoverage, missingUsageCalls, missingCacheMetricCalls } = observer.snapshot().total;
+  const managerUsage = new UsageObserver({ since, until });
+  for (const event of events) {
+    if (event.type === "cycle_finished") managerUsage.observe({ type: "model_call", at: event.at, usage: event.usage });
+  }
   return {
     consoleRevision: 1,
     ...(runtime ? { runtime } : {}),
     state: service === "deactivating" ? "stopping" : host ? (host.cycle.running ? "running" : host.paused ? "paused" : "waiting") :
       service === "failed" ? "failed" : service === "active" && !manager.run ? "paused" :
         service === "activating" || service === "active" ? "starting" : service === "inactive" || !manager.run ? "stopped" : "unavailable",
-    canWake: configFile !== PILOT_CONFIG && !manager.calendarReports && Boolean(host) && service !== "deactivating", canStart: false,
-    canStop: service === "active" || service === "activating", lastCycle: state.lastCycle?.finishedAt ?? state.lastCycle?.startedAt ?? null,
+    canWake: configFile !== PILOT_CONFIG && !manager.calendarReports && Boolean(host) && service !== "deactivating",
+    canStart: mayStart(configFile, manager.calendarReports ?? false, service, Boolean(host)),
+    canStop: !manager.calendarReports && (service === "active" || service === "activating"), lastCycle: state.lastCycle?.finishedAt ?? state.lastCycle?.startedAt ?? null,
     nextWake: host?.cycle.nextWakeAt ?? null, running, queued: queued.length, concurrency: host?.settings.concurrency ?? manager.concurrency,
     sampledRuns, cacheHit: reportedCacheHitRate, cacheCoverage: tokenCoverage,
+    managerCacheHit: managerUsage.snapshot().total.reportedCacheHitRate,
     missingUsageRuns: missingUsageCalls, missingCacheMetricRuns: missingCacheMetricCalls,
   };
 }
 
 export async function control(store: ManagerStore, configFile: string, config: HostConfig & { manager: ManagerConfig },
   action: ControlManager["action"]): Promise<boolean> {
-  if (action === "start" || config.manager.calendarReports || (action === "wake" && configFile === PILOT_CONFIG)) return false;
+  if (config.manager.calendarReports || (action === "wake" && configFile === PILOT_CONFIG)) return false;
   if (action === "wake") {
     const response = await callHostApi(store.paths.socket, "POST", "/wake", { reason: `VS Code Owner: ${config.manager.owner}` }, 2_000).catch(() => undefined);
     return response?.status === 202;
   }
   const unit = UNITS.get(configFile);
-  if (!unit || !["active", "activating"].includes(await serviceState(configFile) ?? "")) return false;
+  if (!unit) return false;
+  const state = await serviceState(configFile);
+  if (action === "start") {
+    const host = await callHostApi(store.paths.socket, "GET", "/status", undefined, 2_000).catch(() => undefined);
+    if (!mayStart(configFile, false, state, host?.status === 200)) return false;
+    const diagnosis = await diagnoseHost(config, true, AbortSignal.timeout(10_000));
+    if (!diagnosis.ok) throw new Error("Manager 宿主预检失败，请在宿主运行 doctor 后核对环境。");
+    if (!mayStart(configFile, false, await serviceState(configFile), false)) return false;
+  } else if (state !== "active" && state !== "activating") return false;
   const { updateManagerConfig } = await import("./manager.ts");
-  const run = false;
+  const run = action === "start";
   await updateManagerConfig(configFile, { run });
   try { await systemctl(unit, [action, "--no-block"]); }
   catch (error) {

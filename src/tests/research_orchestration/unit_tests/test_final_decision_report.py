@@ -765,7 +765,7 @@ class FinalDecisionReportTests(unittest.TestCase):
             self.assertTrue(result.report_path.is_file())
             self.assertIn("完整决策报告", result.report_path.name)
             self.assertNotIn("基础研究包", result.report_path.name)
-            reports = archive.list_reports(category="review")["reports"]
+            reports = archive.list_reports(audience="user")["reports"]
             self.assertEqual([report["source_path"] for report in reports], [f"report/{result.report_path.name}"])
             self.assertEqual(len(attestations), 1)
             self.assertEqual(

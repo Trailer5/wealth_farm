@@ -5,6 +5,15 @@ body { margin: 0; padding: 0; background: var(--vscode-editor-background); color
 .controls { display: flex; flex-wrap: wrap; gap: 5px; align-items: center; max-width: 1080px; margin-inline: auto; }
 .status { min-height: 1.6em; max-width: 1080px; margin-inline: auto; color: var(--vscode-descriptionForeground); font-size: 12px; overflow-wrap: anywhere; }
 .status.error { color: var(--vscode-errorForeground); }
+.report-browser { max-width: 1080px; margin-inline: auto; }
+.report-browser summary { width: fit-content; cursor: pointer; color: var(--vscode-descriptionForeground); }
+.browser-fields { display: flex; flex-wrap: wrap; align-items: end; gap: 6px 10px; padding-block: 6px; }
+.browser-fields label { display: grid; gap: 2px; min-width: 0; max-width: 100%; }
+.browser-fields input { min-width: 0; max-width: 100%; min-height: 28px; padding-inline: 5px; }
+.browser-results { max-height: min(185px, 30vh); overflow: auto; }
+.browser-result { display: flex; flex-wrap: wrap; justify-content: space-between; width: 100%; text-align: left; background: transparent; color: inherit; overflow-wrap: anywhere; }
+.browser-result span, .browser-status { color: var(--vscode-descriptionForeground); font-size: 12px; }
+.browser-pagination { padding-block: 2px; }
 button, select, textarea, input { font: inherit; color: var(--vscode-input-foreground); background: var(--vscode-input-background); border: 1px solid var(--vscode-input-border, var(--vscode-panel-border)); border-radius: 3px; }
 button { cursor: pointer; display: inline-flex; gap: 5px; align-items: center; min-height: 28px; padding: 2px 8px; background: var(--vscode-button-secondaryBackground); color: var(--vscode-button-secondaryForeground); border-color: transparent; }
 button:not(:disabled):hover { background: var(--vscode-button-secondaryHoverBackground); }
@@ -32,7 +41,8 @@ select { max-width: 100%; min-height: 28px; padding-inline: 5px; }
 .markdown th { background: var(--vscode-editorWidget-background); }
 .markdown .align-right { text-align: right; }
 .markdown .align-center { text-align: center; }
-.cell-input { width: 100%; min-width: 6rem; padding: 2px 4px; }
+.cell-input { width: 100%; min-width: 6rem; min-height: 27px; padding: 2px 6px; border-style: dashed; }
+.cell-input:focus { border-style: solid; border-color: var(--vscode-focusBorder); outline: none; }
 .note { display: grid; gap: 5px; margin-top: 16px; }
 textarea { width: 100%; min-height: 76px; padding: 6px 8px; resize: vertical; }
 .source { min-height: 65vh; white-space: pre; overflow-wrap: normal; }

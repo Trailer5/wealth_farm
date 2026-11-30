@@ -39,6 +39,7 @@ export type ManagerOverview = {
   state: typeof MANAGER_STATES[number]; canWake: boolean; canStart: boolean; canStop: boolean;
   lastCycle: string | null; nextWake: string | null; running: string[]; queued: number; concurrency: number;
   sampledRuns: number; cacheHit: number | null; cacheCoverage: number | null;
+  managerCacheHit?: number | null;
   missingUsageRuns?: number; missingCacheMetricRuns?: number;
 };
 export type WorkerDetail = {
@@ -200,6 +201,7 @@ function overview(data: Record<string, unknown>): ManagerOverview {
     lastCycle: nullableText(data.lastCycle), nextWake: nullableText(data.nextWake), running: array(data.running, (item) => text(item, 22, WORKER_TASK_ID), 50),
     queued: integer(data.queued, 0), concurrency: integer(data.concurrency, 1), sampledRuns: integer(data.sampledRuns, 0),
     cacheHit: rate(data.cacheHit), cacheCoverage: rate(data.cacheCoverage),
+    ...(data.managerCacheHit === undefined ? {} : { managerCacheHit: rate(data.managerCacheHit) }),
     ...(data.missingUsageRuns === undefined ? {} : { missingUsageRuns: integer(data.missingUsageRuns, 0) }),
     ...(data.missingCacheMetricRuns === undefined ? {} : { missingCacheMetricRuns: integer(data.missingCacheMetricRuns, 0) }) };
 }

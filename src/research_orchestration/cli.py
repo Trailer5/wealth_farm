@@ -89,6 +89,7 @@ from .request_planner import (
 from src.research_visualization.report_archive import (
     DEFAULT_REPORT_STAGING,
     REPORT_ARCHIVE_FILENAME,
+    REPORT_AUDIENCES,
     REPORT_CATEGORIES,
     ReportArchive,
     archive_for_staging,
@@ -1146,10 +1147,15 @@ def build_parser() -> argparse.ArgumentParser:
     report_action = reports.add_mutually_exclusive_group()
     report_action.add_argument("--ref", help="Read a logical report/ path, optionally prefixed with report:.")
     report_action.add_argument("--feedback", metavar="REF", help="Read the latest editor revision (or exact --sha256) and its base SHA-256. Not an approval or a plan write.")
-    report_action.add_argument("--import-file", action="append", help="Archive a file without deleting it. Markdown imports require --category. Repeat for attachments.")
+    report_action.add_argument("--import-file", action="append", help="Archive a file without deleting it. Markdown imports require --audience. Repeat for attachments.")
     report_action.add_argument("--classify", metavar="REF", help="Change the category of an existing Markdown path, without changing its content.")
-    report_action.add_argument("--list-reports", action="store_true", help="List latest Markdown reports, with optional --category and --offset.")
-    reports.add_argument("--category", choices=REPORT_CATEGORIES, help="review: user decision or feedback required; reference: user-facing, no action required; material: Agent evidence/draft; unclassified: uncertain. Use with --import-file, --classify or --list-reports.")
+    report_action.add_argument("--list-reports", action="store_true", help="List latest Markdown reports; filter by audience, tag, date or content before paging.")
+    reports.add_argument("--audience", choices=REPORT_AUDIENCES, help="user: final user deliverable; material: Agent evidence, base package or draft. Use with import, classify or list.")
+    reports.add_argument("--tag", action="append", default=[], help="Label, up to 32 characters. Repeat up to 8 times for import or classify; list accepts one exact label.")
+    reports.add_argument("--query", default="", help="Path or body substring for --list-reports.")
+    reports.add_argument("--since", help="First archive date YYYY-MM-DD (UTC), inclusive, for --list-reports.")
+    reports.add_argument("--before", help="First archive date YYYY-MM-DD (UTC), exclusive, for --list-reports.")
+    reports.add_argument("--category", choices=REPORT_CATEGORIES, help="Legacy purpose filter for --list-reports only.")
     reports.add_argument("--offset", type=int, default=0, help="Page offset for --list-reports; use the returned next_offset.")
     reports.add_argument("--sha256", help="Select an exact version with --ref or --feedback; otherwise read the latest matching version.")
     for name, epilog in EPILOGS.items():
@@ -2083,10 +2089,12 @@ def _report_archive(args: argparse.Namespace) -> dict:
     archive = ReportArchive(args.archive_path)
     if args.sha256 and not (args.ref or args.feedback):
         raise ValueError("--sha256 requires --ref or --feedback")
-    if args.category and not (args.import_file or args.classify or args.list_reports):
-        raise ValueError("--category requires --import-file, --classify or --list-reports")
-    if args.offset and not args.list_reports:
-        raise ValueError("--offset requires --list-reports")
+    if (args.category or args.offset or args.query or args.since or args.before) and not args.list_reports:
+        raise ValueError("list filters require --list-reports")
+    if (args.audience or args.tag) and not (args.import_file or args.classify or args.list_reports):
+        raise ValueError("--audience and --tag require import, classify or list")
+    if len(args.tag) > (1 if args.list_reports else 8):
+        raise ValueError("too many --tag arguments")
     if args.feedback:
         return {**archive.feedback(args.feedback, sha256=args.sha256), "next_actions": [
             "Use report-archive --ref with the base_sha256 to compare the saved edit; verify latest_sha256 before acting.",
@@ -2100,15 +2108,16 @@ def _report_archive(args: argparse.Namespace) -> dict:
     if args.list_reports:
         if not archive.path.is_file():
             return {"reports": [], "next_offset": None}
-        return archive.list_reports(category=args.category, offset=args.offset)
+        return archive.list_reports(category=args.category, audience=args.audience, offset=args.offset,
+                        query=args.query, since=args.since, before=args.before, tag=args.tag[0] if args.tag else "")
     if args.classify:
-        if not args.category:
-            raise ValueError("--classify requires --category")
-        return {"classified": archive.classify_report(args.classify, args.category)}
+        if not args.audience:
+            raise ValueError("--classify requires --audience")
+        return {"classified": archive.set_report_metadata(args.classify, args.audience, args.tag)}
     if args.import_file:
-        if not args.category and any(Path(path).suffix.lower() == ".md" for path in args.import_file):
-            raise ValueError("Markdown imports require --category; run report-archive --help")
-        return {"archived": archive.add_files(args.report_root, args.import_file, category=args.category)}
+        if not args.audience and any(Path(path).suffix.lower() == ".md" for path in args.import_file):
+            raise ValueError("Markdown imports require --audience; run report-archive --help")
+        return {"archived": archive.add_files(args.report_root, args.import_file, audience=args.audience, tags=args.tag)}
     return {"artifacts": archive.inventory()}
 
 
@@ -2122,7 +2131,7 @@ def _archive_report_payload(payload: dict, args: argparse.Namespace) -> None:
     paths = [report, report.with_suffix(".json")]
     if payload.get("html_path"):
         paths.append(Path(payload["html_path"]))
-    versions = archive.add_files(args.report_root, paths, category="reference")
+    versions = archive.add_files(args.report_root, paths, audience="user")
     payload["report_ref"] = "report:" + versions[0]["source_path"]
 
 

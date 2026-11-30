@@ -21,20 +21,21 @@ const errors: Record<string, string> = {
   python: "找不到可用的本机 Python 3.10+，请检查扩展宿主的 PATH",
 };
 const groups = [
-  { category: "review", label: "用户审阅", description: "需要你的决定、确认或反馈", icon: "inbox" },
-  { category: "reference", label: "用户参考", description: "结论、复盘或已审阅报告，无需行动", icon: "book" },
-  { category: "material", label: "Agent 研究材料", description: "基础研究包、证据或草稿", icon: "folder-library" },
-  { category: "unclassified", label: "待归类", description: "用途尚不明确", icon: "question" },
+  { audience: "user", label: "用户报告", icon: "inbox" },
+  { audience: "material", label: "Agent 研究材料", icon: "folder-library" },
 ] as const;
 
-type Category = typeof groups[number]["category"];
+type Audience = typeof groups[number]["audience"];
+type Bucket = Audience | "past";
 type Entry = { source_path: string; sha256: string; archived_at: string; byte_count: number };
-type List = { reports: (Entry & { category: Category })[]; next_offset: number | null };
+type List = { reports: (Entry & { audience: Audience; published_at: string; tags: string[] })[]; next_offset: number | null };
 type Report = { report: Entry; versions: Entry[]; body: string };
 type Item = { kind: "root"; folder: vscode.WorkspaceFolder } |
-  { kind: "group"; folder: vscode.WorkspaceFolder; group: typeof groups[number] } |
+  { kind: "group"; folder: vscode.WorkspaceFolder; bucket: Bucket } |
+  { kind: "filters" } |
+  { kind: "filter"; action: "search" | "filter" | "tag" | "audience" | "clear"; label: string; icon: string; value?: string } |
   { kind: "report"; folder: vscode.WorkspaceFolder; entry: List["reports"][number] } |
-  { kind: "page"; folder: vscode.WorkspaceFolder; category: Category; offset: number; label: string } |
+  { kind: "page"; folder: vscode.WorkspaceFolder; bucket: Bucket; offset: number; label: string } |
   { kind: "message"; label: string; error?: boolean };
 
 class ArchiveError extends Error {
@@ -49,7 +50,11 @@ function title(ref: string): string {
   return ref.slice(ref.lastIndexOf("/") + 1).replace(/\.md$/i, "");
 }
 
-function pageKey(root: string, category: Category): string { return `${root}#${category}`; }
+function pageKey(root: string, bucket: Bucket): string { return `${root}#${bucket}`; }
+function utcDayAgo(days: number): string { return new Date(Date.now() - days * 86_400_000).toISOString().slice(0, 10); }
+function validDate(value: string): boolean {
+  return /^\d{4}-\d{2}-\d{2}$/.test(value) && !value.startsWith("0000-") && Number.isFinite(Date.parse(value)) && new Date(value).toISOString().slice(0, 10) === value;
+}
 
 async function archivePath(folder: vscode.WorkspaceFolder): Promise<string> {
   if (!vscode.workspace.isTrusted || !vscode.workspace.workspaceFolders?.some((item) => item.uri.toString() === folder.uri.toString())) {
@@ -105,6 +110,11 @@ export function registerResearch(context: vscode.ExtensionContext, isProject: (f
   let generation = 0;
   let query = "";
   let since: string | null = null;
+  let before: string | null = null;
+  let tag = "";
+  let audience: Audience | null = null;
+  let dateLabel = "全部日期";
+  const filtering = () => Boolean(query || since || before || tag || audience);
   const offsets = new Map<string, number>();
   const panels = new Map<string, { root: string; panel: vscode.WebviewPanel }>();
   const diffContent = new Map<string, string>();
@@ -125,44 +135,70 @@ export function registerResearch(context: vscode.ExtensionContext, isProject: (f
   const tree = vscode.window.createTreeView<Item>(viewId, { treeDataProvider: {
     onDidChangeTreeData: changed.event,
     async getChildren(parent) {
-      if (!parent && roots.length !== 1) return roots.map((folder) => ({ kind: "root", folder }));
+      if (parent?.kind === "filters") return [
+        { kind: "filter", action: "search", label: "搜索", icon: "search", value: query || "标题或正文" },
+        { kind: "filter", action: "audience", label: "类型", icon: "list-filter", value: groups.find((group) => group.audience === audience)?.label ?? "全部" },
+        { kind: "filter", action: "tag", label: "标签", icon: "tag", value: tag || "全部" },
+        { kind: "filter", action: "filter", label: "时间范围", icon: "calendar", value: dateLabel },
+        ...(filtering() ? [{ kind: "filter", action: "clear", label: "清除筛选", icon: "clear-all" } as const] : []),
+      ];
+      if (!parent && roots.length !== 1) return roots.length ? [{ kind: "filters" }, ...roots.map((folder) => ({ kind: "root" as const, folder }))] : [];
       if (!parent || parent.kind === "root") {
         const folder = parent?.folder ?? roots[0];
-        return folder ? groups.map((group) => ({ kind: "group", folder, group })) : [];
+        const buckets = groups.filter((group) => !audience || group.audience === audience).map((group) => ({ kind: "group" as const, folder, bucket: group.audience }));
+        return folder ? parent ? buckets : [{ kind: "filters" }, ...buckets] : [];
       }
       if (parent.kind !== "group") return [];
-      const { folder, group: { category } } = parent;
-      const offset = offsets.get(pageKey(folder.uri.toString(), category)) ?? 0;
+      const { folder, bucket } = parent;
+      const offset = offsets.get(pageKey(folder.uri.toString(), bucket)) ?? 0;
+      const partition = bucket === "user" && !filtering();
+      const boundary = utcDayAgo(6);
       try {
-        const result = await request<List>(context, folder, { op: "list", category, query, since, offset });
+        const result = await request<List>(context, folder, { op: "list", audience: bucket === "past" ? "user" : bucket, query, tag,
+          since: partition ? boundary : since, before: bucket === "past" ? boundary : before, offset });
         const items: Item[] = result.reports.filter((entry) => safeRef(entry.source_path)).map((entry) => ({ kind: "report", folder, entry }));
-        if (!items.length) items.push({ kind: "message", label: query || since ? "本组没有符合条件的报告" : "本组暂无报告" });
-        if (offset > 0) items.unshift({ kind: "page", folder, category, offset: Math.max(0, offset - pageSize), label: "上一页" });
-        if (result.next_offset !== null) items.push({ kind: "page", folder, category, offset: result.next_offset, label: "下一页" });
+        if (!items.length) items.push({ kind: "message", label: partition ? "最近 7 天无报告" : filtering() ? "没有匹配的报告" : "暂无报告" });
+        if (offset > 0) items.unshift({ kind: "page", folder, bucket, offset: Math.max(0, offset - pageSize), label: "上一页" });
+        if (result.next_offset !== null) items.push({ kind: "page", folder, bucket, offset: result.next_offset, label: "下一页" });
+        if (partition) items.push({ kind: "group", folder, bucket: "past" });
         return items;
       } catch (failure) { return [{ kind: "message", label: failure instanceof ArchiveError ? failure.message : errors.unavailable, error: true }]; }
     },
     getTreeItem(item) {
+      if (item.kind === "filters") {
+        const node = new vscode.TreeItem("搜索与筛选", vscode.TreeItemCollapsibleState.Collapsed);
+        node.id = "research-filters";
+        node.iconPath = new vscode.ThemeIcon("filter");
+        node.description = filtering() ? [query, tag, dateLabel !== "全部日期" && dateLabel, groups.find((group) => group.audience === audience)?.label].filter(Boolean).join(" · ") : undefined;
+        return node;
+      }
+      if (item.kind === "filter") {
+        const node = new vscode.TreeItem(item.label);
+        node.description = item.value;
+        node.iconPath = new vscode.ThemeIcon(item.icon);
+        node.command = { command: `${prefix}${item.action}`, title: item.label };
+        return node;
+      }
       if (item.kind === "group") {
-        const node = new vscode.TreeItem(item.group.label, item.group.category === "review" || query || since
+        const group = groups.find((group) => group.audience === item.bucket);
+        const node = new vscode.TreeItem(group?.label ?? "更早报告", item.bucket === "user" || filtering()
           ? vscode.TreeItemCollapsibleState.Expanded : vscode.TreeItemCollapsibleState.Collapsed);
-        node.id = `group:${pageKey(item.folder.uri.toString(), item.group.category)}`;
-        node.iconPath = new vscode.ThemeIcon(item.group.icon);
-        node.tooltip = item.group.description;
+        node.id = `group:${pageKey(item.folder.uri.toString(), item.bucket)}:${filtering()}`;
+        node.iconPath = new vscode.ThemeIcon(group?.icon ?? "archive");
         return node;
       }
       const node = new vscode.TreeItem(item.kind === "root" ? item.folder.name : item.kind === "report" ? title(item.entry.source_path) : item.label,
         item.kind === "root" ? vscode.TreeItemCollapsibleState.Expanded : vscode.TreeItemCollapsibleState.None);
       if (item.kind === "report") {
         node.id = `${item.folder.uri.toString()}/${item.entry.source_path}`;
-        node.description = item.entry.archived_at.slice(0, 10);
-        node.tooltip = `${item.entry.source_path}\n归档（UTC）：${item.entry.archived_at}`;
+        node.description = [item.entry.published_at.slice(0, 10), ...item.entry.tags].join(" · ");
+        node.tooltip = `${title(item.entry.source_path)}\n${node.description}`;
         node.iconPath = new vscode.ThemeIcon("markdown");
         node.contextValue = "wealthFarmResearchReport";
         node.command = { command: `${prefix}open`, title: "打开研究报告", arguments: [item.folder.uri.toString(), item.entry.source_path] };
       } else if (item.kind === "page") {
         node.iconPath = new vscode.ThemeIcon(item.label === "下一页" ? "arrow-right" : "arrow-left");
-        node.command = { command: `${prefix}page`, title: item.label, arguments: [item.folder.uri.toString(), item.category, item.offset] };
+        node.command = { command: `${prefix}page`, title: item.label, arguments: [item.folder.uri.toString(), item.bucket, item.offset] };
       } else {
         node.iconPath = new vscode.ThemeIcon(item.kind === "root" ? "root-folder" : item.error ? "warning" : "info");
       }
@@ -186,6 +222,8 @@ export function registerResearch(context: vscode.ExtensionContext, isProject: (f
     let working = false;
     let imageReads = 0;
     let imageCount = 0;
+    let browsing = false;
+    let browseRefs = new Set<string>();
     const send = (payload: unknown) => { if (!abort.signal.aborted) void panel.webview.postMessage(payload); };
     const read = <Result>(payload: Record<string, unknown>) => request<Result>(context, folder, { ...payload, ref }, abort.signal);
     const listener = panel.webview.onDidReceiveMessage(async (message: unknown) => {
@@ -193,6 +231,25 @@ export function registerResearch(context: vscode.ExtensionContext, isProject: (f
       const data = message as Record<string, unknown>;
       if (data.kind === "dirty") {
         panel.title = `${data.dirty === true ? "● " : ""}${title(ref)}`;
+        return;
+      }
+      if (data.kind === "browseOpen") {
+        if (safeRef(data.ref) && browseRefs.has(data.ref)) open(root, data.ref);
+        return;
+      }
+      if (data.kind === "browse") {
+        if (browsing) return;
+        browsing = true;
+        try {
+          const result = await request<List>(context, folder, { op: "list", query: data.query, audience: data.audience,
+            tag: data.tag, since: data.since, before: data.before, offset: data.offset }, abort.signal);
+          const reports = result.reports.filter((entry) => safeRef(entry.source_path));
+          browseRefs = new Set(reports.map((entry) => entry.source_path));
+          send({ kind: "browseResults", reports, next: result.next_offset });
+        } catch (failure) {
+          browseRefs.clear();
+          send({ kind: "browseResults", error: failure instanceof ArchiveError ? failure.message : errors.unavailable });
+        } finally { browsing = false; }
         return;
       }
       if (data.kind === "image") {
@@ -264,20 +321,26 @@ export function registerResearch(context: vscode.ExtensionContext, isProject: (f
       if (item?.kind !== "report" || !safeRef(item.entry?.source_path)) return;
       const folder = roots.find((root) => root.uri.toString() === item.folder?.uri?.toString());
       if (!folder) return;
-      const choice = await vscode.window.showQuickPick(groups.filter((group) => group.category !== item.entry.category), {
-        title: `调整报告分类：${title(item.entry.source_path)}`,
+      const choice = await vscode.window.showQuickPick(groups.map((group) => ({ ...group, description: group.audience === item.entry.audience ? "当前" : "" })), {
+        title: `报告类型：${title(item.entry.source_path)}`,
       });
       if (!choice) return;
+      const value = await vscode.window.showInputBox({ title: "报告标签", prompt: "逗号分隔，最多 8 个；留空可清除标签", value: item.entry.tags.join(", "),
+        validateInput: (text) => {
+          const parts = text.split(/[,，]/).map((entry) => entry.trim()).filter(Boolean);
+          return parts.length > 8 || parts.some((entry) => [...entry].length > 32 || /[\x00-\x1f\x7f]/.test(entry)) ? "最多 8 个标签，每个不超过 32 个字符" : undefined;
+        } });
+      if (value === undefined) return;
       try {
-        await request(context, folder, { op: "classify", ref: item.entry.source_path, category: choice.category });
+        await request(context, folder, { op: "metadata", ref: item.entry.source_path, audience: choice.audience,
+          tags: value.split(/[,，]/).map((entry) => entry.trim()).filter(Boolean) });
         refresh();
       } catch (failure) { void vscode.window.showErrorMessage(failure instanceof ArchiveError ? failure.message : errors.unavailable); }
     }),
-    vscode.commands.registerCommand(`${prefix}page`, (root: unknown, category: unknown, offset: unknown) => {
-      const group = groups.find((entry) => entry.category === category);
+    vscode.commands.registerCommand(`${prefix}page`, (root: unknown, bucket: unknown, offset: unknown) => {
       if (typeof root !== "string" || typeof offset !== "number" || !Number.isInteger(offset) || offset < 0 || offset > 100_000 ||
-        !group || !roots.some((folder) => folder.uri.toString() === root)) return;
-      offsets.set(pageKey(root, group.category), offset);
+        (bucket !== "user" && bucket !== "material" && bucket !== "past") || !roots.some((folder) => folder.uri.toString() === root)) return;
+      offsets.set(pageKey(root, bucket), offset);
       changed.fire(undefined);
     }),
     vscode.commands.registerCommand(`${prefix}search`, async () => {
@@ -285,20 +348,37 @@ export function registerResearch(context: vscode.ExtensionContext, isProject: (f
         validateInput: (text) => [...text].length > 120 ? "最多 120 个字符" : undefined });
       if (value === undefined) return;
       query = value.trim();
-      tree.description = [query, since && `${since} 起`].filter(Boolean).join(" · ");
       refresh();
     }),
+    vscode.commands.registerCommand(`${prefix}audience`, async () => {
+      const picked = await vscode.window.showQuickPick([{ label: "全部报告", audience: null }, ...groups], { title: "报告类型" });
+      if (picked) { audience = picked.audience; refresh(); }
+    }),
+    vscode.commands.registerCommand(`${prefix}tag`, async () => {
+      const value = await vscode.window.showInputBox({ title: "按标签筛选", prompt: "输入完整标签；清空以显示全部", value: tag,
+        validateInput: (text) => [...text].length > 32 ? "最多 32 个字符" : undefined });
+      if (value !== undefined) { tag = value.trim(); refresh(); }
+    }),
+    vscode.commands.registerCommand(`${prefix}clear`, () => { query = tag = ""; since = before = audience = null; dateLabel = "全部日期"; refresh(); }),
     vscode.commands.registerCommand(`${prefix}filter`, async () => {
-      const choices = [{ label: "全部日期", days: 0 }, { label: "最近 7 天", days: 7 }, { label: "最近 30 天", days: 30 }, { label: "自定义起始日…", days: -1 }];
-      const choice = await vscode.window.showQuickPick(choices, { title: "筛选归档日期（UTC）" });
+      const choices = [{ label: "全部日期", days: 0 }, { label: "最近 7 天", days: 7 }, { label: "最近 30 天", days: 30 }, { label: "自定义范围…", days: -1 }];
+      const choice = await vscode.window.showQuickPick(choices, { title: "首次归档日期（UTC）" });
       if (!choice) return;
       if (choice.days < 0) {
-        const value = await vscode.window.showInputBox({ title: "筛选归档日期（UTC）", prompt: "起始日，含当天：YYYY-MM-DD", value: since ?? "",
-          validateInput: (text) => /^\d{4}-\d{2}-\d{2}$/.test(text) && !text.startsWith("0000-") && Number.isFinite(Date.parse(text)) && new Date(text).toISOString().slice(0, 10) === text ? undefined : "请输入有效日期 YYYY-MM-DD" });
-        if (!value) return;
-        since = value;
-      } else since = choice.days ? new Date(Date.now() - (choice.days - 1) * 86_400_000).toISOString().slice(0, 10) : null;
-      tree.description = [query, since && `${since} 起`].filter(Boolean).join(" · ");
+        const start = await vscode.window.showInputBox({ title: "首次归档日期 · 起始日", prompt: "YYYY-MM-DD（含当天），可留空", value: since ?? "",
+          validateInput: (text) => !text || validDate(text) ? undefined : "请输入有效日期 YYYY-MM-DD" });
+        if (start === undefined) return;
+        const end = await vscode.window.showInputBox({ title: "首次归档日期 · 截止日", prompt: "YYYY-MM-DD（不含当天），可留空", value: before ?? "",
+          validateInput: (text) => !text || (validDate(text) && (!start || text > start)) ? undefined : "截止日须为有效日期，并晚于起始日" });
+        if (end === undefined) return;
+        since = start || null;
+        before = end || null;
+        dateLabel = start || end ? `${start || "不限"} 至 ${end || "不限"}` : "全部日期";
+      } else {
+        since = choice.days ? utcDayAgo(choice.days - 1) : null;
+        before = null;
+        dateLabel = choice.label;
+      }
       refresh();
     }),
     vscode.commands.registerCommand(`${prefix}refresh`, syncRoots),

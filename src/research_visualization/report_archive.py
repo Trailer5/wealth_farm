@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 import sqlite3
 from contextlib import closing
@@ -15,6 +16,8 @@ DEFAULT_REPORT_STAGING = "temp/report"
 REPORT_ARCHIVE_FILENAME = "research_reports.sqlite3"
 MAX_MARKDOWN_BYTES = 512 * 1024
 REPORT_CATEGORIES = ("review", "reference", "material", "unclassified")
+REPORT_AUDIENCES = ("user", "material")
+_AUDIENCE_TABLES = {"user": "user_reports", "material": "research_materials"}
 _MEDIA_TYPES = {
     ".md": "text/markdown",
     ".json": "application/json",
@@ -59,10 +62,14 @@ class ReportArchive:
     def __init__(self, path: str | Path = Path("data/database") / REPORT_ARCHIVE_FILENAME):
         self.path = Path(path).resolve()
 
-    def add_files(self, root: str | Path, paths: Iterable[str | Path], *, category: str | None = None) -> list[dict]:
+    def add_files(self, root: str | Path, paths: Iterable[str | Path], *, category: str | None = None,
+                  audience: str | None = None, tags: Iterable[str] = ()) -> list[dict]:
         """Archive immutable versions and optionally assign a category to uncategorized Markdown paths."""
         if category is not None and category not in REPORT_CATEGORIES:
             raise ValueError("invalid report category")
+        normalized_tags = _report_tags(tags)
+        if (audience is not None and (audience not in REPORT_AUDIENCES or category is not None)) or (normalized_tags and audience is None):
+            raise ValueError("an explicit report audience is required for tags")
         root = Path(root).resolve()
         versions = []
         for path in paths:
@@ -75,7 +82,7 @@ class ReportArchive:
             content = path.read_bytes()
             versions.append((source_path, hashlib.sha256(content).hexdigest(), media_type, content))
         markdown = [source_path for source_path, _, media_type, _ in versions if media_type == "text/markdown"]
-        if category is not None and not markdown:
+        if (category is not None or audience is not None) and not markdown:
             raise ValueError("a report category requires a Markdown report")
         if not versions:
             return []
@@ -92,6 +99,9 @@ class ReportArchive:
             if category is not None:
                 connection.execute(_CATEGORY_SCHEMA)
                 connection.executemany(_INSERT_CATEGORY + " DO NOTHING", ((source_path, category) for source_path in markdown))
+            if audience is not None:
+                for source_path in markdown:
+                    _write_report_metadata(connection, source_path, audience, normalized_tags, replace=False)
             return [dict(connection.execute(
                 f"SELECT {_FIELDS} FROM report_artifacts WHERE source_path = ? AND sha256 = ?",
                 (source_path, digest),
@@ -106,30 +116,60 @@ class ReportArchive:
                 f"SELECT {_FIELDS} FROM report_artifacts ORDER BY source_path, artifact_id DESC"
             )]
 
-    def list_reports(self, *, query: str = "", since: str | None = None, category: str | None = None, offset: int = 0, limit: int = 25) -> dict:
+    def list_reports(self, *, query: str = "", since: str | None = None, before: str | None = None,
+                     category: str | None = None, audience: str | None = None, tag: str = "", offset: int = 0, limit: int = 25) -> dict:
         """List latest Markdown by purpose before paging. Legacy inference never writes to the archive."""
-        if len(query) > 120 or not 1 <= limit <= 50 or offset < 0 or (category is not None and category not in REPORT_CATEGORIES):
+        if (len(query) > 120 or len(tag) > 32 or not 1 <= limit <= 50 or offset < 0
+            or category not in (None, *REPORT_CATEGORIES) or audience not in (None, *REPORT_AUDIENCES)):
             raise ValueError("invalid report search")
         if since is not None:
             since = date.fromisoformat(since).isoformat()
+        if before is not None:
+            before = date.fromisoformat(before).isoformat()
         folded = query.strip().casefold()
         with closing(self._read_connection()) as connection:
             connection.create_function("casefold", 1, str.casefold, deterministic=True)
             connection.create_function("legacy_category", 1, _legacy_category, deterministic=True)
+            connection.create_function("has_tag", 2, lambda tags, value: any(tag.casefold() == value for tag in json.loads(tags)), deterministic=True)
             has_categories = connection.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'report_categories'").fetchone()
             join = "LEFT JOIN report_categories USING (source_path)" if has_categories else ""
             effective = "COALESCE(report_categories.category, legacy_category(source_path))" if has_categories else "legacy_category(source_path)"
+            catalogs = _catalog_exists(connection)
+            if catalogs:
+                join += " LEFT JOIN user_reports USING (source_path) LEFT JOIN research_materials USING (source_path)"
+                effective = f"CASE WHEN user_reports.source_path IS NOT NULL THEN 'reference' WHEN research_materials.source_path IS NOT NULL THEN 'material' ELSE {effective} END"
+            tags_sql = "COALESCE(user_reports.tags, research_materials.tags, '[]')" if catalogs else "'[]'"
             rows = connection.execute(
-                f"WITH latest AS (SELECT report_artifacts.*, {effective} AS effective_category FROM report_artifacts {join} "
-                "WHERE artifact_id IN (SELECT MAX(artifact_id) FROM report_artifacts WHERE media_type = 'text/markdown' GROUP BY source_path)) "
-                f"SELECT {_FIELDS}, effective_category AS category FROM latest "
+                "WITH versions AS (SELECT MAX(artifact_id) AS head, MIN(archived_at) AS published_at "
+                "FROM report_artifacts WHERE media_type = 'text/markdown' GROUP BY source_path), "
+                f"latest AS (SELECT report_artifacts.*, published_at, {effective} AS effective_category, {tags_sql} AS tags "
+                f"FROM report_artifacts JOIN versions ON artifact_id = head {join}), "
+                "classified AS (SELECT *, CASE WHEN effective_category IN ('review', 'reference') THEN 'user' ELSE 'material' END AS audience FROM latest) "
+                f"SELECT {_FIELDS}, published_at, effective_category AS category, audience, tags FROM classified "
                 "WHERE (? IS NULL OR effective_category = ?) "
-                "AND (? IS NULL OR archived_at >= ?) "
+                "AND (? IS NULL OR audience = ?) "
+                "AND (? IS NULL OR published_at >= ?) AND (? IS NULL OR published_at < ?) "
+                "AND (? = '' OR has_tag(tags, ?)) "
                 "AND (? = '' OR instr(casefold(source_path), ?) > 0 OR instr(casefold(CAST(content AS TEXT)), ?) > 0) "
                 "ORDER BY archived_at DESC, artifact_id DESC LIMIT ? OFFSET ?",
-                (category, category, since, since, folded, folded, folded, limit + 1, offset),
+                (category, category, audience, audience, since, since, before, before, tag.strip().casefold(), tag.strip().casefold(),
+                 folded, folded, folded, limit + 1, offset),
             ).fetchall()
-        return {"reports": [dict(row) for row in rows[:limit]], "next_offset": offset + limit if len(rows) > limit else None}
+        return {"reports": [{**dict(row), "tags": json.loads(row["tags"])} for row in rows[:limit]],
+                "next_offset": offset + limit if len(rows) > limit else None}
+
+    def set_report_metadata(self, reference: str, audience: str, tags: Iterable[str] = ()) -> dict:
+        """Assign a report to one catalog and replace its tags without changing archived content."""
+        source_path = _report_path(reference)
+        normalized_tags = _report_tags(tags)
+        if audience not in REPORT_AUDIENCES:
+            raise ValueError("invalid report audience")
+        with closing(sqlite3.connect(f"{self.path.as_uri()}?mode=rw", uri=True, timeout=4)) as connection, connection:
+            connection.execute("BEGIN IMMEDIATE")
+            if not connection.execute("SELECT 1 FROM report_artifacts WHERE source_path = ? AND media_type = 'text/markdown' LIMIT 1", (source_path,)).fetchone():
+                raise KeyError(f"Markdown report not found: {source_path}")
+            _write_report_metadata(connection, source_path, audience, normalized_tags, replace=True)
+        return {"source_path": source_path, "audience": audience, "tags": normalized_tags}
 
     def classify_report(self, reference: str, category: str) -> dict:
         """Set the purpose of an existing Markdown path without changing any artifact versions."""
@@ -142,6 +182,13 @@ class ReportArchive:
                 raise KeyError(f"Markdown report not found: {source_path}")
             connection.execute(_CATEGORY_SCHEMA)
             connection.execute(_INSERT_CATEGORY + " DO UPDATE SET category = excluded.category", (source_path, category))
+            if _catalog_exists(connection):
+                for table in _AUDIENCE_TABLES.values():
+                    catalog = connection.execute(f"SELECT tags FROM {table} WHERE source_path = ?", (source_path,)).fetchone()
+                    if catalog is not None:
+                        _write_report_metadata(connection, source_path, "user" if category in ("review", "reference") else "material",
+                                               json.loads(catalog[0]), replace=True)
+                        break
         return {"source_path": source_path, "category": category}
 
     def report_versions(self, reference: str) -> list[dict]:
@@ -255,6 +302,35 @@ def archive_for_staging(db_path: str | Path, report_root: str | Path) -> ReportA
     if Path(report_root).resolve() != Path(DEFAULT_REPORT_STAGING).resolve():
         return None
     return ReportArchive(Path(db_path).with_name(REPORT_ARCHIVE_FILENAME))
+
+
+def _report_tags(tags: Iterable[str]) -> list[str]:
+    unique: dict[str, str] = {}
+    if isinstance(tags, str):
+        raise ValueError("report tags must be a list")
+    for tag in tags:
+        if not isinstance(tag, str) or not 1 <= len(tag.strip()) <= 32 or re.search(r"[\x00-\x1f\x7f,]", tag):
+            raise ValueError("invalid report tag")
+        unique.setdefault(tag.strip().casefold(), tag.strip())
+        if len(unique) > 8:
+            raise ValueError("at most eight report tags are allowed")
+    return list(unique.values())
+
+
+def _catalog_exists(connection: sqlite3.Connection) -> bool:
+    return connection.execute("SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name IN ('user_reports', 'research_materials')").fetchone()[0] == 2
+
+
+def _write_report_metadata(connection: sqlite3.Connection, path: str, audience: str, tags: list[str], *, replace: bool) -> None:
+    for table in _AUDIENCE_TABLES.values():
+        connection.execute(f"CREATE TABLE IF NOT EXISTS {table} (source_path TEXT PRIMARY KEY, tags TEXT NOT NULL)")
+        if not replace and connection.execute(f"SELECT 1 FROM {table} WHERE source_path = ?", (path,)).fetchone():
+            return
+    table = _AUDIENCE_TABLES[audience]
+    other = _AUDIENCE_TABLES["material" if audience == "user" else "user"]
+    connection.execute(f"DELETE FROM {other} WHERE source_path = ?", (path,))
+    connection.execute(f"INSERT INTO {table} (source_path, tags) VALUES (?, ?) ON CONFLICT (source_path) DO UPDATE SET tags = excluded.tags",
+                       (path, json.dumps(tags, ensure_ascii=False)))
 
 
 def _report_path(reference: str) -> str:

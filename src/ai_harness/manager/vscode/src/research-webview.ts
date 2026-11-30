@@ -1,4 +1,4 @@
-import { ClipboardCopy, ClipboardPenLine, CodeXml, Eye, GitCompare, Plus, RefreshCw, Save, createElement as icon } from "lucide";
+import { ArrowLeft, ArrowRight, ClipboardCopy, CodeXml, Eye, GitCompare, Plus, RefreshCw, Save, Search, createElement as icon } from "lucide";
 import { appendNote, pasteCells, renderReport, updateCells, type Cell } from "./research-markdown.ts";
 
 declare function acquireVsCodeApi(): { postMessage(message: unknown): void };
@@ -6,7 +6,7 @@ const vscode = acquireVsCodeApi();
 const app = document.querySelector<HTMLElement>("#app")!;
 type Entry = { source_path: string; sha256: string; archived_at: string };
 type Report = { report: Entry; versions: Entry[]; body: string };
-type Mode = "preview" | "fill" | "source";
+type Mode = "preview" | "source";
 let report: Report | undefined;
 let draft = "";
 let note = "";
@@ -43,6 +43,81 @@ function button(label: string, glyph: SVGElement, run: () => void, iconOnly = fa
   return control;
 }
 
+function reportBrowser(): { view: HTMLDetailsElement; receive: (message: BrowseResult) => void } {
+  const view = node("details", "report-browser");
+  const form = node("div", "browser-fields");
+  const results = node("div", "browser-results");
+  const progress = node("div", "browser-status");
+  progress.setAttribute("role", "status");
+  let offset = 0;
+  let next: number | null = null;
+  let pending = false;
+  let filters: Record<string, unknown> = {};
+  const input = (label: string, type: string, maxLength?: number) => {
+    const field = node("input");
+    field.type = type;
+    if (maxLength) field.maxLength = maxLength;
+    const wrapper = node("label", "", label);
+    wrapper.append(field);
+    form.append(wrapper);
+    return field;
+  };
+  const query = input("关键词", "search", 120);
+  const tag = input("标签", "text", 32);
+  const audience = node("select");
+  for (const [value, label] of [["", "全部"], ["user", "用户报告"], ["material", "Agent 研究材料"]]) {
+    const option = node("option", "", label);
+    option.value = value;
+    audience.append(option);
+  }
+  const type = node("label", "", "类型");
+  type.append(audience);
+  form.append(type);
+  const since = input("起始日（含）", "date");
+  const before = input("截止日（不含）", "date");
+  const submit = button("搜索", icon(Search), () => {
+    if (before.value && since.value && before.value <= since.value) { progress.textContent = "截止日须晚于起始日"; return; }
+    filters = { query: query.value.trim(), tag: tag.value.trim(), audience: audience.value || null, since: since.value || null, before: before.value || null };
+    find(0);
+  });
+  const previous = button("上一页", icon(ArrowLeft), () => find(Math.max(0, offset - 25)), true);
+  const forward = button("下一页", icon(ArrowRight), () => { if (next !== null) find(next); }, true);
+  const pagination = node("div", "browser-pagination");
+  pagination.append(previous, forward);
+  pagination.hidden = true;
+  function find(page: number): void {
+    if (pending) return;
+    offset = page;
+    pending = true;
+    pagination.hidden = true;
+    results.replaceChildren();
+    progress.textContent = "搜索中…";
+    vscode.postMessage({ kind: "browse", ...filters, offset });
+  }
+  form.append(submit);
+  form.addEventListener("keydown", (event) => { if (event.key === "Enter" && !event.isComposing && event.target instanceof HTMLInputElement) { event.preventDefault(); submit.click(); } });
+  view.append(node("summary", "", "查找报告"), form, progress, results, pagination);
+  return { view, receive(message) {
+    pending = false;
+    next = message.next ?? null;
+    const matches = message.reports ?? [];
+    progress.textContent = message.error ?? (matches.length ? "" : "没有匹配的报告");
+    results.replaceChildren(...matches.map((entry) => {
+      const item = node("button", "browser-result", entry.source_path.split("/").at(-1)?.replace(/\.md$/i, ""));
+      item.type = "button";
+      item.append(node("span", "", [entry.published_at.slice(0, 10), ...entry.tags].join(" · ")));
+      item.addEventListener("click", () => vscode.postMessage({ kind: "browseOpen", ref: entry.source_path }));
+      return item;
+    }));
+    previous.disabled = offset === 0;
+    forward.disabled = next === null;
+    pagination.hidden = !!message.error || (offset === 0 && next === null);
+  } };
+}
+
+type BrowseResult = { reports?: { source_path: string; published_at: string; tags: string[] }[]; next?: number | null; error?: string };
+const browser = reportBrowser();
+
 function isLatest(): boolean { return !!report && report.report.sha256 === report.versions[0]?.sha256; }
 function body(): string { return appendNote(updateCells(draft, cells, values), note); }
 function maxSize(value: string): boolean { return new TextEncoder().encode(value).length <= 512 * 1024; }
@@ -68,7 +143,9 @@ function send(kind: string, data: Record<string, unknown> = {}): void {
   busy = true;
   status = kind === "save" ? "正在保存…" : kind === "compare" ? "正在读取最新版…" : "正在读取归档…";
   error = false;
-  for (const control of app.querySelectorAll<HTMLButtonElement | HTMLSelectElement | HTMLInputElement | HTMLTextAreaElement>("button, select, input, textarea")) control.disabled = true;
+  for (const control of app.querySelectorAll<HTMLButtonElement | HTMLSelectElement | HTMLInputElement | HTMLTextAreaElement>("button, select, input, textarea")) {
+    if (!browser.view.contains(control)) control.disabled = true;
+  }
   updateState();
   vscode.postMessage({ kind, ...data });
 }
@@ -117,6 +194,7 @@ function hydrateImages(): void {
 
 function editableTable(content: HTMLElement): void {
   const fields = new Map<string, HTMLInputElement>();
+  const positions = new Map(cells.map((cell) => [`${cell.table}/${cell.row}/${cell.column}`, cell.id]));
   for (const target of content.querySelectorAll<HTMLTableCellElement>("td[data-cell]")) {
     const cell = cells[Number(target.dataset.cell)];
     const input = node("input", "cell-input");
@@ -126,6 +204,15 @@ function editableTable(content: HTMLElement): void {
     input.setAttribute("aria-label", `第 ${cell.row + 1} 行第 ${cell.column + 1} 列`);
     fields.set(cell.id, input);
     input.addEventListener("input", () => { values.set(cell.id, input.value); status = ""; error = false; updateState(); });
+    input.addEventListener("keydown", (event) => {
+      if (event.isComposing || event.altKey || event.ctrlKey || event.metaKey) return;
+      const step = event.key === "ArrowUp" || (event.key === "Enter" && event.shiftKey) ? -1 :
+        event.key === "ArrowDown" || event.key === "Enter" ? 1 : 0;
+      if (!step) return;
+      const id = positions.get(`${cell.table}/${cell.row + step}/${cell.column}`);
+      const next = id === undefined ? undefined : fields.get(id);
+      if (next) { event.preventDefault(); next.focus(); next.select(); }
+    });
     input.addEventListener("paste", (event) => {
       const clipboard = event.clipboardData?.getData("text/plain") ?? "";
       if (!/[\t\r\n]/.test(clipboard)) return;
@@ -166,15 +253,13 @@ function render(): void {
     source.setAttribute("aria-pressed", String(mode === "source"));
     controls.append(view, source, button("复制已归档的版本给 Agent", icon(ClipboardCopy), () => send("copyForAgent"), true));
     if (isLatest()) {
-      const fill = button("填写表格", icon(ClipboardPenLine), () => setMode(mode === "fill" ? "preview" : "fill"));
-      fill.setAttribute("aria-pressed", String(mode === "fill"));
       const addNote = button("补充说明", icon(Plus), () => {
-        mode = "fill";
+        mode = "preview";
         noteOpen = true;
         render();
         app.querySelector<HTMLTextAreaElement>("#note")?.focus();
       });
-      controls.append(fill, addNote);
+      controls.append(addNote);
       compareButton = button("对照最新版", icon(GitCompare), () => send("compare", { body: body() }), true);
       controls.append(compareButton);
       saveButton = button("保存新版", icon(Save), save);
@@ -183,7 +268,7 @@ function render(): void {
   }
   controls.append(button("从归档重载", icon(RefreshCw), () => send(dirty ? "discard" : "load"), true));
   if (saveButton) controls.append(saveButton);
-  toolbar.append(controls, statusLine);
+  toolbar.append(controls, statusLine, browser.view);
   const content = node("article", "content");
   if (report && mode === "source") {
     cells = [];
@@ -196,9 +281,8 @@ function render(): void {
     source.addEventListener("input", () => { draft = source.value.replace(/\n/g, newline); status = ""; error = false; updateState(); });
     content.append(source);
   } else if (report) {
-    const original = mode === "fill" ? draft : body();
-    const rendered = renderReport(original);
-    cells = original === draft || mode === "fill" ? rendered.cells : renderReport(draft).cells;
+    const rendered = renderReport(draft);
+    cells = isLatest() ? rendered.cells : [];
     const markdown = node("div", "markdown");
     markdown.innerHTML = rendered.html;
     for (const table of markdown.querySelectorAll("table")) {
@@ -206,12 +290,9 @@ function render(): void {
       table.replaceWith(scroll);
       scroll.append(table);
     }
-    if (mode === "fill") {
-      editableTable(markdown);
-      if (!cells.length && !noteOpen && !status) status = "没有可直接填写的单元格";
-    }
+    if (isLatest()) editableTable(markdown);
     content.append(markdown);
-    if (noteOpen && mode === "fill") {
+    if (noteOpen && isLatest()) {
       const section = node("section", "note");
       const label = node("label", "", "补充说明");
       label.htmlFor = "note";
@@ -224,13 +305,16 @@ function render(): void {
     }
   }
   app.replaceChildren(toolbar, content);
-  if (busy) for (const control of app.querySelectorAll<HTMLButtonElement>("button")) control.disabled = true;
+  if (busy) for (const control of app.querySelectorAll<HTMLButtonElement | HTMLSelectElement | HTMLInputElement | HTMLTextAreaElement>("button, select, input, textarea")) {
+    if (!browser.view.contains(control)) control.disabled = true;
+  }
   updateState();
   hydrateImages();
 }
 
 window.addEventListener("message", (event) => {
   const message = event.data;
+  if (message.kind === "browseResults") { browser.receive(message); return; }
   if (message.kind === "image") {
     pendingImages.delete(message.relative);
     imageCache.set(message.relative, typeof message.data === "string" && /^[a-zA-Z0-9+/]+=*$/.test(message.data) ? message.data : undefined);
@@ -246,7 +330,6 @@ window.addEventListener("message", (event) => {
     values.clear();
     cells = [];
     if (message.kind === "report") { mode = "preview"; imageCache.clear(); }
-    else if (mode === "fill") mode = "preview";
     status = message.kind === "saved" ? "新版已归档" : "";
     error = false;
   } else if (message.kind === "error") { status = message.message; error = true; }

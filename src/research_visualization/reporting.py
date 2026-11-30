@@ -86,7 +86,7 @@ class ReportArtifactService:
             filename=safe_filename,
             content=content,
             charts=charts,
-            category="material",
+            audience="material",
         )
 
     def _publish_reviewed_final_markdown(
@@ -105,7 +105,7 @@ class ReportArtifactService:
             filename=safe_filename,
             content=content,
             charts=(),
-            category="review",
+            audience="user",
         )
 
     def _write_markdown(
@@ -114,7 +114,7 @@ class ReportArtifactService:
         filename: str,
         content: str,
         charts: tuple[ReportChartArtifact, ...],
-        category: str,
+        audience: str,
     ) -> PublishedReport:
         if not content.strip():
             raise ValueError("content must not be blank")
@@ -134,7 +134,7 @@ class ReportArtifactService:
                 for chart in published_charts
                 for path in (chart.artifact.png_path, chart.artifact.data_path, chart.artifact.metadata_path)
             ]
-            self.archive.add_files(self.report_root, [report_path, *chart_paths], category=category)
+            self.archive.add_files(self.report_root, [report_path, *chart_paths], audience=audience)
         return PublishedReport(
             report_path=report_path,
             charts=published_charts,

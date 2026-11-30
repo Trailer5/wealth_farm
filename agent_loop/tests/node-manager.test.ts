@@ -179,6 +179,10 @@ DatabaseSync.prototype.prepare = function (sql) {
       const sample = DEV_REVIEW_REPORTS[0]!;
       const decision = sample.decisions[0]!;
       const taskAt = new Date(Date.now() - 3_600_000).toISOString();
+      await store.appendEvent({ type: "cycle_finished", at: taskAt,
+        usage: { inputTokens: 400, outputTokens: 40, cachedInputTokens: 50, cacheReportedInputTokens: 200 } });
+      await store.appendEvent({ type: "cycle_finished", at: new Date(Date.now() - 8 * 86_400_000).toISOString(),
+        usage: { inputTokens: 800, outputTokens: 40, cachedInputTokens: 800 } });
       await store.writeTask({ id: "T-0001", title: "Worker fixture", status: "accepted", agent: "developer", instructions: "Review fixture changes",
         revision: 1, attempt: 1, origin: { kind: "discovery" }, createdAt: taskAt, updatedAt: taskAt, sessionId: "fixture", notes: [],
         runs: [{ runId: "dev-run", revision: 1, attempt: 1, startedAt: taskAt, finishedAt: taskAt, outcome: "completed", answer: "Reviewed the changes",
@@ -219,6 +223,7 @@ DatabaseSync.prototype.prepare = function (sql) {
       assert.ok(overview.ok);
       assert.equal(overview.data.state, "stopped");
       assert.equal(overview.data.cacheHit, 0.4);
+      assert.equal(overview.data.managerCacheHit, 0.25);
       assert.equal(overview.data.cacheCoverage, 0.5);
       assert.equal(overview.data.sampledRuns, 4);
       assert.equal(overview.data.missingUsageRuns, 1);
@@ -269,7 +274,10 @@ DatabaseSync.prototype.prepare = function (sql) {
       assert.match(oldCli.stdout, /同意记录，不合入/);
       const events = await store.recentEvents(10);
       assert.deepEqual(events.map(({ type, by, via, revision, decisions }) => ({ type, by, via, revision, decisions })),
-        [{ type: "report_reviewed", by: "dev-owner", via: "vscode-owner-review", revision: 2, decisions: { D1: "approve" } }]);
+        [
+          ...Array.from({ length: 2 }, () => ({ type: "cycle_finished", by: undefined, via: undefined, revision: undefined, decisions: undefined })),
+          { type: "report_reviewed", by: "dev-owner", via: "vscode-owner-review", revision: 2, decisions: { D1: "approve" } },
+        ]);
       assert.equal(git(repo, "show-ref"), refs);
       assert.equal(await readFile(path.join(repo, "README.md"), "utf8"), "hello\n");
       assert.equal(wakeCalls, 0);

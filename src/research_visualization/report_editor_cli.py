@@ -23,13 +23,18 @@ def request(archive: ReportArchive, payload: object) -> dict:
     operation = payload.get("op")
     if operation == "list":
         since = payload.get("since")
+        before = payload.get("before")
         category = payload.get("category")
+        audience = payload.get("audience")
         offset = payload.get("offset", 0)
         if type(offset) is not int or not 0 <= offset <= 100_000:
             raise ValueError("invalid report page")
         return archive.list_reports(query=_text(payload.get("query", ""), 120),
                                     since=None if since is None else _text(since, 10, r"\d{4}-\d{2}-\d{2}"),
-                                    category=None if category is None else _text(category, 16), offset=offset)
+                                    before=None if before is None else _text(before, 10, r"\d{4}-\d{2}-\d{2}"),
+                                    category=None if category is None else _text(category, 16),
+                                    audience=None if audience is None else _text(audience, 16),
+                                    tag=_text(payload.get("tag", ""), 32), offset=offset)
 
     ref = _text(payload.get("ref"), 512, r"report/[^\x00-\x1f]+\.(?i:md)")
     if operation == "get":
@@ -53,6 +58,11 @@ def request(archive: ReportArchive, payload: object) -> dict:
         return {"report": archive.revise_markdown(ref, version, body.encode("utf-8"))}
     if operation == "classify":
         return archive.classify_report(ref, _text(payload.get("category"), 16))
+    if operation == "metadata":
+        tags = payload.get("tags", [])
+        if not isinstance(tags, list) or len(tags) > 8:
+            raise ValueError("invalid report tags")
+        return archive.set_report_metadata(ref, _text(payload.get("audience"), 16), tags)
     raise ValueError("unknown report operation")
 
 
@@ -60,9 +70,9 @@ def main() -> None:
     if sys.argv[1:] == ["--help"]:
         print("Usage: python -I -B report_editor_cli.py ARCHIVE_DB < request.json\n"
               "Read one UTF-8 request (version 1) and write a JSON envelope.\n"
-              "list: query, since (UTC YYYY-MM-DD), category, offset; get: ref, optional sha256;\n"
+              "list: query, since (inclusive), before (exclusive), audience, tag, offset; get: ref, optional sha256;\n"
               "image: ref, relative under assets/; save: ref, expected sha256, Markdown body;\n"
-              "classify: ref, category (review, reference, material, unclassified).")
+              "metadata: ref, audience (user or material), tags (up to 8 labels).")
         return
     try:
         if len(sys.argv) != 2 or sys.stdin.isatty():
