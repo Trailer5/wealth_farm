@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Agent Chat · Agent Loop</title>
+  <link rel="icon" href="./icons.svg#workflow" type="image/svg+xml">
+  <link rel="stylesheet" href="./style.css">
+  <script type="module" src="./chat.js"></script>
+</head>
+<body>
+  <aside class="shell-sidebar">
+    <a class="brand" href="./chat.html"><span class="brand-mark"><svg aria-hidden="true"><use href="./icons.svg#workflow"/></svg></span>Agent Loop</a>
+    <nav class="navigation" aria-label="Workspace">
+      <a href="./chat.html" aria-current="page"><svg aria-hidden="true"><use href="./icons.svg#chat"/></svg>Agent Chat</a>
+      <a href="./manager.html"><svg aria-hidden="true"><use href="./icons.svg#manager"/></svg>Manager</a>
+    </nav>
+  </aside>
+  <header class="topbar">
+    <h1>Agent Chat</h1>
+    <div class="actions"><span class="technical-label" id="model-name"></span><span class="environment" id="environment">Local</span>
+      <button type="button" class="icon-button theme-toggle" id="theme-toggle" title="Switch theme" aria-label="Dark mode" aria-pressed="false"><svg class="theme-moon" aria-hidden="true"><use href="./icons.svg#moon"/></svg><svg class="theme-sun" aria-hidden="true"><use href="./icons.svg#sun"/></svg></button>
+    </div>
+  </header>
+  <main class="workspace">
+    <div class="chat-layout">
+      <section class="chat-main" aria-labelledby="chat-title">
+        <div class="panel-head thread-heading"><h2 id="chat-title">New conversation</h2>
+          <div class="actions">
+            <label class="field" id="agent-field" hidden><span class="visually-hidden">Agent</span><select id="agent-select"></select></label>
+            <button type="button" class="icon-button quiet" id="delete-chat" title="Delete conversation" aria-label="Delete conversation" hidden><svg aria-hidden="true"><use href="./icons.svg#trash"/></svg></button>
+          </div>
+        </div>
+        <div class="notice" id="chat-notice" role="status" hidden></div>
+        <div class="chat-scroll" id="chat-scroll">
+          <div class="empty-chat" id="empty-chat">
+            <span class="workspace-mark"><svg aria-hidden="true"><use href="./icons.svg#chat"/></svg></span>
+            <h2>Start a conversation</h2>
+            <div class="starters">
+              <button type="button" data-prompt="Draft a short project handoff with current work, open decisions and next steps.">Draft a handoff<svg aria-hidden="true"><use href="./icons.svg#chevron"/></svg></button>
+              <button type="button" data-prompt="Outline a focused review for a new project integration.">Outline a review<svg aria-hidden="true"><use href="./icons.svg#chevron"/></svg></button>
+            </div>
+          </div>
+          <div id="messages" class="messages" role="log" aria-label="Messages"></div>
+        </div>
+        <form class="composer" id="composer">
+          <label class="visually-hidden" for="prompt">Message</label>
+          <textarea id="prompt" rows="2" placeholder="Message Agent…" required></textarea>
+          <div class="composer-bar"><span id="chat-status" class="muted" role="status">Ready</span><div class="actions">
+            <button type="button" class="icon-button" id="stop-run" title="Stop run" aria-label="Stop run" hidden><svg aria-hidden="true"><use href="./icons.svg#stop"/></svg></button>
+            <button type="submit" class="button primary" id="send" aria-label="Send message"><svg aria-hidden="true"><use href="./icons.svg#send"/></svg>Send</button>
+          </div></div>
+        </form>
+      </section>
+      <div class="chat-sidebar">
+        <aside class="rail conversation-rail" aria-labelledby="conversations-heading">
+          <div class="panel-head"><h2 id="conversations-heading">Conversations <span id="conversation-count" class="count">0</span></h2>
+            <button type="button" class="icon-button" id="new-chat" title="New conversation" aria-label="New conversation"><svg aria-hidden="true"><use href="./icons.svg#plus"/></svg></button>
+          </div>
+          <label class="search"><svg aria-hidden="true"><use href="./icons.svg#search"/></svg><input id="conversation-search" type="search" placeholder="Find a conversation" aria-label="Find a conversation"></label>
+          <div class="rail-list" id="conversation-list"><p class="muted empty-list">Loading conversations…</p></div>
+        </aside>
+        <aside class="rail activity-rail" aria-labelledby="activity-heading">
+          <div class="panel-head"><h2 id="activity-heading"><svg aria-hidden="true"><use href="./icons.svg#activity"/></svg>Run activity</h2></div>
+          <div class="rail-list" id="activity-list"><p class="muted empty-list">No runs yet</p></div>
+          <div class="attachment-panel" id="artifact-panel" hidden><h3>Artifacts</h3><div id="artifacts"></div></div>
+        </aside>
+      </div>
+    </div>
+  </main>
+</body>
+</html>

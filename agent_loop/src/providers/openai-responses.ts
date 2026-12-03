@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type { JsonObject, Message, ToolCall, Usage } from "../core/types.ts";
 import { errorMessage } from "../core/util.ts";
 import { describeErrorBody, isEventStream, isRecord, postWithRetry, readServerSentEvents, type PostOptions } from "./http.ts";
@@ -11,6 +12,7 @@ export type OpenAIResponsesOptions = {
   readonly headers?: Readonly<Record<string, string>>;
   // Sent as reasoning.effort; accepted values depend on the model.
   readonly reasoningEffort?: string;
+  readonly instructionsInInput?: boolean;
   readonly maxOutputTokens?: number;
   readonly requestTimeoutMs?: number;
   readonly maxRetries?: number;
@@ -44,6 +46,10 @@ function toInput(messages: readonly Message[]): { instructions: string; input: J
     }
   }
   return { instructions: instructions.join("\n\n"), input };
+}
+
+function fingerprint(text: string): string {
+  return createHash("sha256").update(text).digest("hex").slice(0, 16);
 }
 
 function parseUsage(value: unknown): Usage | undefined {
@@ -162,9 +168,9 @@ async function readResponseStream(response: Response, onTextDelta: ((text: strin
     return parseResponse(final);
   } catch (error) {
     const requestIds: Record<string, string> = {};
-    for (const header of REQUEST_ID_HEADERS) {
-      const value = traceId(response.headers.get(header));
-      if (value) requestIds[header] = value;
+    for (const name of REQUEST_ID_HEADERS) {
+      const id = traceId(response.headers.get(name));
+      if (id) requestIds[name] = id;
     }
     throw new ModelResponseError(errorMessage(error), {
       httpStatus: response.status, end, events,
@@ -180,6 +186,7 @@ export class OpenAIResponsesModel implements ModelAdapter {
   readonly model: string;
   readonly #post: PostOptions;
   readonly #reasoningEffort: string | undefined;
+  readonly #instructionsInInput: boolean;
   readonly #maxOutputTokens: number | undefined;
   readonly #stream: boolean;
 
@@ -198,6 +205,7 @@ export class OpenAIResponsesModel implements ModelAdapter {
     if (!(Number.isInteger(requestTimeoutMs) && requestTimeoutMs > 0)) throw new TypeError("requestTimeoutMs must be a positive integer");
     this.model = options.model;
     this.#reasoningEffort = options.reasoningEffort;
+    this.#instructionsInInput = options.instructionsInInput === true;
     this.#maxOutputTokens = options.maxOutputTokens;
     this.#stream = options.stream === true;
     this.#post = {
@@ -217,16 +225,22 @@ export class OpenAIResponsesModel implements ModelAdapter {
 
   async generate(request: ModelRequest, signal: AbortSignal, observer?: ModelObserver): Promise<ModelResponse> {
     const { instructions, input } = toInput(request.messages);
+    const instructionsInInput = this.#instructionsInInput && instructions !== "";
+    const tools = request.tools.map((tool) => ({ type: "function", name: tool.name, description: tool.description, parameters: tool.inputSchema, strict: false }));
+    if (observer?.onRequestDiagnostics) {
+      observer.onRequestDiagnostics({
+        instructionsPlacement: instructionsInInput ? "input" : instructions ? "top_level" : "none",
+        instructionsHash: fingerprint(instructions),
+        toolsHash: fingerprint(JSON.stringify(tools)),
+        toolCount: tools.length,
+        ...(this.#reasoningEffort === undefined ? {} : { reasoningEffort: this.#reasoningEffort }),
+      });
+    }
     const body = JSON.stringify({
       model: this.model,
-      ...(instructions ? { instructions } : {}),
-      input,
-      ...(request.tools.length > 0
-        ? {
-            tools: request.tools.map((tool) => ({ type: "function", name: tool.name, description: tool.description, parameters: tool.inputSchema, strict: false })),
-            tool_choice: "auto",
-          }
-        : {}),
+      ...(instructions && !instructionsInInput ? { instructions } : {}),
+      input: instructionsInInput ? [{ role: "system", content: instructions }, ...input] : input,
+      ...(tools.length > 0 ? { tools, tool_choice: "auto" } : {}),
       ...(this.#reasoningEffort === undefined ? {} : { reasoning: { effort: this.#reasoningEffort }, include: ["reasoning.encrypted_content"] }),
       ...(this.#maxOutputTokens === undefined ? {} : { max_output_tokens: this.#maxOutputTokens }),
       store: false,

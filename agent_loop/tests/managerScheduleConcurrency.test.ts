@@ -42,9 +42,11 @@ before(async () => {
   }
   for (const key of ["fetch", "WebSocket", "EventSource"]) replace(globalThis, key, deny);
   let loadingSource: string | undefined;
-  function fixturePath(value: unknown): string {
+  let resolvingSource: string | undefined;
+  function fixturePath(value: unknown, operation?: string): string {
     const file = path.resolve(value instanceof URL ? fileURLToPath(value) : String(value));
-    if (file === loadingSource) return file; // Exact source file, only during loader resolution or loading.
+    if (file === loadingSource) return file; // Exact source file, only while the module loader reads it.
+    if (operation === "realpathSync" && file === resolvingSource) return file;
     if (file !== fixtureRoot && !file.startsWith(`${fixtureRoot}${path.sep}`)) {
       throw new Error(`schedule fixture forbids fs access outside its tree: ${file}`);
     }
@@ -56,7 +58,7 @@ before(async () => {
       const original = (object as unknown as Record<string, (...args: unknown[]) => unknown>)[key];
       if (!original) continue;
       replace(object, key, function (...args: unknown[]) {
-        const file = fixturePath(args[0]);
+        const file = fixturePath(args[0], key);
         if (["rename", "renameSync", "copyFile", "copyFileSync", "cp", "cpSync"].includes(key)) fixturePath(args[1]);
         const result = Reflect.apply(original, object, args);
         if (object === fsPromises && key === "readFile" && readGate?.file === file && --readGate.remaining === 0) {
@@ -93,8 +95,9 @@ before(async () => {
   ].map((file) => new URL(file, import.meta.url).href));
   const allowedBuiltins = new Set(["node:crypto", "node:fs", "node:fs/promises", "node:path", "node:child_process", "node:readline", "node:os", "node:timers/promises", "node:util"]);
   // registerHooks is available on the test runtime (Node 24), but not in older @types/node.
+  type ResolveContext = { parentURL?: string };
   hooks = (module as typeof module & {
-    registerHooks(options: { resolve(specifier: string, context: unknown, next: (specifier: string, context: unknown) => { url: string }): { url: string }; load(url: string, context: unknown, next: (url: string, context: unknown) => { format?: string | null; source?: unknown }): { format?: string | null; source?: unknown } }): { deregister(): void };
+    registerHooks(options: { resolve(specifier: string, context: ResolveContext, next: (specifier: string, context: ResolveContext) => { url: string }): { url: string }; load(url: string, context: unknown, next: (url: string, context: unknown) => { format?: string | null; source?: unknown }): { format?: string | null; source?: unknown } }): { deregister(): void };
   }).registerHooks({
     load(url, context, next) {
       if (!allowedSources.has(url) && !allowedBuiltins.has(url)) deny();
@@ -102,19 +105,16 @@ before(async () => {
       try { return next(url, context); } finally { loadingSource = undefined; }
     },
     resolve(specifier, context, next) {
-      const parentURL = (context as { parentURL?: string }).parentURL;
-      const requested = specifier.startsWith("node:") ? specifier : new URL(specifier, parentURL).href;
-      if (!allowedBuiltins.has(requested) && !allowedSources.has(requested)) {
-        throw new Error(`schedule fixture forbids import (including DB/vendor/socket/service modules): ${requested}`);
-      }
-      const previous = loadingSource;
-      loadingSource = allowedSources.has(requested) ? fileURLToPath(requested) : undefined;
+      const url = new URL(specifier, context.parentURL).href;
+      resolvingSource = allowedSources.has(url) ? fileURLToPath(url) : undefined;
       try {
         const result = next(specifier, context);
-        if (result.url !== requested) throw new Error(`schedule fixture forbids resolving ${requested} to ${result.url}`);
+        if (!allowedBuiltins.has(result.url) && !allowedSources.has(result.url)) {
+          throw new Error(`schedule fixture forbids import (including DB/vendor/socket/service modules): ${result.url}`);
+        }
         return result;
       } finally {
-        loadingSource = previous;
+        resolvingSource = undefined;
       }
     },
   });

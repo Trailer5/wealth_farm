@@ -96,7 +96,6 @@ export type ReportDecision = {
 };
 
 export type DeliverableFile = { readonly path: string; readonly added: number; readonly deleted: number };
-export type HostReplay = { readonly by: string; readonly at: string; readonly check: string; readonly logSha256: string };
 // Facts about a deliverable, such as a branch, gathered by the deployment rather than written by the model.
 export type DeliverableFacts = {
   readonly name: string;
@@ -104,7 +103,6 @@ export type DeliverableFacts = {
   readonly head?: string;
   readonly files: readonly DeliverableFile[];
   readonly review?: { readonly taskId: string; readonly runId: string };
-  readonly hostReplay?: HostReplay;
 };
 // What the manager keeps for itself about a report item: the tasks behind it, its origin and exact deliverables.
 export type ItemAudit = { readonly tasks?: readonly string[]; readonly source?: string; readonly deliverables?: readonly DeliverableFacts[] };

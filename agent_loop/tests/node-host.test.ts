@@ -1,18 +1,19 @@
 import assert from "node:assert/strict";
-import { execFile, spawn, spawnSync } from "node:child_process";
+import childProcess, { execFile, spawn, spawnSync, type SpawnOptions } from "node:child_process";
 import { once } from "node:events";
 import { watch } from "node:fs";
 import { createServer } from "node:http";
-import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, it } from "node:test";
-import { modelCredentials, parseHostConfig, readHostConfig } from "../node/config.ts";
-import { parseRunRequest, startLocalRun } from "../node/run.ts";
+import { inspectUpgradeLayout, modelCredentials, parseHostConfig, readHostConfig, sandboxOptions } from "../node/config.ts";
+import { localRunBehavior, parseRunRequest, snapshotOptions, startLocalRun } from "../node/run.ts";
 import { parseArguments } from "../node/main.ts";
 import { platformChecks } from "../node/platform.ts";
-import { runStream, WorkspaceManager, type CommandExecutor, type ModelAdapter, type ModelRequest } from "../src/index.ts";
+import { DEFAULT_CONTEXT_BUDGET, importAgentBranch, runStream, WorkspaceManager, type CommandExecutor, type ModelAdapter, type ModelRequest } from "../src/index.ts";
 
 const model = { baseUrl: "https://example.test/v1/", model: "local-test-model" };
 
@@ -24,6 +25,21 @@ describe("standalone host configuration", () => {
     assert.equal(config.network, false);
     assert.equal(config.model.api, "responses");
     assert.equal(config.model.baseUrl, "https://example.test/v1");
+    assert.deepEqual(localRunBehavior(config), { contextBudget: DEFAULT_CONTEXT_BUDGET, answerOnLimit: true });
+  });
+
+  it("validates context overrides and resolves the light model's own credentials", () => {
+    const contextBudget = { maxChars: 4_000, keepRecentToolResults: 2 };
+    const config = parseHostConfig({
+      model: { ...model, apiKeyEnv: "MAIN_KEY" }, contextBudget,
+      lightModel: { ...model, api: "chat", model: "light", apiKeyEnv: "LIGHT_KEY", headersEnv: { "x-fixture": "LIGHT_HEADER" } },
+    }, "/home/agent");
+    assert.deepEqual(localRunBehavior(config).contextBudget, contextBudget);
+    assert.equal(localRunBehavior(parseHostConfig({ model, contextBudget: null }, "/home/agent")).contextBudget, undefined);
+    assert.throws(() => parseHostConfig({ model, contextBudget: { maxChars: 0 } }, "/home/agent"), /maxChars/);
+    const env = { MAIN_KEY: "main-fixture", LIGHT_KEY: "light-fixture", LIGHT_HEADER: "header-fixture" };
+    assert.deepEqual(modelCredentials(config, env), { apiKey: "main-fixture", headers: {} });
+    assert.deepEqual(modelCredentials(config, env, config.lightModel!), { apiKey: "light-fixture", headers: { "x-fixture": "header-fixture" } });
   });
 
   it("requires Linux state paths and rejects accidental or unsafe configuration", () => {
@@ -37,9 +53,27 @@ describe("standalone host configuration", () => {
       { model: { ...model, baseUrl: "https://example.test?key=secret" } },
       { model: { ...model, apiKeyEnv: "not a variable" } },
       { model, network: "false" },
+      { model: { ...model, maxRetries: -1 } },
+      { model, sandbox: { uid: 0 } },
+      { model, egress: { allow: ["localhost:80"] } },
       { model, skills: "skills" },
       { model, unknown: true },
     ]) assert.throws(() => parseHostConfig(bad, "/home/agent"), TypeError);
+  });
+
+  it("preserves default sandbox and snapshot restrictions with partial overrides", () => {
+    const config = parseHostConfig({ model, sandbox: { gid: 65533, bwrapBinary: "bin/bwrap", memoryMb: 512 },
+      repository: { path: "repo", maxFileBytes: 120, identity: { name: "Fixture", email: "fixture@example.test" } },
+    }, "/home/agent");
+    const sandbox = sandboxOptions(config);
+    assert.deepEqual(sandbox.user, { uid: 65534, gid: 65533 });
+    assert.equal(sandbox.bwrapBinary, "/home/agent/bin/bwrap");
+    assert.equal(sandbox.systemctlBinary, "/usr/bin/systemctl");
+    assert.equal(sandbox.memoryMb, 512);
+    const snapshot = snapshotOptions(config.repository!, sandbox.user);
+    assert.equal(snapshot.maxFileBytes, 120);
+    assert.equal(snapshot.identity?.name, "Fixture");
+    assert.ok(snapshot.exclude?.some((pattern) => pattern.test(".env.local")));
   });
 
   it("resolves explicitly named secrets without copying unrelated environment variables", () => {
@@ -62,12 +96,35 @@ describe("standalone host configuration", () => {
       await rm(directory, { recursive: true, force: true });
     }
   });
+
+  it("flags configuration and state inside a replaceable directory without moving data", async () => {
+    const directory = await mkdtemp(path.join(os.tmpdir(), "agent-loop-layout-"));
+    try {
+      const runtime = path.join(directory, "agent_loop");
+      await mkdir(path.join(runtime, "skills"), { recursive: true });
+      const internal = path.join(runtime, "config.json");
+      await writeFile(internal, JSON.stringify({ model }));
+      assert.deepEqual((await inspectUpgradeLayout(internal, runtime)).issues.map((issue) => issue.field), ["config", "dataDir"]);
+      const external = path.join(directory, "host.json");
+      const link = path.join(directory, "state-link");
+      await symlink(runtime, link);
+      await writeFile(external, JSON.stringify({ model, dataDir: "state-link/missing", repository: { path: "agent_loop/project" }, skills: ["agent_loop/skills", "agent_loop/custom"] }));
+      assert.deepEqual((await inspectUpgradeLayout(external, runtime)).issues.map((issue) => issue.field), ["dataDir", "skills", "repository.path"]);
+      await assert.rejects(stat(path.join(runtime, "missing")), { code: "ENOENT" });
+      await writeFile(external, JSON.stringify({ model, dataDir: "state", skills: ["agent_loop/skills"] }));
+      assert.equal((await inspectUpgradeLayout(external, runtime)).ok, true);
+      await writeFile(external, JSON.stringify({ model, sandbox: { bwrapBinary: "agent_loop/custom-bwrap" } }));
+      assert.deepEqual((await inspectUpgradeLayout(external, runtime)).issues.map((issue) => issue.field), ["sandbox.bwrapBinary"]);
+      await assert.rejects(stat(path.join(directory, "state")), { code: "ENOENT" });
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
 });
 
 describe("standalone runs", () => {
   it("rejects ambiguous requests and file paths before starting", () => {
     for (const bad of [null, [], { input: "" }, { input: "hello", sessionId: "" }, { input: "hello", files: "file" },
-      { input: "hello", managerTaskId: "T-0001" }, { input: "hello", managerTaskId: "../tasks", managerRunId: "not a UUID" },
       ...["../escape", "/absolute", "sub/../escape", "sub\\escape"].map((target) => ({ input: "hello", files: [{ source: "/tmp/input", target }] })),
       { input: "hello", files: [{ source: "C:\\file.txt", target: "file.txt" }] }, { input: "hello", unknown: true }]) {
       assert.throws(() => parseRunRequest(bad), TypeError);
@@ -101,8 +158,7 @@ describe("standalone runs", () => {
       await writeFile(source, "synthetic input");
       const config = parseHostConfig({ model: { ...model, apiKeyEnv: "MODEL_KEY" }, dataDir: "state" }, directory);
       const options = { signal: new AbortController().signal, env: { MODEL_KEY: "synthetic-secret" }, model: fakeModel, executor };
-      const manager = { managerTaskId: "T-0001", managerRunId: "db355f84-092d-4ed8-b71a-c69e3bf24c60" };
-      const run = await startLocalRun(config, parseRunRequest({ input: "first task", sessionId: "local-session", ...manager, files: [{ source, target: "sample.txt" }] }), options);
+      const run = await startLocalRun(config, parseRunRequest({ input: "first task", sessionId: "local-session", files: [{ source, target: "sample.txt" }] }), options);
       const lines = [];
       for await (const line of runStream(run, run.runId)) lines.push(line);
       assert.equal(lines.at(-1)?.kind, "result");
@@ -110,12 +166,6 @@ describe("standalone runs", () => {
       assert.equal(executions, 1);
       assert.equal((await stat(run.traceFile)).mode & 0o777, 0o600);
       const trace = await readFile(run.traceFile, "utf8");
-      const [requestRecord] = trace.split("\n").map((line) => line && JSON.parse(line));
-      assert.equal(requestRecord.type, "request");
-      assert.equal(requestRecord.managerTaskId, manager.managerTaskId);
-      assert.equal(requestRecord.managerRunId, manager.managerRunId);
-      assert.equal(requestRecord.input, "first task");
-      assert.ok(!JSON.stringify(requests).includes(manager.managerRunId));
       assert.ok(trace.includes('"type":"tool_call"'));
       assert.ok(!trace.includes("synthetic-secret"));
       const observed = trace.trim().split("\n").map((line) => JSON.parse(line)).find((record) => record.type === "run_finished").observations;
@@ -127,7 +177,6 @@ describe("standalone runs", () => {
       assert.deepEqual(result.observations, observed);
       const next = await startLocalRun(config, parseRunRequest({ input: "second task", sessionId: "local-session" }), options);
       for await (const line of runStream(next, next.runId)) void line;
-      assert.ok(!(await readFile(next.traceFile, "utf8")).includes('"managerTaskId"'));
       assert.equal(next.workspacePath, run.workspacePath);
       assert.ok(requests.at(-1)!.messages.some((message) => message.role === "user" && message.content === "first task"));
     } finally {
@@ -147,6 +196,138 @@ describe("standalone runs", () => {
       await rm(directory, { recursive: true, force: true });
     }
   });
+
+  for (const phase of ["before delivery", "during diff", "during patch export"] as const) {
+    it(`cancels standalone developer Git delivery ${phase} and releases the session`, async () => {
+      const directory = await mkdtemp(path.join(os.tmpdir(), "agent-loop-delivery-cancel-"));
+      try {
+        const repo = path.join(directory, "repo");
+        await mkdir(repo);
+        const git = (...args: string[]) => {
+          const output = spawnSync("git", args, { cwd: repo, encoding: "utf8" });
+          assert.equal(output.status, 0, output.stderr);
+          return output.stdout.trim();
+        };
+        git("init", "-q");
+        await writeFile(path.join(repo, "readme.txt"), "original\n");
+        git("add", "readme.txt");
+        git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.test", "-c", "commit.gpgsign=false", "commit", "-qm", "Initial");
+        const controller = new AbortController();
+        const cancelAt = phase === "before delivery" ? 0 : phase === "during diff" ? 1 : 2;
+        let commands = 0;
+        let cancelledCollection = false;
+        const executor: CommandExecutor = {
+          name: "synthetic",
+          async run(_workspace, _request, signal) {
+            const step = commands++;
+            if (step === cancelAt && step !== 0) {
+              controller.abort();
+              cancelledCollection = signal.aborted;
+            }
+            const stdout = step === 0 ? "a".repeat(40) : step === 1 ? "readme changed\n=====PATCH=====\nsynthetic patch\n" : "1\n=====SERIES=====\nsynthetic series\n";
+            return { exitCode: 0, stdout, stderr: "", timedOut: false, outputTruncated: false, durationMs: 1 };
+          },
+        };
+        const fakeModel: ModelAdapter = {
+          async generate() {
+            if (cancelAt === 0) controller.abort();
+            return { content: "expected model answer", toolCalls: [], finishReason: "stop" };
+          },
+        };
+        const config = parseHostConfig({ model, dataDir: "state", repository: { path: repo } }, directory);
+        const run = await startLocalRun(config, parseRunRequest({ agent: "developer", input: "test", sessionId: "continued" }), {
+          signal: controller.signal, env: {}, model: fakeModel, executor,
+        });
+        const lines = [];
+        for await (const line of runStream(run, run.runId)) lines.push(line);
+        const managed = await new WorkspaceManager({ root: path.join(config.dataDir, "workspaces") }).openPersistent("developer:continued");
+        try {
+          assert.equal(managed.workspace.root, run.workspacePath);
+          assert.equal(commands, cancelAt + 1, "no new collection command after cancellation");
+          assert.equal(cancelledCollection, cancelAt !== 0, "host cancellation reaches an in-progress Git command");
+          assert.equal(lines.find((line) => line.kind === "artifact" && line.name === "changes.patch"), undefined);
+          const result = lines.at(-1);
+          assert.ok(result?.kind === "result");
+          assert.equal(result.status, "cancelled");
+          assert.equal(git("branch", "--list", "agent/*"), "");
+          assert.equal(git("status", "--porcelain"), "");
+        } finally {
+          await managed.dispose();
+        }
+      } finally {
+        await rm(directory, { recursive: true, force: true });
+      }
+    });
+  }
+
+  for (const existing of [false, true]) {
+    it(`cancels standalone developer Git delivery before ${existing ? "updating" : "creating"} a branch`, async (test) => {
+      const directory = await mkdtemp(path.join(os.tmpdir(), "agent-loop-import-cancel-"));
+      try {
+        const repo = path.join(directory, "repo");
+        await mkdir(repo);
+        const git = (...args: string[]) => {
+          const output = spawnSync("git", ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.test", "-c", "commit.gpgsign=false", ...args], { cwd: repo, encoding: "utf8" });
+          assert.equal(output.status, 0, output.stderr);
+          return output.stdout.trim();
+        };
+        git("init", "-q");
+        git("commit", "-qm", "Initial", "--allow-empty");
+        const baseCommit = git("rev-parse", "HEAD");
+        git("switch", "-qc", "fixture-series");
+        await writeFile(path.join(repo, "readme.txt"), "changed\n");
+        git("add", "readme.txt");
+        git("commit", "-qm", "Change readme");
+        const series = git("format-patch", "--stdout", `${baseCommit}..HEAD`);
+        git("switch", "-q", "-");
+        if (existing) assert.ok(await importAgentBranch({ projectRoot: repo, baseCommit, series, runId: "seed", sessionId: "continued" }));
+        const refs = () => git("for-each-ref", "--format=%(refname) %(objectname)", "refs/heads/agent/");
+        const initialRefs = refs();
+        const initialWorktrees = git("worktree", "list", "--porcelain");
+        const controller = new AbortController();
+        const spawnGit = childProcess.spawn;
+        test.mock.method(childProcess, "spawn", (command: string, args: readonly string[], options: SpawnOptions) => {
+          const child = spawnGit(command, args, options);
+          if (command === "git" && args.includes("commit-tree")) {
+            child.once("close", (code) => { if (code === 0) controller.abort(); });
+          }
+          return child;
+        });
+        syncBuiltinESMExports();
+        let commands = 0;
+        const executor: CommandExecutor = {
+          name: "synthetic",
+          async run() {
+            const stdout = [baseCommit, "readme changed\n=====PATCH=====\nsynthetic patch\n", `1\n=====SERIES=====\n${series}\n`][commands++];
+            assert.notEqual(stdout, undefined);
+            return { exitCode: 0, stdout, stderr: "", timedOut: false, outputTruncated: false, durationMs: 1 };
+          },
+        };
+        const fakeModel: ModelAdapter = {
+          async generate() { return { content: "expected model answer", toolCalls: [], finishReason: "stop" }; },
+        };
+        const config = parseHostConfig({ model, dataDir: "state", repository: { path: repo } }, directory);
+        const run = await startLocalRun(config, parseRunRequest({ agent: "developer", input: "test", sessionId: "continued" }), {
+          signal: controller.signal, env: {}, model: fakeModel, executor,
+        });
+        const lines = [];
+        for await (const line of runStream(run, run.runId)) lines.push(line);
+        const managed = await new WorkspaceManager({ root: path.join(config.dataDir, "workspaces") }).openPersistent("developer:continued");
+        await managed.dispose();
+        assert.ok(controller.signal.aborted, "cancellation fired after preparing the imported commit");
+        const result = lines.at(-1);
+        assert.ok(result?.kind === "result");
+        assert.equal(result.status, "cancelled");
+        assert.deepEqual({ refs: refs(), hasPatch: lines.some((line) => line.kind === "artifact" && line.name === "changes.patch") }, { refs: initialRefs, hasPatch: false });
+        assert.equal(git("worktree", "list", "--porcelain"), initialWorktrees);
+        assert.equal(git("status", "--porcelain"), "");
+      } finally {
+        test.mock.restoreAll();
+        syncBuiltinESMExports();
+        await rm(directory, { recursive: true, force: true });
+      }
+    });
+  }
 });
 
 describe("WSL2 entry and preflight", () => {
@@ -213,16 +394,17 @@ describe("standalone CLI integration", { skip: sandboxReady ? false : "requires 
       calls += 1;
       assert.equal(request.url, "/v1/chat/completions");
       assert.equal(request.headers.authorization, "Bearer synthetic-cli-key");
+      assert.equal(body.max_tokens, 128);
       assert.ok(!JSON.stringify(body).includes("synthetic-cli-key"));
       let delta;
       if (calls === 1) {
         delta = { tool_calls: [{ index: 0, id: "local-command", type: "function", function: { name: "run_command", arguments: JSON.stringify({
-          command: 'mkdir -p output; printf "answer=42 uid=%s key=%s" "$(id -u)" "${LOCAL_MODEL_KEY-unset}" > output/answer.txt; cat inputs/sample.txt; cat output/answer.txt',
+          command: 'mkdir -p output; printf "answer=42 uid=%s gid=%s key=%s" "$(id -u)" "$(id -g)" "${LOCAL_MODEL_KEY-unset}" > output/answer.txt; cat inputs/sample.txt; cat output/answer.txt',
         }) } }] };
       } else {
         const output = body.messages.findLast((message: { role: string }) => message.role === "tool").content;
         assert.match(output, /synthetic input/);
-        assert.match(output, /answer=42 uid=65534 key=unset/);
+        assert.match(output, /answer=42 uid=65532 gid=65533 key=unset/);
         delta = { content: "verified local result" };
       }
       response.writeHead(200, { "Content-Type": "text/event-stream" });
@@ -236,17 +418,23 @@ describe("standalone CLI integration", { skip: sandboxReady ? false : "requires 
       const requestFile = path.join(directory, "request.json");
       const source = path.join(directory, "source.txt");
       await writeFile(source, "synthetic input");
-      await writeFile(configFile, JSON.stringify({ model: { api: "chat", baseUrl: `http://127.0.0.1:${address.port}/v1`, model: "synthetic", apiKeyEnv: "LOCAL_MODEL_KEY" }, dataDir: "state" }));
+      await writeFile(configFile, JSON.stringify({
+        model: { api: "chat", baseUrl: `http://127.0.0.1:${address.port}/v1`, model: "synthetic", apiKeyEnv: "LOCAL_MODEL_KEY", maxOutputTokens: 128, requestTimeoutMs: 2000, maxRetries: 0 },
+        dataDir: "state", sandbox: { uid: 65532, gid: 65533, bwrapBinary: "/usr/bin/bwrap" },
+      }));
       await writeFile(requestFile, JSON.stringify({ input: "test local execution", files: [{ source, target: "sample.txt" }] }));
-      const completed = await new Promise<{ stdout: string; stderr: string }>((resolve, reject) => {
-        execFile(process.execPath, ["--experimental-strip-types", "--disable-warning=ExperimentalWarning", fileURLToPath(new URL("../node/main.ts", import.meta.url)), "run", "--config", configFile, "--request", requestFile], {
+      const cli = (...args: string[]) => new Promise<{ stdout: string; stderr: string }>((resolve, reject) => {
+        execFile(process.execPath, ["--experimental-strip-types", "--disable-warning=ExperimentalWarning", fileURLToPath(new URL("../node/main.ts", import.meta.url)), ...args], {
           env: { NODE_ENV: "test", PATH: "/usr/local/bin:/usr/bin:/bin", LOCAL_MODEL_KEY: "synthetic-cli-key" }, timeout: 15_000,
         }, (error, stdout, stderr) => error ? reject(new Error(`${error.message}\n${stdout}\n${stderr}`)) : resolve({ stdout, stderr }));
       });
+      const diagnosis = await cli("doctor", "--config", configFile);
+      assert.match(diagnosis.stdout, /unprivileged, writable workspace/);
+      const completed = await cli("run", "--config", configFile, "--request", requestFile);
       const lines = completed.stdout.trim().split("\n").map((line) => JSON.parse(line));
       assert.equal(lines.at(-1).status, "completed");
       assert.equal(lines.at(-1).finalText, "verified local result");
-      assert.ok(lines.some((line) => line.kind === "artifact" && line.content === "answer=42 uid=65534 key=unset"));
+      assert.ok(lines.some((line) => line.kind === "artifact" && line.content === "answer=42 uid=65532 gid=65533 key=unset"));
       assert.ok(completed.stderr.includes("trace="));
       assert.ok(!completed.stdout.includes("synthetic-cli-key"));
       assert.equal(calls, 2);
@@ -295,6 +483,10 @@ describe("standalone CLI integration", { skip: sandboxReady ? false : "requires 
       assert.equal(code, 130, `${stdout}\n${stderr}`);
       const lines = stdout.trim().split("\n").map((line) => JSON.parse(line));
       assert.equal(lines.at(-1).status, "cancelled");
+      const trace = (await readFile(path.join(directory, "state", "runs", `${lines[0].runId}.jsonl`), "utf8")).trim().split("\n").map((line) => JSON.parse(line));
+      assert.equal(trace[0].origin, "cli");
+      assert.equal(trace.at(-1).type, "run_terminal");
+      assert.equal(trace.at(-1).status, "cancelled");
       const scopes = spawnSync("/usr/bin/systemctl", ["list-units", "--type=scope", "--plain", "--no-legend", `agent-loop-bwrap-p${child.pid}-*`], { encoding: "utf8" });
       assert.equal(scopes.stdout.trim(), "");
       const managed = await new WorkspaceManager({ root: path.join(directory, "state", "workspaces") }).openPersistent("cancel");

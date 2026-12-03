@@ -1,18 +1,14 @@
 # Standalone Host (Linux or Windows With WSL2)
 
 This is a standalone host for the generic runtime: single agent runs, developer
-runs on a git repository, and a long-running manager. The Wealth Farm checkout
-includes the One-stop model gateway adapter in `src/oneStopAgent/` alongside
-`agent_loop/`. Deploy both with `manager.ps1 sync-runtime` from the Wealth Farm
-root. There is no dependency on the One-stop web service, MongoDB, npm
-dependencies, or a TypeScript build.
+runs on a git repository, and a long-running manager. It does not import One-stop,
+connect to MongoDB, or depend on the One-stop web service. Copying `agent_loop/`
+is sufficient; running it needs no npm dependencies or TypeScript build.
 
 Windows launches the **entire host inside WSL2**. Model requests, conversation
 state, workspace files, the egress proxy and sandbox supervision all run there.
 Commands are Linux commands in bubblewrap, not native Windows commands. The
 PowerShell launcher does not execute model-produced text on Windows.
-On Windows, keep WSL alive independently of this service. See the
-[Wealth Farm deployment guide](../../docs/modules/7-接口/AI%20API与harness模块.md#windows-主机保活).
 
 ## Prerequisites
 
@@ -66,9 +62,39 @@ Installation, enabling systemd, distribution restarts and Windows feature change
 are manual prerequisites. The launcher never installs or enables anything.
 The target-machine preparation and validation performed separately are recorded below.
 
+### Keep WSL2 running in the background
+
+For unattended Manager use on Windows, keep a WSL client running independently
+of the terminal or IDE. systemd manages the Manager service, but does not by
+itself keep the WSL2 distribution alive. Running the following action directly
+in a terminal is not a substitute for scheduling it; closing that terminal can
+end its WSL client.
+
+1. Press `Win+R`, enter `taskschd.msc`, and select **Create Task**. Use the same
+  Windows account that registered the distribution and select **Run whether
+  user is logged on or not**.
+2. Add a **Start a program** action with program `wsl.exe` and arguments
+  `--distribution Ubuntu-24.04 --exec /usr/bin/sleep infinity`. Replace
+  `Ubuntu-24.04` with the exact name from `wsl.exe --list --verbose`.
+3. Under **Settings**, clear **Stop the task if it runs longer than**. To start
+  WSL automatically after a Windows restart, add an **At startup** trigger.
+  This is a one-time setup; without a boot trigger, run the existing task
+  manually after boot.
+4. Run the task once to check the setup. Task Scheduler should show **Running**
+  (not **Ready**) and `wsl.exe --list --verbose` should show the distribution as
+  **Running**. You can then close the terminal and IDE.
+
+The task maintains the distribution, not the Manager. Starting or stopping the
+Manager does not require starting or stopping the keepalive task. Windows
+restart ends existing Linux processes; a boot trigger launches the distribution
+again, and only a separately enabled Manager unit starts with it. If reboot
+recovery matters, verify it on the target machine before relying on it. The
+Windows host must remain awake for background work to continue.
+
 ## Configure
 
-Copy `config.example.json` to your own configuration file. Paths are resolved
+Copy `config.example.json` to a configuration file outside `agent_loop/`, for
+example `/home/me/local-agent.json`. Paths are resolved
 relative to that configuration file, not to the shell's working directory.
 Choose your provider's actual model name. `model.api` is `responses` (default)
 or `chat` for OpenAI-compatible chat completions; `baseUrl` is the API base,
@@ -81,7 +107,31 @@ An optional `reasoningEffort` is passed to the selected API. Set secret values
 locally in the invoking environment, never in the JSON file. For an unauthenticated
 local model, omit `apiKeyEnv`.
 
-`skills` lists skill-parent directories to load explicitly. Only those skills
+Optional `lightModel` uses the same keys as `model`, with its own named
+credentials. It handles context summaries and light-model delegates when used;
+without it the main model is used. On Windows include all required variable
+names in `-ForwardEnv`. The Node and Web hosts use the shared context budget by
+default. Set `contextBudget` to a validated budget object (for example,
+`{"maxChars":400000,"keepRecentToolResults":6}`) to override it, or to `null`
+to disable context compaction.
+
+Both model entries accept optional `requestTimeoutMs`, `maxRetries` and
+`maxOutputTokens`. Omit them to use the provider adapter's defaults. `maxRetries`
+may be `0`; output tokens are a per-response provider setting, not a run quota.
+
+The host uses `/usr/bin` sandbox tools and UID/GID `65534` by default. An optional
+`sandbox` object may override `uid`, `gid`, `bwrapBinary`, `systemdRunBinary`,
+`systemctlBinary` or existing resource settings (`memoryMb`, `tasksMax`,
+`cpuQuotaPercent`, `tmpfsMb`, `maxFileMb`). `doctor`, Workspace and Developer use
+the same settings. Keep the existing identity when reusing persistent workspaces.
+Store custom tools outside the replaceable directory; `upgrade-check` checks
+their resolved paths. `repository.identity` (`name` and `email`) applies to the
+sandbox snapshot, and `repository.maxFileBytes` and `maxTotalBytes` override its
+size budgets. Default secret exclusions always apply.
+
+`skills` lists skill-parent directories to load explicitly. Keep custom skill
+directories outside `agent_loop/`; the bundled `skills/` can be referenced by
+its installed absolute path and is replaced with the runtime. Only listed skills
 are copied into the workspace. An empty list loads none. Loading a skill does
 not install its tools. For the bundled skills:
 
@@ -106,6 +156,8 @@ must honor the proxy environment variables or be configured to use the proxy
 explicitly. Node's proxy support depends on both version and API: on Node
 24.4, `NODE_USE_ENV_PROXY=1` works for `fetch`, but not `node:http`. The host
 can reach the model endpoint regardless of this sandbox setting.
+An optional `egress` object can add `denyCidrs` or set `connectTimeoutMs` and
+`idleTimeoutMs` for that proxy. It cannot grant exceptions to the default denials.
 
 ## Diagnose
 
@@ -114,6 +166,17 @@ From `agent_loop/` in a Linux root shell (add `--wsl2` inside WSL2 to require th
 ```sh
 node --experimental-strip-types node/main.ts doctor --config /home/me/local-agent.json
 ```
+
+Before replacing the runtime directory, run the read-only layout check:
+
+```sh
+node --experimental-strip-types node/main.ts upgrade-check --config /home/me/local-agent.json
+```
+
+Exit code 2 reports any configured paths inside the replaceable directory,
+including links resolving into it. Move configuration and state explicitly before
+upgrading such a deployment. The check never creates or moves state, and does
+not replace release-specific migration instructions.
 
 Or from Windows PowerShell, using the launcher copied with the runtime:
 
@@ -217,7 +280,7 @@ or model call is needed.
 Read recorded observations from this host, including manager cycles:
 
 ```bash
-npm run agent -- observe --config node/config.json --since 2026-11-19
+npm run agent -- observe --config /home/me/local-agent.json --since 2026-11-19
 ```
 
 Use repeated `--dir PATH` instead of `--config` to read other deployments' trace
@@ -312,6 +375,12 @@ directory must allow the invoking account to create and rename files. The
 Windows PowerShell launcher handles `doctor` and `run` only; run `manager`
 commands inside the Linux distribution.
 
+Optional `cycleLimits` overrides `maxTurns`, `maxToolCalls` or `maxMinutes` for
+the Manager itself, separately from its workers. The optional `developmentPolicy`
+replaces the default failure assessment with `failureAssessment` (instruction
+lines), or sets `maxReviewRounds` (default two). These prompt preferences do not
+change the requirement for an independent review of the exact delivered commit.
+
 State is under `dataDir/manager/`. Write the objectives the manager works toward
 in `dataDir/manager/objectives.md`. Older deployments keep reports as Markdown
 files until they explicitly enable SQLite.
@@ -351,9 +420,10 @@ install -d -m 700 /etc/agent-loop && install -m 600 /dev/null /etc/agent-loop/ma
 systemctl daemon-reload && systemctl enable --now agent-loop-manager
 ```
 
-In WSL2 the service only runs while the distribution runs, and Windows may stop
-an idle distribution. Check on the target machine that the service survives
-logoff and idle periods before relying on it; this has not been verified yet.
+In WSL2 the service only runs while the distribution runs. For unattended use,
+configure the [Windows keepalive task](#keep-wsl2-running-in-the-background)
+separately. Check the Manager's run history across IDE or terminal closure and,
+if required, logoff or reboot on the target machine.
 
 ### SQLite storage
 
@@ -446,14 +516,9 @@ monitor configuration does not expose collection-only mode.
 
 ## Verification
 
-```sh
-npm test
-npm run typecheck
-```
-
-The suite includes local HTTP model fixtures driving real bubblewrap commands,
-credential isolation, conversation reuse, failed-start cleanup and SIGTERM
-process-tree cleanup. Integration tests require Linux root, systemd and bubblewrap.
+See [standalone copy verification](../tests/README.md) for the offline smoke
+command, test prerequisites and full package checks. Before replacing the
+runtime, follow the [upgrade checklist](../README.md#覆盖升级).
 
 ### Target Acceptance: 2026-11-16
 

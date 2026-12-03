@@ -7,7 +7,7 @@ import { describe, it } from "node:test";
 import { createDelegateTool, DELEGATE_TOOL_NAME } from "../src/builtin-tools/delegate.ts";
 import { runAgent, runToCompletion, type AgentEvent, type TraceRecord } from "../src/core/loop.ts";
 import { UsageObserver } from "../src/observability/usage.ts";
-import { readUsageObservations } from "../src/observability/traces.ts";
+import { failedRunsSource, readUsageObservations } from "../src/observability/traces.ts";
 import { allow, type ToolPolicy } from "../src/policy/policy.ts";
 import { ToolRegistry } from "../src/tools/registry.ts";
 import type { ToolDefinition } from "../src/tools/tool.ts";
@@ -74,6 +74,25 @@ describe("answer at a budget limit", () => {
 });
 
 describe("diagnostics", () => {
+  it("reports delivery terminal status and ignores Manager and evaluation traces", async (test) => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "agent-failed-runs-"));
+    test.after(() => rm(root, { force: true, recursive: true }));
+    const write = (id: string, records: unknown[]) => writeFile(path.join(root, `${id}.jsonl`), `${records.map((record) => JSON.stringify(record)).join("\n")}\n`);
+    const failed = { type: "run_terminal", status: "failed" };
+    await Promise.all([
+      write("delivery", [{ type: "request", origin: "cli" }, { type: "run_finished", runId: "delivery", status: "completed" },
+        { type: "output", line: { kind: "result", status: "cancelled", finalText: "x".repeat(40_000) } },
+        { type: "run_terminal", status: "cancelled", error: "delivery interrupted" }]),
+      write("own-task", [{ type: "request", origin: "manager", input: "x".repeat(5_000) }, failed]),
+      write("legacy-task", [{ type: "request", input: "[Manager task T-0001] test" }, failed]),
+      write("evaluation", [{ type: "request", origin: "evaluation" }, failed]),
+      write("legacy", [{ type: "run_finished", runId: "legacy", status: "completed" }]),
+    ]);
+    const source = failedRunsSource({ directory: root });
+    assert.equal(await source.collect(new AbortController().signal), "Runs by final status: cancelled 1, completed 1.\n- delivery.jsonl: cancelled (delivery interrupted)");
+    await assert.rejects(source.collect(AbortSignal.abort(new Error("cancel discovery"))), /cancel discovery/);
+  });
+
   it("reads portable traces with time filters and never counts run summaries twice", async () => {
     const root = await mkdtemp(path.join(os.tmpdir(), "agent-observations-"));
     try {

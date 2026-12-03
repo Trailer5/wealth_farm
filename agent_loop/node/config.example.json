@@ -6,7 +6,7 @@
     "apiKeyEnv": "LOCAL_MODEL_KEY"
   },
   "dataDir": "/var/lib/agent-loop",
-  "skills": ["../skills"],
+  "skills": [],
   "network": false,
   "instructions": ""
 }

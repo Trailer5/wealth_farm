@@ -3,6 +3,7 @@ import type { RunStreamLine } from "./runs.ts";
 // Web-standard (fetch API) helpers so framework routes, such as Next.js route handlers, can serve or relay the run protocol.
 
 export const DEFAULT_MAX_BODY_BYTES = 256 * 1024;
+export const MAX_JSON_BYTES_PER_CODE_UNIT = 6;
 
 export class RequestBodyError extends Error {
   readonly status: number;

@@ -1,0 +1,18 @@
+# EXPECT: oom
+# Sanitized synthetic sample — global OOM, single large consumer.
+[ 8842.110233] stress-ng invoked oom-killer: gfp_mask=0x100cca(GFP_HIGHUSER_MOVABLE), order=0, oom_score_adj=0
+[ 8842.110240] CPU: 7 PID: 8123 Comm: stress-ng Not tainted 6.1.0-foo #1
+[ 8842.110245] Call Trace:
+[ 8842.110247]  dump_stack+0x50/0x68
+[ 8842.110249]  out_of_memory+0x10a/0x2e0
+[ 8842.110251]  __alloc_pages_slowpath+0xb1a/0xc40
+[ 8842.110253]  __alloc_pages+0x21d/0x250
+[ 8842.110260] Mem-Info:
+[ 8842.110262] active_anon:1985 inactive_anon:2034512 isolated_anon:0
+[ 8842.110265]  slab_reclaimable:8123 slab_unreclaimable:14002
+[ 8842.110270] Node 0 DMA32 free:5120kB min:5000kB low:6200kB high:7400kB
+[ 8842.110280] Tasks state (memory values in pages):
+[ 8842.110282] [   pid ]   uid  tgid total_vm      rss pgtables_bytes name
+[ 8842.110285] [   8123]  1000  8123  2097152  2031000     16400384 stress-ng
+[ 8842.110290] [    901]     0   901    22000      450        90112 sshd
+[ 8842.110300] Out of memory: Killed process 8123 (stress-ng) total-vm:8388608kB, anon-rss:8124000kB, file-rss:0kB

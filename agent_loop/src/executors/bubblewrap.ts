@@ -39,6 +39,7 @@ export type BubblewrapExecutorOptions = {
 };
 
 export const BWRAP_SANDBOX_PREFIX = "agent-loop-bwrap";
+export const DEFAULT_SANDBOX_USER: FileOwner = Object.freeze({ uid: 65534, gid: 65534 });
 
 // Minimal /etc subset: alternatives provides symlinked tools such as awk, fonts lets browsers render text, the rest is runtime plumbing.
 const ETC_ALLOWLIST = ["/etc/alternatives", "/etc/fonts", "/etc/ld.so.cache", "/etc/localtime", "/etc/ssl/certs"];
@@ -66,7 +67,7 @@ export class BubblewrapExecutor implements CommandExecutor {
       bwrapBinary: "bwrap",
       systemdRunBinary: "systemd-run",
       systemctlBinary: "systemctl",
-      user: { uid: 65534, gid: 65534 },
+      user: DEFAULT_SANDBOX_USER,
       memoryMb: 4096,
       tasksMax: 1024,
       cpuQuotaPercent: 200,

@@ -16,6 +16,14 @@ export type CompactionResult = {
   readonly droppedMessages: number;
 };
 
+export const DEFAULT_CONTEXT_BUDGET: ContextBudget = Object.freeze({
+  maxChars: 400_000,
+  keepRecentToolResults: 6,
+  summarizeAtChars: 200_000,
+  keepRecentChars: 60_000,
+  maxSummaryChars: 12_000,
+});
+
 export const OMITTED_TOOL_OUTPUT = "[earlier tool output omitted to fit the context budget]";
 
 export function assertContextBudget(budget: ContextBudget): void {

@@ -5,7 +5,7 @@ import { parseEnv } from 'node:util';
 
 const allowed = [
   'llm_gateway_api_key', 'LLM_API_KEY', 'LLM_SUBSCRIPTION_KEY',
-  'LLM_BASE_URL', 'LLM_API', 'LLM_MODEL', 'LLM_LIGHT_MODEL',
+  'llm_gateway_base_url', 'LLM_BASE_URL', 'LLM_API', 'LLM_MODEL', 'LLM_LIGHT_MODEL',
   'LLM_REASONING_EFFORT', 'LLM_LIGHT_REASONING_EFFORT',
 ];
 
@@ -21,6 +21,9 @@ function syncEnv(source, config) {
   }
   if (!parsed.llm_gateway_api_key?.trim() && !parsed.LLM_API_KEY?.trim()) {
     throw new Error('Manager dotenv must set llm_gateway_api_key or LLM_API_KEY.');
+  }
+  if (!parsed.llm_gateway_base_url?.trim() && !parsed.LLM_BASE_URL?.trim()) {
+    throw new Error('Manager dotenv must set llm_gateway_base_url or LLM_BASE_URL.');
   }
   const lines = allowed.flatMap((name) => {
     const value = parsed[name];

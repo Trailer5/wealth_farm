@@ -12,6 +12,7 @@ export type RunArtifact = {
 export type HostedRun = {
   readonly events: AsyncGenerator<AgentEvent, RunResult>;
   readonly inputCommit?: string;
+  readonly finishSignal?: AbortSignal;
   // Called once after the events end or are abandoned: returns artifacts and releases run resources.
   finish(signal: AbortSignal): Promise<RunArtifact[]>;
 };
@@ -54,7 +55,8 @@ export async function* runStream(run: HostedRun, runId: string, options: RunStre
   let finished = false;
   const finish = () => {
     finished = true;
-    return run.finish(AbortSignal.timeout(finishTimeoutMs));
+    const timeout = AbortSignal.timeout(finishTimeoutMs);
+    return run.finish(run.finishSignal ? AbortSignal.any([run.finishSignal, timeout]) : timeout);
   };
   try {
     yield { kind: "run", runId };
@@ -72,13 +74,14 @@ export async function* runStream(run: HostedRun, runId: string, options: RunStre
       return;
     }
     const artifacts = await finish().catch((error: unknown) => {
-      options.onError?.(error, "export artifacts");
+      if (!run.finishSignal?.aborted) options.onError?.(error, "export artifacts");
       return [] as RunArtifact[];
     });
+    const status = run.finishSignal?.aborted ? "cancelled" : result.status;
     for (const artifact of artifacts) yield { kind: "artifact", ...artifact };
     yield {
       kind: "result",
-      status: result.status,
+      status,
       finalText: result.finalText,
       ...(run.inputCommit ? { inputCommit: run.inputCommit } : {}),
       usage: result.usage,

@@ -37,6 +37,7 @@ try {
 
     @'
 llm_gateway_api_key='fake # "quoted" \ $literal `tick`'
+llm_gateway_base_url=https://gateway.invalid/v1
 UNRELATED_SECRET=not-for-manager
 LLM_API=responses
 '@ | Set-Content -LiteralPath $dotenvFixture -Encoding utf8
@@ -49,27 +50,28 @@ import { readFile, stat, writeFile } from "node:fs/promises";
 import { pathToFileURL } from "node:url";
 const root = process.argv[2];
 const runtime = `${root}/runtime/agent_loop`;
-for (const file of [`${runtime}/node/main.ts`, `${root}/runtime/src/oneStopAgent/host.ts`]) {
+const adapter = `${root}/runtime/src/ai_harness/manager/runtime`;
+for (const file of [`${runtime}/node/main.ts`, `${adapter}/main.ts`, `${adapter}/gateway.ts`]) {
     const mode = await stat(file);
     assert.equal(mode.uid, 0);
     assert.equal(mode.mode & 0o022, 0);
 }
-const gatewayPackage = JSON.parse(await readFile(`${root}/runtime/src/oneStopAgent/package.json`, "utf8"));
-assert.equal(gatewayPackage.type, "module");
+await assert.rejects(stat(`${root}/runtime/src/oneStopAgent`), { code: "ENOENT" });
 const { ManagerStore } = await import(pathToFileURL(`${runtime}/src/manager/store.ts`).href);
-const { parseHostConfig } = await import(pathToFileURL(`${runtime}/node/config.ts`).href);
-const { systemdUnit } = await import(pathToFileURL(`${runtime}/node/manager.ts`).href);
-const { createLocalModel, parseRunRequest, startLocalRun } = await import(pathToFileURL(`${runtime}/node/run.ts`).href);
+const { parseHostConfig } = await import(pathToFileURL(`${adapter}/config.ts`).href);
+const { systemdUnit } = await import(pathToFileURL(`${adapter}/manager.ts`).href);
+const { createLocalModel, parseRunRequest, startLocalRun } = await import(pathToFileURL(`${adapter}/run.ts`).href);
+assert.equal(JSON.parse(await readFile(`${adapter}/wealth-farm-runtime.json`, "utf8")).sha256.length, 64);
 const dataDir = `${root}/state`;
 const config = {
   model: { api: "chat", baseUrl: "http://127.0.0.1:1/v1", model: "smoke" },
   dataDir, network: false, manager: { run: false, discovery: false, concurrency: 1 },
 };
 const gatewayEnv = {
-    WEALTH_FARM_MODEL_SOURCE: "one-stop", LLM_BASE_URL: "https://gateway.invalid/v1",
+    WEALTH_FARM_MODEL_SOURCE: "gateway", llm_gateway_base_url: "https://gateway.invalid/v1",
     LLM_MODEL: "smoke-main", LLM_LIGHT_MODEL: "smoke-light", LLM_API_KEY: "fake-api-key",
 };
-await assert.rejects(() => createLocalModel(config, { WEALTH_FARM_MODEL_SOURCE: "one-stop" }), /gateway key is not configured/);
+await assert.rejects(() => createLocalModel(config, { ...gatewayEnv, LLM_API_KEY: undefined }), /gateway key is not configured/);
 const captured = [];
 globalThis.fetch = async (url, init) => {
     const headers = new Headers(init.headers);
@@ -89,7 +91,7 @@ for (const { url, headers } of captured) {
     assert.equal(url, "https://gateway.invalid/v1/responses");
     assert.equal(headers.get("authorization"), "Bearer fake-api-key");
 }
-console.log("Offline One-stop Responses gateway, light model, dual headers and retry passed.");
+console.log("Offline Wealth Farm Responses gateway, light model, dual headers and retry passed.");
 const standalone = await startLocalRun(
     parseHostConfig({ ...config, dataDir: `${root}/standalone-state` }, root),
     parseRunRequest({ input: "Offline workspace smoke", agent: "workspace", limits: { maxTurns: 1, maxToolCalls: 1, maxMinutes: 1 } }),
@@ -107,15 +109,17 @@ try {
 }
 console.log("Offline standalone workspace run, answer and trace passed.");
 await writeFile(`${root}/manager.json`, JSON.stringify(config));
+await writeFile(`${root}/in-tree.json`, JSON.stringify({ ...config, dataDir: `${root}/runtime/src/state` }));
 const unit = systemdUnit(`${root}/manager.json`, { node: process.execPath, stopGraceSec: 10 });
 const envPath = `${root}/manager.env`;
 const permissions = await stat(envPath);
 assert.equal(permissions.mode & 0o777, 0o600);
 assert.equal(permissions.uid, 0);
-assert.deepEqual((await readFile(envPath, "utf8")).trimEnd().split("\n").map((line) => line.split("=", 1)[0]), ["llm_gateway_api_key", "LLM_API"]);
+assert.deepEqual((await readFile(envPath, "utf8")).trimEnd().split("\n").map((line) => line.split("=", 1)[0]), ["llm_gateway_api_key", "llm_gateway_base_url", "LLM_API"]);
 const verifyEnv = `${root}/verify-env.mjs`;
 await writeFile(verifyEnv, `import assert from "node:assert/strict";
 assert.equal(process.env.llm_gateway_api_key, 'fake # "quoted" \\u005c $literal \\u0060tick\\u0060');
+assert.equal(process.env.llm_gateway_base_url, "https://gateway.invalid/v1");
 assert.equal(process.env.LLM_API, "responses");
 `);
 await writeFile(`${root}/${process.argv[4]}`, unit.replace("/etc/agent-loop/manager.env", envPath).replace("[Service]\n", `[Service]\nUnsetEnvironment=WEALTH_FARM_MODEL_SOURCE\nExecStartPre=${process.execPath} ${verifyEnv}\n`));
@@ -139,6 +143,16 @@ if (process.argv[5] === "True") {
     $calendarEnabled = [string] $WithCalendar.IsPresent
     $fixture | & $wsl @wslArgs $Node --experimental-strip-types --input-type=module - $linuxRoot $reportId $unitName $calendarEnabled
     if ($LASTEXITCODE -ne 0) { throw 'Gateway smoke or report fixture creation failed.' }
+
+    $layout = & $manager upgrade-check @managerOptions | ConvertFrom-Json
+    if ($LASTEXITCODE -ne 0 -or -not $layout.ok) { throw 'External state must survive upgrade.' }
+    $inTree = $managerOptions.Clone()
+    $inTree.Config = "$linuxRoot/in-tree.json"
+    $layout = & $manager upgrade-check @inTree | ConvertFrom-Json
+    if ($LASTEXITCODE -ne 2 -or $layout.ok -or $layout.issues[0].field -ne 'dataDir') { throw 'Upgrade preflight missed in-tree data.' }
+    & $manager sync-runtime @inTree
+    if ($LASTEXITCODE -eq 0) { throw 'Runtime sync replaced a deployment referenced by dataDir.' }
+    Write-Output 'Read-only upgrade preflight and sync rejection passed.'
 
     if ($WithCalendar) {
         if (-not $CalendarPython) { throw '-WithCalendar requires -CalendarPython with the project dependencies installed.' }
@@ -289,6 +303,17 @@ if (process.argv[5] === "True") {
         $stopped = & $manager status @managerOptions | Out-String
         if ($LASTEXITCODE -ne 0 -or $stopped -notmatch 'ActiveState=inactive' -or $stopped -notmatch 'run: false; host: not running' -or $stopped -notmatch $reportId) { throw $stopped }
         Write-Output 'Offline systemd start, live sync rejection, repeated start, stop and retained status passed.'
+        $alternate = $managerOptions.Clone()
+        $alternate.Config = "$linuxRoot/alternate.json"
+        & $wsl @wslArgs /usr/bin/cp -- $managerOptions.Config $alternate.Config
+        if ($LASTEXITCODE -ne 0) { throw 'Unable to copy the fixture config.' }
+        & $manager sync-runtime @alternate
+        if ($LASTEXITCODE -ne 0) { throw 'Stopped service with external configuration must permit runtime refresh.' }
+        & $wsl @wslArgs /usr/bin/cp -- $inTree.Config $managerOptions.Config
+        if ($LASTEXITCODE -ne 0) { throw 'Unable to change the stopped unit config fixture.' }
+        & $manager sync-runtime @alternate
+        if ($LASTEXITCODE -ne 1) { throw 'Sync must reject the stopped unit with its own dataDir inside the deployment.' }
+        Write-Output 'Stopped service refresh and bound-config sync rejection passed.'
     }
 } finally {
     if ($calendarTask) {

@@ -62,6 +62,9 @@ describe("summary compaction", () => {
     const summaryCall = trace.find((record) => record.type === "model_call" && record.purpose === "summary");
     assert.ok(summaryCall?.type === "model_call");
     assert.equal(summaryCall.model, "light-resolved");
+    assert.deepEqual(trace.filter((record) => record.type === "model_call").map(({ purpose, summarizedMessages }) => [purpose, summarizedMessages]), [
+      ["turn", undefined], ["turn", undefined], ["summary", undefined], ["turn", 3],
+    ]);
     assert.equal(result.observations?.usage.total.calls, 4);
     assert.equal(result.observations?.usage.total.inputTokens, result.usage.inputTokens);
     assert.equal(result.observations?.usage.groups.find((group) => group.purpose === "summary")?.model, "light-resolved");

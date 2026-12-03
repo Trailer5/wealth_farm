@@ -2,7 +2,7 @@ import { mkdtemp, realpath, rm, statfs } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { BubblewrapExecutor, WorkspaceManager } from "../src/index.ts";
-import { type HostConfig } from "./config.ts";
+import { sandboxOptions, type HostConfig } from "./config.ts";
 
 export type HostCheck = { readonly name: string; readonly ok: boolean; readonly detail: string };
 
@@ -14,7 +14,7 @@ export function platformChecks(host: { platform: string; release: string; node: 
     { name: "platform", ok: host.platform === "linux", detail: "The entire host must run inside WSL2 or native Linux, not Windows Node." },
     { name: "node", ok: major! > 22 || (major === 22 && minor! >= 6), detail: "Node.js 22.6 or newer is required inside Linux." },
     { name: "wsl2", ok: !wsl1 && (!requireWsl2 || wsl2), detail: wsl2 ? "WSL2 kernel detected." : requireWsl2 || wsl1 ? "A WSL2 kernel is required; WSL1 is not supported." : "Native Linux kernel detected." },
-    { name: "owner", ok: host.uid === 0, detail: "The trusted host must run as Linux root; sandbox commands run as uid 65534." },
+    { name: "owner", ok: host.uid === 0, detail: "The trusted host must run as Linux root; sandbox commands run as an unprivileged user." },
   ];
 }
 
@@ -35,13 +35,8 @@ export async function checkDataDirectory(directory: string): Promise<void> {
   }
 }
 
-export function localExecutor(): BubblewrapExecutor {
-  return new BubblewrapExecutor({
-    bwrapBinary: "/usr/bin/bwrap",
-    systemdRunBinary: "/usr/bin/systemd-run",
-    systemctlBinary: "/usr/bin/systemctl",
-    homeInWorkspace: true,
-  });
+export function localExecutor(config?: HostConfig): BubblewrapExecutor {
+  return new BubblewrapExecutor({ ...sandboxOptions(config), homeInWorkspace: true });
 }
 
 export async function diagnoseHost(config: HostConfig | undefined, requireWsl2: boolean, signal: AbortSignal): Promise<{ ok: boolean; checks: HostCheck[] }> {
@@ -58,10 +53,11 @@ export async function diagnoseHost(config: HostConfig | undefined, requireWsl2: 
   }
   const base = await mkdtemp("/var/tmp/agent-loop-doctor-");
   try {
-    const managed = await new WorkspaceManager({ root: base, owner: { uid: 65534, gid: 65534 } }).create("probe");
+    const { user } = sandboxOptions(config);
+    const managed = await new WorkspaceManager({ root: base, owner: user }).create("probe");
     try {
-      const result = await localExecutor().run(managed.workspace, {
-        argv: ["sh", "-c", 'test "$(id -u)" = 65534 && test ! -e /mnt/c && test ! -e /etc/shadow && touch probe && python3 -c \'import socket; s=socket.socket(); assert s.connect_ex(("1.1.1.1", 80)) != 0\' && printf sandbox-ok'],
+      const result = await localExecutor(config).run(managed.workspace, {
+        argv: ["sh", "-c", 'test "$(id -u)" = "$1" && test "$(id -g)" = "$2" && test ! -e /mnt/c && test ! -e /etc/shadow && touch probe && python3 -c \'import socket; s=socket.socket(); assert s.connect_ex(("1.1.1.1", 80)) != 0\' && printf sandbox-ok', "probe", String(user.uid), String(user.gid)],
         cwd: managed.workspace.root,
         timeoutMs: 10_000,
         maxOutputBytes: 4096,

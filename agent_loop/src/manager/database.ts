@@ -1,7 +1,7 @@
 import type { BranchState } from "../repo/branches.ts";
 import { isValidBaseRef } from "../repo/git.ts";
 import { parseReport, summarizeReport } from "./reports.ts";
-import type { ManagerEvent, ManagerState, ReportAudit, ReportMeta, ReportStatus, ReportSummary, Task, TaskStatus } from "./types.ts";
+import type { ManagerEvent, ManagerState, ReportAudit, ReportStatus, ReportSummary, Task, TaskStatus } from "./types.ts";
 
 type Value = string | number | null;
 type Row = Record<string, Value>;
@@ -17,10 +17,6 @@ type Connection = {
 };
 type SQLite = { DatabaseSync: new (file: string, options?: { readOnly?: boolean }) => Connection };
 type ReportRecord = { readonly text: string; readonly audit?: ReportAudit };
-type NewReport<T> = { readonly text: string; readonly audit: ReportAudit; readonly result: T };
-export type CalendarDelivery =
-  | { readonly status: "delivered" | "already_delivered"; readonly reportId: string }
-  | { readonly status: "daily_limit" | "stale_snapshot" };
 type Records = {
   readonly tasks: readonly Task[];
   readonly reports: readonly ReportRecord[];
@@ -338,6 +334,25 @@ export class ManagerDatabase {
     });
   }
 
+  weeklyUsageSamples(now: number) {
+    const from = now - 7 * DAY_MS;
+    return this.open(true, (db) => {
+      db.exec("BEGIN");
+      const start = new Date(from).toISOString();
+      const end = new Date(now).toISOString();
+      const readUsage = (rows: Row[]) => rows.map((row) => row.usage === null ? undefined : decode<unknown>(row.usage));
+      const manager = db.prepare(`SELECT event -> '$.usage' AS usage FROM events
+        WHERE json_extract(event, '$.type') = 'cycle_finished'
+          AND coalesce(json_extract(event, '$.skipped'), '') = ''
+          AND julianday(json_extract(event, '$.at')) BETWEEN julianday(?) AND julianday(?)`).all(start, end);
+      const workers = db.prepare(`SELECT run.value -> '$.usage' AS usage FROM tasks, json_each(tasks.body, '$.runs') AS run
+        WHERE tasks.id IN (SELECT source FROM statistics WHERE kind = 'runs' AND at BETWEEN ? AND ?)
+          AND json_extract(run.value, '$.finishedAt') IS NOT NULL
+          AND julianday(json_extract(run.value, '$.startedAt')) BETWEEN julianday(?) AND julianday(?)`).all(from, now, start, end);
+      return { manager: readUsage(manager), workers: readUsage(workers) };
+    });
+  }
+
   branchNames(): string[] {
     return this.open(true, (db) => db.prepare("SELECT name FROM branch_states ORDER BY name").all().map((row) => String(row.name)));
   }
@@ -477,42 +492,12 @@ export class ManagerDatabase {
     });
   }
 
-  private nextReportNumber(db: Connection, day: string): number {
-    const last = db.prepare("SELECT id FROM reports WHERE id > ? AND id <= ? ORDER BY id DESC LIMIT 1").get(`R-${day}-`, `R-${day}-999`)?.id as string | undefined;
-    return last ? Number(last.slice(-3)) + 1 : 1;
-  }
-
-  createReport<T>(day: string, build: (next: number) => NewReport<T>): T {
+  createReport<T>(day: string, build: (next: number) => { text: string; audit: ReportAudit; result: T }): T {
     return this.transaction((db) => {
-      const { text, audit, result } = build(this.nextReportNumber(db, day));
+      const last = db.prepare("SELECT id FROM reports WHERE id > ? AND id <= ? ORDER BY id DESC LIMIT 1").get(`R-${day}-`, `R-${day}-999`)?.id as string | undefined;
+      const { text, audit, result } = build(last ? Number(last.slice(-3)) + 1 : 1);
       this.saveReport(db, text, audit);
       return result;
-    });
-  }
-
-  deliverCalendarReport(key: string, expiresAt: number, clock: () => Date,
-    build: (now: Date, next: number) => NewReport<ReportMeta>): CalendarDelivery {
-    return this.transaction((db) => {
-      db.exec(`CREATE TABLE IF NOT EXISTS calendar_deliveries (
-        key TEXT PRIMARY KEY, day TEXT NOT NULL UNIQUE,
-        report_id TEXT NOT NULL UNIQUE REFERENCES reports(id)
-      ) WITHOUT ROWID`);
-      const existing = db.prepare(`SELECT delivery.report_id, reports.text, reports.audit FROM calendar_deliveries delivery
-        LEFT JOIN reports ON reports.id = delivery.report_id WHERE delivery.key = ?`).get(key);
-      if (existing) {
-        if (typeof existing.text !== "string" || parseReport(existing.text).meta.id !== existing.report_id || !existing.audit) {
-          throw new Error("cannot verify the archived calendar report; delivery stopped");
-        }
-        return { status: "already_delivered", reportId: existing.report_id as string };
-      }
-      const now = clock();
-      if (now.getTime() >= expiresAt) return { status: "stale_snapshot" };
-      const day = now.toISOString().slice(0, 10).replace(/-/g, "");
-      if (db.prepare("SELECT 1 FROM calendar_deliveries WHERE day = ?").get(day)) return { status: "daily_limit" };
-      const { text, audit, result } = build(now, this.nextReportNumber(db, day));
-      this.saveReport(db, text, audit);
-      db.prepare("INSERT INTO calendar_deliveries (key, day, report_id) VALUES (?, ?, ?)").run(key, day, result.id);
-      return { status: "delivered", reportId: result.id };
     });
   }
 

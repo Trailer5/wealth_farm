@@ -1,10 +1,11 @@
 import { mkdirSync } from "node:fs";
-import { readFile, realpath, stat } from "node:fs/promises";
+import { readFile, stat } from "node:fs/promises";
 import path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import {
   agentBranchesSource,
+  failedRunsSource,
   callHostApi,
   createModelCycle,
   DECISION_VALUES,
@@ -18,7 +19,6 @@ import {
   serveHostApi,
   SETTING_LIMITS,
   writeFileAtomic,
-  type ContextBudget,
   type DecisionChange,
   type HealthSource,
   type ManagerEnvironment,
@@ -28,8 +28,7 @@ import {
 } from "../src/index.ts";
 import { parseHostConfig, readHostConfig, type HostConfig, type ManagerConfig } from "./config.ts";
 import { diagnoseHost } from "./platform.ts";
-import { createLocalModel } from "./run.ts";
-import { hostReplayRegistry } from "./replay.ts";
+import { createLocalModel, localRunBehavior } from "./run.ts";
 
 // The standalone manager: one long-running host process with its state under dataDir/manager, workers started through
 // `main.ts run` with the same config, and commands for the owner (status, review, wake, start, stop, systemd unit).
@@ -38,8 +37,6 @@ const AGENT_LOOP_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)
 const MAIN = path.join(AGENT_LOOP_ROOT, "node", "main.ts");
 const NODE_FLAGS = ["--experimental-strip-types", "--disable-warning=ExperimentalWarning"];
 const PAUSED_POLL_MS = 30_000;
-const PILOT_CONFIG = "/etc/wealth-farm/manager.json";
-const CONTEXT_BUDGET: ContextBudget = Object.freeze({ maxChars: 400_000, keepRecentToolResults: 6, summarizeAtChars: 200_000, keepRecentChars: 60_000, maxSummaryChars: 12_000 });
 
 type Env = Readonly<Record<string, string | undefined>>;
 type Log = (level: "info" | "warn" | "error", message: string) => void;
@@ -72,8 +69,10 @@ export function localWorkerAgents(config: HostConfig): WorkerAgentInfo[] {
 export function managerEnvironment(config: HostConfig, configFile: string): ManagerEnvironment {
   const manager = requireManager(config);
   const repository = config.repository;
+  const review = `node ${MAIN} manager review --config ${configFile} --report <id> --decide D1=approve`;
   return {
     name: "local",
+    developmentPolicy: manager.developmentPolicy,
     sections: [
       {
         title: "Environment",
@@ -81,13 +80,12 @@ export function managerEnvironment(config: HostConfig, configFile: string): Mana
           repository
             ? `You manage the development of ${repository.project?.name ?? "the repository"} at ${repository.path}. Workers run on this machine in sandboxes that cannot reach the owner's working tree.`
             : "You manage work done in sandboxed workspaces on this machine; no repository is configured, so there is no code delivery.",
-          `The owner is ${manager.owner}. The owner uses Wealth Farm Reports in VS Code or the host CLI for ${configFile}. VS Code saves a version-checked decision only; it does not merge, wake or start the host. Read it on your next cycle.`,
+          `The owner is ${manager.owner}. The owner reads your reports in ${path.join(managerRuntimeDir(config), "reports")} and reviews them by editing them or with: ${review}`,
           ...(repository
             ? [
                 "Developer workers deliver code as local agent/* branches. Do not ask workers to push or deploy.",
                 "The branch to cite is the one in the changes.patch summary (“Local branch …”); a branch name inside the worker's own answer is from its sandbox and does not exist here.",
-                "Only an explicit legacy CLI approval can attempt a squash merge. Do not equate any review status with a merge or implementation; read the actual outcome.",
-                "An accepted independent review is not host verification. Ask the owner to replay checks on the exact commit and register them with the host record-replay command before reporting a branch as ready, merging or landing it. Do not substitute worker output for this evidence.",
+                "When the owner approves a decision that lists branches, the review adds exactly the reviewed commits of each branch to the checked-out branch as one squashed commit and records the outcome under 处理记录. A merged branch is then deleted unless an unfinished task builds on it, so base later work on the main branch. If a merge was refused (a conflict or the owner's uncommitted changes), update the branch onto the current main branch, review it again, and ask again.",
               ]
             : []),
           ...(repository && manager.landTests.length
@@ -146,11 +144,11 @@ function httpHealthSources(config: ManagerConfig): HealthSource[] {
   }));
 }
 
-async function createHost(config: HostConfig, configFile: string, store: ManagerStore, env: Env, log: Log, onRunDisabled: () => void): Promise<ManagerHost> {
+function createHost(config: HostConfig, configFile: string, store: ManagerStore, env: Env, log: Log, onRunDisabled: () => void): ManagerHost {
   const manager = requireManager(config);
   const repository = config.repository;
-  const model = await createLocalModel(config, env);
-  const lightModel = env.WEALTH_FARM_MODEL_SOURCE === "one-stop" ? await createLocalModel(config, env, true) : undefined;
+  const model = createLocalModel(config, env);
+  const lightModel = config.lightModel && createLocalModel(config, env, config.lightModel);
   return new ManagerHost({
     store,
     settings: configSettingsSource(configFile),
@@ -160,12 +158,11 @@ async function createHost(config: HostConfig, configFile: string, store: Manager
       cwd: AGENT_LOOP_ROOT,
       env,
       agents: localWorkerAgents(config),
-      buildRequest: ({ task, runId, input }) => ({
+      buildRequest: ({ task, input }) => ({
         agent: task.agent,
         input,
         sessionId: task.sessionId,
         managerTaskId: task.id,
-        managerRunId: runId,
         ...(task.base ? { base: task.base } : {}),
         limits: { maxTurns: manager.workerMaxTurns, maxToolCalls: manager.workerMaxToolCalls, maxMinutes: manager.workerMaxMinutes },
       }),
@@ -175,26 +172,15 @@ async function createHost(config: HostConfig, configFile: string, store: Manager
         return path.join(directory, "stderr.log");
       },
     }),
-    cycle: createModelCycle({
-      model,
-      ...(lightModel ? { lightModel } : {}),
-      ...(env.WEALTH_FARM_REPORT_ONLY === "1" ? {
-        allowedTools: ["write_report"],
-        limits: { maxTurns: 4, maxToolCalls: 2, maxDurationMs: 210_000 },
-      } : {}),
-      contextBudget: CONTEXT_BUDGET,
-      traceDirectory: store.paths.cycles,
-      environment: managerEnvironment(config, configFile),
-    }),
-    discovery: repository ? [agentBranchesSource(repository.path)] : [],
+    cycle: createModelCycle({ model, lightModel, limits: manager.cycleLimits, contextBudget: localRunBehavior(config).contextBudget, traceDirectory: store.paths.cycles, environment: managerEnvironment(config, configFile) }),
+    discovery: [failedRunsSource({ directory: path.join(config.dataDir, "runs") }), ...(repository ? [agentBranchesSource(repository.path)] : [])],
     monitors: httpHealthSources(manager),
     log,
     onRunDisabled,
     stopGraceMs: manager.stopGraceSec * 1000,
     // The worker stops itself at its own limit; this only catches a worker that hangs past it.
     workerTimeoutMs: (manager.workerMaxMinutes + 10) * 60_000,
-    ...(repository ? { describeDeliverable: (name: string) => describeBranch(repository.path, name),
-      verifyHostReplay: hostReplayRegistry(store, repository.path).verify } : {}),
+    ...(repository ? { describeDeliverable: (name: string) => describeBranch(repository.path, name) } : {}),
     ...(repository && manager.landTests.length ? { landChanges: (branch: string, head: string) => landTestBranch(repository.path, branch, manager.landTests, head) } : {}),
   });
 }
@@ -220,7 +206,7 @@ export async function serveManager(configFile: string, options: { readonly env: 
       disabled = resolve;
       signal.addEventListener("abort", () => resolve(), { once: true });
     });
-    const host = await createHost(config, configFile, store, env, log, () => disabled());
+    const host = createHost(config, configFile, store, env, log, () => disabled());
     await host.start();
     const server = await serveHostApi(store.paths.socket, host);
     log("info", `manager started (PID ${process.pid}); state in ${store.root}`);
@@ -258,31 +244,24 @@ export function systemdUnit(configFile: string, options: { readonly node: string
 }
 
 const HELP = `Usage: node node/main.ts manager <command> --config FILE [options]
-
-Structured Owner review: manager owner-review --help
   serve                 run the manager host (foreground; use the systemd unit to keep it running)
   status                host state, run switch and reports awaiting review
   migrate               import a stopped Manager's file records into SQLite
-  calendar-report       archive an anonymous calendar snapshot from JSON stdin (opt-in; no model)
   reconcile-branches    update SQLite statistics after manual Git changes
   report --report ID    print the original report Markdown
   review --report ID [--decide D1=approve]... [--comment-on D1=TEXT]... [--comment TEXT]
-                        record review; a code approval can merge only with current host replay evidence
-  record-replay --branch NAME --commit SHA --check TEXT --log HOST_FILE
-                        owner attestation after a successful host check at the exact reviewed commit;
-                        never runs the check, archives only the log fingerprint and check description
+                        record the owner's review; approving a decision with branches merges them
   wake                  start a manager cycle now
   start | stop          set manager.run in the config; a serving host follows within a minute
   unit                  print a systemd unit for serve
 `;
 
-type ManagerArgs = { command: string; config: string; report?: string; decide: [string, string][]; commentOn: [string, string][]; comment?: string;
-  branch?: string; commit?: string; check?: string; log?: string };
+type ManagerArgs = { command: string; config: string; report?: string; decide: [string, string][]; commentOn: [string, string][]; comment?: string };
 
 export function parseManagerArguments(args: readonly string[]): ManagerArgs | "help" {
   const command = args[0];
   if (!command || command === "--help" || command === "-h") return "help";
-  if (!["serve", "status", "report", "review", "migrate", "calendar-report", "reconcile-branches", "record-replay", "wake", "start", "stop", "unit"].includes(command)) throw new TypeError("unknown manager command; use manager --help");
+  if (!["serve", "status", "report", "review", "migrate", "reconcile-branches", "wake", "start", "stop", "unit"].includes(command)) throw new TypeError("unknown manager command; use manager --help");
   const parsed: Partial<ManagerArgs> & { decide: [string, string][]; commentOn: [string, string][] } = { command, decide: [], commentOn: [] };
   const pair = (value: string, option: string): [string, string] => {
     const index = value.indexOf("=");
@@ -293,9 +272,7 @@ export function parseManagerArguments(args: readonly string[]): ManagerArgs | "h
     const option = args[index]!;
     const value = args[++index];
     if (value === undefined || value.startsWith("--")) throw new TypeError(`${option} needs a value`);
-    const replayKey = option === "--branch" ? "branch" : option === "--commit" ? "commit" : option === "--check" ? "check" : option === "--log" ? "log" : undefined;
     if (option === "--config" && parsed.config === undefined) parsed.config = value;
-    else if (command === "record-replay" && replayKey && parsed[replayKey] === undefined) parsed[replayKey] = value;
     else if (option === "--report" && (command === "review" || command === "report") && parsed.report === undefined) parsed.report = value;
     else if (option === "--comment" && command === "review" && parsed.comment === undefined) parsed.comment = value;
     else if (option === "--decide" && command === "review") {
@@ -307,7 +284,6 @@ export function parseManagerArguments(args: readonly string[]): ManagerArgs | "h
   }
   if (!parsed.config) throw new TypeError("manager commands need --config FILE");
   if ((command === "review" || command === "report") && !parsed.report) throw new TypeError(`${command} needs --report ID`);
-  if (command === "record-replay" && !(parsed.branch && parsed.commit && parsed.check && parsed.log)) throw new TypeError("record-replay needs --branch, --commit, --check and --log");
   return parsed as ManagerArgs;
 }
 
@@ -318,10 +294,6 @@ export async function managerMain(args: readonly string[], io: { readonly env: E
     return 0;
   }
   const configFile = path.resolve(options.config);
-  if (["start", "serve", "wake"].includes(options.command) &&
-      (await realpath(configFile) === PILOT_CONFIG || requireManager(await readHostConfig(configFile)).calendarReports)) {
-    throw new Error("historical pilot and calendar-only configurations cannot run a Manager host");
-  }
   if (options.command === "start" || options.command === "stop") {
     await updateManagerConfig(configFile, { run: options.command === "start" });
     io.out(`manager.run is ${options.command === "start"}\n`);
@@ -329,9 +301,6 @@ export async function managerMain(args: readonly string[], io: { readonly env: E
   }
   const config = await readHostConfig(configFile);
   const manager = requireManager(config);
-  if (options.command === "review" && (await realpath(configFile) === PILOT_CONFIG || manager.calendarReports)) {
-    throw new Error("historical pilot and calendar reports are read-only");
-  }
   if (options.command === "unit") {
     io.out(systemdUnit(configFile, { node: process.execPath, stopGraceSec: manager.stopGraceSec }));
     return 0;
@@ -350,17 +319,6 @@ export async function managerMain(args: readonly string[], io: { readonly env: E
     return 0;
   }
   const store = new ManagerStore(managerRuntimeDir(config));
-  if (options.command === "record-replay") {
-    if (!config.repository || manager.calendarReports) throw new Error("record-replay requires a configured delivery repository");
-    const replay = await hostReplayRegistry(store, config.repository.path).record(options.branch!, options.commit!, options.check!, options.log!, manager.owner);
-    io.out(`${JSON.stringify(replay)}\n`);
-    return 0;
-  }
-  if (options.command === "calendar-report") {
-    if (!manager.calendarReports) throw new Error("calendar reports are disabled in this configuration");
-    const { calendarReport } = await import("./calendar.ts");
-    return calendarReport(store, io.out);
-  }
   if (options.command === "report") {
     const report = await store.readReport(options.report!);
     if (!report) throw new Error("report not found");
@@ -416,8 +374,7 @@ export async function managerMain(args: readonly string[], io: { readonly env: E
     options.report!,
     undefined,
     { ...(Object.keys(decisions).length ? { decisions } : {}), ...(options.comment !== undefined ? { comment: options.comment } : {}) },
-    { by: manager.owner, ...(config.repository ? { repository: config.repository.path,
-      verifyHostReplay: hostReplayRegistry(store, config.repository.path).verify } : {}), via: "from the command line" },
+    { by: manager.owner, ...(config.repository ? { repository: config.repository.path } : {}), via: "from the command line" },
   );
   io.out(
     [

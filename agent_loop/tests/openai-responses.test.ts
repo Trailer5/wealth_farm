@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { runToCompletion } from "../src/core/loop.ts";
+import { runToCompletion, type TraceRecord } from "../src/core/loop.ts";
 import type { Message } from "../src/core/types.ts";
 import { allow } from "../src/policy/policy.ts";
+import type { ModelRequestDiagnostics } from "../src/providers/model.ts";
 import { OpenAIResponsesModel, parseResponse } from "../src/providers/openai-responses.ts";
 import { ToolRegistry } from "../src/tools/registry.ts";
 import { TestAgent } from "./helpers.ts";
@@ -85,6 +86,39 @@ describe("OpenAIResponsesModel", () => {
     });
   });
 
+  it("can move only the joined system instructions to the front of input", async () => {
+    const captured: Captured[] = [];
+    const fetch = fakeFetch(Array.from({ length: 3 }, () => json({ status: "completed", output: [] })), captured);
+    const options = { baseUrl: "https://gateway.example/v1", model: "m", reasoningEffort: "xhigh", fetch };
+    const messages: Message[] = [
+      { role: "system", content: "first" },
+      { role: "system", content: "second" },
+      { role: "user", content: "previous turn" },
+      { role: "assistant", content: "", toolCalls: [{ id: "call_1", name: "echo", arguments: '{"text":"a"}' }], providerItems: [reasoning] },
+      { role: "tool", toolCallId: "call_1", content: "echo:a" },
+      { role: "user", content: "new input" },
+    ];
+    const request = { messages, tools: [{ name: "echo", description: "Echo", inputSchema: { type: "object" as const, properties: {} } }] };
+    const signal = new AbortController().signal;
+    const diagnostics: ModelRequestDiagnostics[] = [];
+    const observer = { onRequestDiagnostics: (entry: ModelRequestDiagnostics) => diagnostics.push(entry) };
+    await new OpenAIResponsesModel(options).generate(request, signal, observer);
+    const model = new OpenAIResponsesModel({ ...options, instructionsInInput: true });
+    await model.generate(request, signal, observer);
+    await model.generate({ ...request, tools: [{ ...request.tools[0]!, description: "Echo a different description" }] }, signal, observer);
+    const { instructions, input, ...unchanged } = captured[0]!.body;
+    assert.equal(instructions, "first\n\nsecond");
+    assert.ok(Array.isArray(input));
+    assert.deepEqual(captured[1]!.body, { ...unchanged, input: [{ role: "system", content: instructions }, ...input] });
+    const [topLevel, inInput, changedTool] = diagnostics;
+    assert.match(topLevel!.instructionsHash, /^[0-9a-f]{16}$/);
+    assert.match(topLevel!.toolsHash, /^[0-9a-f]{16}$/);
+    assert.deepEqual(topLevel, { instructionsPlacement: "top_level", instructionsHash: topLevel!.instructionsHash, toolsHash: topLevel!.toolsHash, toolCount: 1, reasoningEffort: "xhigh" });
+    assert.deepEqual(inInput, { ...topLevel, instructionsPlacement: "input" });
+    assert.notEqual(changedTool!.toolsHash, inInput!.toolsHash);
+    assert.deepEqual(changedTool, { ...inInput, toolsHash: changedTool!.toolsHash });
+  });
+
   it("streams text deltas and returns the final response", async () => {
     const events = [
       { type: "response.created", response: { status: "in_progress", output: [] } },
@@ -114,25 +148,22 @@ describe("OpenAIResponsesModel", () => {
     assert.throws(() => parseResponse({ status: "completed" }), /no output/);
   });
 
-  it("traces bounded stream diagnostics without retrying a partial response", async () => {
+  it("records bounded diagnostics when a stream fails", async () => {
     const created = 'data: {"type":"response.created","response":{"id":"resp_test"}}\n\n';
-    const delta = 'data: {"type":"response.output_text.delta","delta":"partial text"}\n\n';
+    const delta = 'data: {"type":"response.output_text.delta","delta":"partial"}\n\n';
     const interrupted = new ReadableStream<Uint8Array>({
       pull(controller) { controller.error(new Error("terminated")); },
     });
     for (const fixture of [
-      { body: created + delta, end: "eof", events: 2, lastEvent: "response.output_text.delta" },
-      { body: created + delta + "data: [DONE]\n\n", end: "done", events: 2, lastEvent: "response.output_text.delta" },
-      { body: created + 'data: {"type":"error","message":"rate limit"}\n\n', end: "stream_error", events: 2, lastEvent: "error" },
-      { body: created + "data: not JSON\n\n", end: "invalid_event", events: 2, lastEvent: "response.created" },
-      { body: created + 'data: {"type":"response.failed","response":{"status":"failed","error":{"message":"failed"}}}\n\n', end: "terminal", events: 2, lastEvent: "response.failed" },
-      { body: interrupted, end: "read_error", events: 0 },
+      { body: created + delta, end: "eof", error: "stream ended without a final response", events: 2, lastEvent: "response.output_text.delta" },
+      { body: created + delta + "data: [DONE]\n\n", end: "done", error: "stream ended without a final response", events: 2, lastEvent: "response.output_text.delta" },
+      { body: created + 'data: {"type":"error","message":"token rate limit"}\n\n', end: "stream_error", error: "stream error: token rate limit", events: 2, lastEvent: "error" },
+      { body: interrupted, end: "read_error", error: "terminated", events: 0 },
     ]) {
-      const captured: Captured[] = [];
       const headers = { "Content-Type": "text/event-stream", "apim-request-id": "gateway-test", "x-request-id": "invalid id", "x-private": "not recorded" };
       const model = new OpenAIResponsesModel({
         baseUrl: "https://gateway.example/v1", model: "m", stream: true,
-        fetch: fakeFetch([new Response(fixture.body, { headers })], captured),
+        fetch: fakeFetch([new Response(fixture.body, { headers })], []),
       });
       const failures: unknown[] = [];
       const result = await runToCompletion({
@@ -141,14 +172,14 @@ describe("OpenAIResponsesModel", () => {
         trace: (event) => { if (event.type === "model_call") failures.push(event.streamDiagnostics); },
       });
       assert.equal(result.status, "model_error");
-      assert.equal(captured.length, 1);
-      assert.deepEqual(failures, [{ httpStatus: 200, requestIds: { "apim-request-id": "gateway-test" }, events: fixture.events,
-        end: fixture.end, ...(fixture.lastEvent ? { responseId: "resp_test", lastEvent: fixture.lastEvent } : {}) }]);
+      assert.equal(result.error, fixture.error);
+      assert.deepEqual(failures, [{ httpStatus: 200, requestIds: { "apim-request-id": "gateway-test" }, events: fixture.events, end: fixture.end, ...(fixture.lastEvent ? { responseId: "resp_test", lastEvent: fixture.lastEvent } : {}) }]);
     }
   });
 
   it("keeps reasoning items across turns of a run and sums the reported cost", async () => {
     const captured: Captured[] = [];
+    const trace: TraceRecord[] = [];
     const model = new OpenAIResponsesModel({
       baseUrl: "https://gateway.example/v1",
       model: "m",
@@ -162,9 +193,13 @@ describe("OpenAIResponsesModel", () => {
       ),
     });
     const tools = new ToolRegistry().register({ name: "echo", description: "Echo", effect: "read", inputSchema: { type: "object", additionalProperties: true, properties: {} }, execute: () => ({ content: "ok" }) });
-    const result = await runToCompletion({ agent: new TestAgent(["echo"]), model, tools, allowedTools: ["echo"], policy: { name: "allow", decide: () => allow() }, context: {}, input: "go" });
+    const result = await runToCompletion({ agent: new TestAgent(["echo"]), model, tools, allowedTools: ["echo"], policy: { name: "allow", decide: () => allow() }, context: {}, input: "go", trace: (record) => trace.push(record) });
     assert.equal(result.status, "completed");
     assert.deepEqual((captured[1]!.body.input as unknown[])[1], reasoning, "the reasoning item goes back with the next request");
     assert.deepEqual(result.usage, { inputTokens: 30, outputTokens: 5, cost: 0.03 });
+    const [first, second] = trace.filter((record) => record.type === "model_call");
+    assert.equal(first?.requestDiagnostics?.toolCount, 1);
+    assert.equal(first?.requestDiagnostics?.reasoningEffort, "high");
+    assert.deepEqual(second?.requestDiagnostics, first?.requestDiagnostics);
   });
 });

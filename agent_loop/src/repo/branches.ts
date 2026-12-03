@@ -1,15 +1,37 @@
 import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import type { RunArtifact } from "../host/runs.ts";
 import { ManagerRuleError, type DiscoverySource } from "../manager/host.ts";
 import type { DeliverableFacts, DeliverableFile } from "../manager/types.ts";
-import { AGENT_BRANCH_PREFIX, gitSucceeds, hostGit, isValidBaseRef } from "./git.ts";
-import { DEFAULT_AGENT_IDENTITY, type GitIdentity } from "./snapshot.ts";
+import { AGENT_BRANCH_PREFIX, gitSucceeds, hostGit, isValidBaseRef, type HostGitOptions } from "./git.ts";
+import { DEFAULT_AGENT_IDENTITY, type ChangeSet, type GitIdentity } from "./snapshot.ts";
 
 // The host side of developer work: agent commits become local agent/* branches, which the manager describes,
 // lands (tests only) or merges after the owner's approval. Nothing here pushes, and the owner's HEAD only moves on a merge.
 
 export type ImportedBranch = { readonly branch: string; readonly commits: number };
+
+export async function developerArtifacts(changes: ChangeSet, baseCommit: string, importBranch: (series: string) => Promise<ImportedBranch | null>, signal?: AbortSignal): Promise<RunArtifact[]> {
+  signal?.throwIfAborted();
+  if (!changes.patch.trim()) return [];
+  let note: string;
+  if (!changes.series) {
+    note = `No branch created: ${changes.seriesSkipped ?? "no commits to import"}.`;
+  } else {
+    try {
+      const imported = await importBranch(changes.series);
+      if (!imported) signal?.throwIfAborted();
+      note = imported
+        ? `Local branch ${imported.branch} (${imported.commits} commit${imported.commits === 1 ? "" : "s"} on ${baseCommit.slice(0, 10)}); not pushed.`
+        : "No branch created: no commits to import.";
+    } catch (error) {
+      signal?.throwIfAborted();
+      note = `No branch created: ${(error instanceof Error ? error.message : String(error)).slice(0, 300)}`;
+    }
+  }
+  return [{ name: "changes.patch", mediaType: "text/x-diff", summary: `${note}\n${changes.stat}`, content: changes.patch, truncated: changes.truncated }];
+}
 
 // Applies the agent's patch series on top of the commit the sandbox copy came from and records it as a local branch.
 // The work happens in a temporary worktree: the owner's working tree and HEAD are never touched,
@@ -27,27 +49,30 @@ export async function importAgentBranch(options: {
   // The host's environment, so git can be told the agent's identity through it as well.
   readonly env?: Readonly<Record<string, string | undefined>>;
   readonly now?: Date;
+  readonly signal?: AbortSignal;
 }): Promise<ImportedBranch | null> {
-  const { projectRoot, baseCommit, runId, sessionId } = options;
+  const { projectRoot, baseCommit, runId, sessionId, signal } = options;
+  signal?.throwIfAborted();
   if (!options.series.trim()) return null;
+  const git = (cwd: string, args: readonly string[], gitOptions?: HostGitOptions) => hostGit(cwd, args, { ...gitOptions, signal });
   const identity = options.identity ?? DEFAULT_AGENT_IDENTITY;
   const day = (options.now ?? new Date()).toISOString().slice(0, 10).replace(/-/g, "");
   const owner = sessionId ? `${options.sessionTrailer ?? "Agent-Session"}: ${sessionId}` : undefined;
   let branch: string | undefined;
   if (owner) {
     // A session keeps its branch, whatever day it was created on.
-    const existing = (await hostGit(projectRoot, ["for-each-ref", "--format=%(refname:short)", `refs/heads/${AGENT_BRANCH_PREFIX}*-${sessionId!.slice(0, 8)}*`])).split("\n").filter(Boolean);
+    const existing = (await git(projectRoot, ["for-each-ref", "--format=%(refname:short)", `refs/heads/${AGENT_BRANCH_PREFIX}*-${sessionId!.slice(0, 8)}*`])).split("\n").filter(Boolean);
     for (const candidate of existing) {
-      const message = await hostGit(projectRoot, ["log", "-1", "--format=%B", `refs/heads/${candidate}`]).catch(() => "");
+      const message = await git(projectRoot, ["log", "-1", "--format=%B", `refs/heads/${candidate}`]).catch(() => "");
       if (message.trimEnd().endsWith(owner)) branch = candidate;
     }
   }
   if (!branch) {
     const stem = `${AGENT_BRANCH_PREFIX}${day}-${(sessionId ?? runId).replace(/[^A-Za-z0-9-]/g, "").slice(0, 8) || "run"}`;
     branch = stem;
-    for (let suffix = 2; await gitSucceeds(projectRoot, ["show-ref", "--verify", "--quiet", `refs/heads/${branch}`]); suffix += 1) branch = `${stem}-${suffix}`;
+    for (let suffix = 2; await gitSucceeds(projectRoot, ["show-ref", "--verify", "--quiet", `refs/heads/${branch}`], { signal }); suffix += 1) branch = `${stem}-${suffix}`;
   }
-  await hostGit(projectRoot, ["check-ref-format", "--branch", branch]);
+  await git(projectRoot, ["check-ref-format", "--branch", branch]);
 
   const directory = await mkdtemp(path.join(os.tmpdir(), "agent-loop-import-"));
   const worktree = path.join(directory, "worktree");
@@ -56,24 +81,25 @@ export async function importAgentBranch(options: {
     ? { ...options.env, GIT_AUTHOR_NAME: identity.name, GIT_AUTHOR_EMAIL: identity.email, GIT_COMMITTER_NAME: identity.name, GIT_COMMITTER_EMAIL: identity.email }
     : undefined;
   try {
-    await hostGit(projectRoot, ["worktree", "add", "--quiet", "--detach", worktree, baseCommit]);
+    await git(projectRoot, ["worktree", "add", "--quiet", "--detach", worktree, baseCommit]);
     try {
-      await hostGit(worktree, [...as, "am", "--quiet", "--whitespace=nowarn"], { input: options.series, ...(env ? { env } : {}) });
+      await git(worktree, [...as, "am", "--quiet", "--whitespace=nowarn"], { input: options.series, ...(env ? { env } : {}) });
     } catch (error) {
       await hostGit(worktree, ["am", "--abort"]).catch(() => undefined);
       throw error;
     }
-    const applied = (await hostGit(worktree, ["rev-list", "--reverse", `${baseCommit}..HEAD`])).split("\n").filter(Boolean);
+    const applied = (await git(worktree, ["rev-list", "--reverse", `${baseCommit}..HEAD`])).split("\n").filter(Boolean);
+    signal?.throwIfAborted();
     if (applied.length === 0) return null;
     // The patch headers are written by the agent, so authorship is replaced rather than trusted.
     let parent = baseCommit;
     for (const commit of applied) {
-      const tree = (await hostGit(worktree, ["rev-parse", `${commit}^{tree}`])).trim();
-      const message = `${(await hostGit(worktree, ["log", "-1", "--format=%B", commit])).trimEnd()}\n\nAgent-Run: ${runId}${owner ? `\n${owner}` : ""}\n`;
-      parent = (await hostGit(worktree, [...as, "commit-tree", tree, "-p", parent, "-F", "-"], { input: message, ...(env ? { env } : {}) })).trim();
+      const tree = (await git(worktree, ["rev-parse", `${commit}^{tree}`])).trim();
+      const message = `${(await git(worktree, ["log", "-1", "--format=%B", commit])).trimEnd()}\n\nAgent-Run: ${runId}${owner ? `\n${owner}` : ""}\n`;
+      parent = (await git(worktree, [...as, "commit-tree", tree, "-p", parent, "-F", "-"], { input: message, ...(env ? { env } : {}) })).trim();
     }
     // -f only ever moves a branch this session created (checked above through its final trailer).
-    await hostGit(projectRoot, ["branch", ...(owner ? ["-f"] : []), branch, parent]);
+    await git(projectRoot, ["branch", ...(owner ? ["-f"] : []), branch, parent]);
     return { branch, commits: applied.length };
   } finally {
     await hostGit(projectRoot, ["worktree", "remove", "--force", worktree]).catch(() => undefined);

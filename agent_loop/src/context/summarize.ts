@@ -1,5 +1,5 @@
 import type { Message } from "../core/types.ts";
-import type { ModelAdapter, ModelResponse } from "../providers/model.ts";
+import type { ModelAdapter, ModelObserver, ModelResponse } from "../providers/model.ts";
 import { messageChars } from "./compact.ts";
 
 export const SUMMARY_PREFIX = "[Automatic summary of earlier steps in this conversation]";
@@ -56,6 +56,7 @@ export async function summarizeTranscript(
   maxSummaryChars: number,
   maxInputChars: number,
   signal: AbortSignal,
+  observer?: ModelObserver,
 ): Promise<{ text: string; response: ModelResponse }> {
   const transcript = clip(renderTranscript(messages), maxInputChars);
   const parts = [
@@ -72,6 +73,7 @@ export async function summarizeTranscript(
       tools: [],
     },
     signal,
+    observer,
   );
   const text = response.content.trim();
   if (!text) throw new Error("summarizer returned an empty summary");

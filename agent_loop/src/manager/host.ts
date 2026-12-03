@@ -13,7 +13,6 @@ import {
   type CycleRecord,
   type DeliverableFacts,
   type DeliverableFile,
-  type HostReplay,
   type ItemAudit,
   type ManagerSettings,
   type ManagerState,
@@ -155,7 +154,6 @@ export type ManagerHostOptions = {
   readonly cycleTraceRetentionDays?: number;
   // Describes a named deliverable (for example a branch and its changed files); undefined when it does not exist.
   readonly describeDeliverable?: (name: string) => Promise<DeliverableFacts | undefined>;
-  readonly verifyHostReplay?: (delivery: DeliverableFacts) => Promise<HostReplay | undefined>;
   // Writes a deliverable's changes into the owner's working copy, uncommitted; throws ManagerRuleError when the change does not qualify.
   readonly landChanges?: (deliverable: string, reviewedHead: string) => Promise<{ readonly files: readonly DeliverableFile[]; readonly patch: string }>;
 };
@@ -601,6 +599,7 @@ export class ManagerHost implements ManagerOps {
     const sections: string[] = [
       "# Manager context",
       `## Objectives (maintained by the owner)\n${clip(objectives.trim() || "(empty)", 20_000)}`,
+      `## Your lessons\n${clip((await this.#store.readText(this.#store.paths.lessons)).trim() || "(empty)", MANAGER_LIMITS.lessonsChars)}`,
       [
         `## Manager cycle ${cycleId}`,
         `Time: ${this.#iso()}`,
@@ -613,7 +612,6 @@ export class ManagerHost implements ManagerOps {
       ].join("\n"),
       `## Your notes from earlier cycles\n${clip(notes.trim() || "(empty)", MANAGER_LIMITS.notesChars)}`,
       `## Your ideas list\n${clip((await this.#store.readText(this.#store.paths.ideas)).trim() || "(empty)", MANAGER_LIMITS.notesChars)}`,
-      `## Your lessons\n${clip((await this.#store.readText(this.#store.paths.lessons)).trim() || "(empty)", MANAGER_LIMITS.lessonsChars)}`,
       await this.#weeklyStats(view),
     ];
 
@@ -921,18 +919,12 @@ export class ManagerHost implements ManagerOps {
   async #requireReview(deliverable: DeliverableFacts): Promise<DeliverableFacts & { head: string }> {
     const { name, head } = deliverable;
     if (!head) throw new ManagerRuleError(`${name} has no pinned commit to review`);
-    let hasReview = false;
     for (const task of await this.#store.acceptedReviews(name)) {
       const run = task.runs.at(-1);
       if (run?.inputCommit === head && run.revision === task.revision && run.attempt === task.attempt && run.outcome === "completed") {
-        hasReview = true;
-        const pinned = { ...deliverable, head, hostReplay: undefined, review: { taskId: task.id, runId: run.runId } };
-        if (!this.#options.verifyHostReplay) return pinned;
-        const hostReplay = await this.#options.verifyHostReplay(pinned);
-        if (hostReplay) return { ...pinned, hostReplay };
+        return { ...deliverable, head, review: { taskId: task.id, runId: run.runId } };
       }
     }
-    if (hasReview) throw new ManagerRuleError(`${name} at ${head} has an independent review but no trusted host replay; ask the owner to run and record a check for this exact commit`);
     throw new ManagerRuleError(`${name} has no accepted review for ${head}; start a fresh task from that branch and accept its successful independent review`);
   }
 
@@ -948,8 +940,7 @@ export class ManagerHost implements ManagerOps {
     await mkdir(directory, { recursive: true, mode: 0o700 });
     const file = path.join(directory, `${this.#iso().replace(/[:.]/g, "-")}-${deliverable.replace(/[^A-Za-z0-9._-]/g, "_")}.patch`);
     await writeFile(file, landed.patch, { mode: 0o600 });
-    await this.#event("changes_landed", { deliverable, head: reviewed.head, review: reviewed.review, hostReplay: reviewed.hostReplay,
-      files: landed.files.map((item) => item.path), patch: path.relative(this.#store.root, file), note: why });
+    await this.#event("changes_landed", { deliverable, head: reviewed.head, review: reviewed.review, files: landed.files.map((item) => item.path), patch: path.relative(this.#store.root, file), note: why });
     return `landed ${landed.files.length} file(s) from ${deliverable}, not committed: ${landed.files.map((item) => `${item.path} (+${item.added} −${item.deleted})`).join(", ")}`;
   }
 

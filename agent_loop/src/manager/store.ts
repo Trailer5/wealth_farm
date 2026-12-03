@@ -81,6 +81,10 @@ export class ManagerStore {
     return this.database?.statistics(now);
   }
 
+  readWeeklyUsageSamples(now: number = Date.now()) {
+    return this.database?.weeklyUsageSamples(now);
+  }
+
   async cycleRecords() {
     const indexed = this.database?.cycleRecords();
     if (indexed) return indexed;
@@ -235,7 +239,6 @@ export class ManagerStore {
     const reports: ReportSummary[] = [];
     const errors: { file: string; error: string }[] = [];
     for (const name of names) {
-      if (limit !== undefined && reports.length >= limit) break;
       try {
         const report = summarizeReport(await readFile(path.join(this.paths.reports, name), "utf8"));
         if (!statuses || statuses.includes(report.status)) reports.push(report);
@@ -243,7 +246,7 @@ export class ManagerStore {
         errors.push({ file: name, error: error instanceof Error ? error.message : String(error) });
       }
     }
-    return { reports, errors };
+    return { reports: limit === undefined ? reports : reports.slice(0, limit), errors };
   }
 
   async readReport(id: string): Promise<StoredReport | undefined> {
@@ -317,31 +320,6 @@ export class ManagerStore {
   }
 
   async createReport(input: { title: string; draft: ReportDraft; tasks: readonly string[]; now: Date; replaces?: readonly string[]; incidentId?: string }): Promise<ReportMeta> {
-    const { day, build } = this.reportBuilder(input);
-    const db = this.database;
-    if (db) return db.createReport(day, build);
-    return this.lock(async () => {
-      const names = await readdir(this.paths.reports);
-      const used = names.map((name) => new RegExp(`^R-${day}-(\\d{3})\\.md$`).exec(name)?.[1]).filter(Boolean).map(Number);
-      const { result, audit, text } = build((used.length ? Math.max(...used) : 0) + 1);
-      await this.createReportFiles(result.id, `${JSON.stringify(audit, null, 2)}\n`, text);
-      return result;
-    });
-  }
-
-  async deliverCalendarReport(input: { key: string; expiresAt: number; title: string; summary: string }, clock = () => new Date()) {
-    if (!/^[a-f0-9]{64}:(?:due|overdue|blocked|delayed)$/.test(input.key) || !Number.isFinite(input.expiresAt)) {
-      throw new TypeError("invalid calendar delivery identity or expiry");
-    }
-    const db = this.database;
-    if (!db) throw new Error("calendar delivery requires initialized SQLite Manager storage");
-    return db.deliverCalendarReport(input.key, input.expiresAt, clock, (now, next) => {
-      const { build } = this.reportBuilder({ title: input.title, draft: { summary: input.summary }, tasks: [], now });
-      return build(next);
-    });
-  }
-
-  private reportBuilder(input: { title: string; draft: ReportDraft; tasks: readonly string[]; now: Date; replaces?: readonly string[]; incidentId?: string }) {
     const day = input.now.toISOString().slice(0, 10).replace(/-/g, "");
     const build = (next: number) => {
       if (next > 999) throw new Error("too many reports today");
@@ -359,7 +337,15 @@ export class ManagerStore {
       };
       return { result: meta, audit: composeReportAudit(meta, input.draft, input.replaces), text: renderReport(meta, composeReportBody(input.draft)) };
     };
-    return { day, build };
+    const db = this.database;
+    if (db) return db.createReport(day, build);
+    return this.lock(async () => {
+      const names = await readdir(this.paths.reports);
+      const used = names.map((name) => new RegExp(`^R-${day}-(\\d{3})\\.md$`).exec(name)?.[1]).filter(Boolean).map(Number);
+      const { result, audit, text } = build((used.length ? Math.max(...used) : 0) + 1);
+      await this.createReportFiles(result.id, `${JSON.stringify(audit, null, 2)}\n`, text);
+      return result;
+    });
   }
 
   // Read-modify-write under the reports lock; expectedTag rejects the write when the file changed since it was read.

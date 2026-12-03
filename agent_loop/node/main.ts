@@ -1,9 +1,9 @@
-import { readFile } from "node:fs/promises";
+import { appendFile, readFile } from "node:fs/promises";
 import { once } from "node:events";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import { readUsageObservations, runStream } from "../src/index.ts";
-import { readHostConfig } from "./config.ts";
+import { readUsageObservations, runStream, runTerminalTrace } from "../src/index.ts";
+import { inspectUpgradeLayout, readHostConfig } from "./config.ts";
 import { managerMain } from "./manager.ts";
 import { diagnoseHost } from "./platform.ts";
 import { parseRunRequest, startLocalRun } from "./run.ts";
@@ -13,10 +13,12 @@ const HELP = `Usage:
   node --experimental-strip-types node/main.ts run --config FILE [--request FILE] [--wsl2]
   node --experimental-strip-types node/main.ts manager <command> --config FILE   (see manager --help)
   node --experimental-strip-types node/main.ts observe --config FILE [--since ISO_DATE] [--until ISO_DATE]
+  node --experimental-strip-types node/main.ts upgrade-check --config FILE
 
 doctor checks Linux/WSL2 and runs an offline sandbox probe without calling a model.
 run reads one JSON request from FILE or stdin and writes NDJSON events and a result.
 observe reads recorded usage observations without starting a sandbox or calling a model.
+upgrade-check verifies that host configuration and data are outside the replaceable directory.
 Request: {"input":"task", "agent":"workspace|developer", "sessionId":"optional-session", "base":"agent/... (developer)", "files":[{"source":"/absolute/file", "target":"file.txt"}]}
 Use the same sessionId to continue the workspace and conversation. Omit it for a temporary run.
 The config contains model connection settings and Linux data/skill paths; secrets come from named environment variables.
@@ -51,7 +53,7 @@ async function writeLine(line: unknown): Promise<void> {
 
 async function observe(args: readonly string[]): Promise<number> {
   if (args.includes("--help")) {
-    process.stdout.write("Usage: node --experimental-strip-types node/main.ts observe (--config FILE | --dir PATH) [--since ISO_DATE] [--until ISO_DATE]\n\nRead recorded model usage and cache observations as JSON. No model calls, credentials, sandbox, or running manager are needed.\n--config selects the host's run and manager-cycle records. Repeat --dir to select other trace directories instead. Dates use an inclusive start and exclusive end.\n\nExamples:\n  node --experimental-strip-types node/main.ts observe --config node/config.json --since 2026-11-19\n  node --experimental-strip-types node/main.ts observe --dir /path/to/records\n");
+    process.stdout.write("Usage: node --experimental-strip-types node/main.ts observe (--config FILE | --dir PATH) [--since ISO_DATE] [--until ISO_DATE]\n\nRead recorded model usage and cache observations as JSON. No model calls, credentials, sandbox, or running manager are needed.\n--config selects the host's run and manager-cycle records. Repeat --dir to select other trace directories instead. Dates use an inclusive start and exclusive end.\n\nExamples:\n  node --experimental-strip-types node/main.ts observe --config /home/me/local-agent.json --since 2026-11-19\n  node --experimental-strip-types node/main.ts observe --dir /path/to/records\n");
     return 0;
   }
   const values = new Map<string, string>();
@@ -77,9 +79,12 @@ async function observe(args: readonly string[]): Promise<number> {
 
 export async function main(args: readonly string[]): Promise<number> {
   if (args[0] === "observe") return observe(args.slice(1));
-  if (args[0] === "manager" && args[1] === "owner-review") {
-    const { ownerReviewMain } = await import("./owner-review.ts");
-    return ownerReviewMain(args.slice(2));
+  if (args[0] === "upgrade-check") {
+    const file = args[2];
+    if (args.length !== 3 || args[1] !== "--config" || !file || file.startsWith("--")) throw new TypeError("upgrade-check requires --config FILE");
+    const report = await inspectUpgradeLayout(file);
+    process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
+    return report.ok ? 0 : 2;
   }
   if (args[0] === "manager") {
     const log = (level: string, message: string) => process.stderr.write(`${new Date().toISOString()} [${level}] ${message}\n`);
@@ -123,8 +128,11 @@ export async function main(args: readonly string[]): Promise<number> {
     process.stderr.write(`run=${run.runId} trace=${run.traceFile} workspace=${run.workspacePath}\n`);
     let code = 1;
     for await (const line of runStream(run, run.runId)) {
+      if (line.kind === "result") {
+        await appendFile(run.traceFile, `${JSON.stringify(runTerminalTrace(line))}\n`, { mode: 0o600 }).catch(() => undefined);
+        code = line.status === "completed" ? 0 : line.status === "cancelled" ? 130 : 1;
+      }
       await writeLine(line);
-      if (line.kind === "result") code = line.status === "completed" ? 0 : line.status === "cancelled" ? 130 : 1;
     }
     return code;
   } finally {

@@ -121,7 +121,7 @@ export function createFileTools<TContext>(options: FileToolsOptions<TContext>): 
         query: { type: "string", minLength: 1, maxLength: 200 },
         path: {
           ...pathProperty,
-          description: "Directory relative to the workspace root. Omit to search the root; use read_file for a single file.",
+          description: "Directory path relative to the workspace root (not a file). Omit to search the workspace root. To read a single file, use read_file.",
         },
         caseSensitive: { type: "boolean" },
         maxResults: { type: "integer", minimum: 1, maximum: 500 },

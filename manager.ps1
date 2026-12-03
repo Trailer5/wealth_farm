@@ -1,7 +1,7 @@
 #Requires -Version 7.3
 param(
     [Parameter(Position = 0)]
-    [ValidateSet('help', 'sync-runtime', 'sync-env', 'doctor', 'start', 'stop', 'status', 'report', 'review', 'calendar-run', 'calendar-resolve')]
+    [ValidateSet('help', 'upgrade-check', 'sync-runtime', 'sync-env', 'doctor', 'start', 'stop', 'status', 'report', 'review', 'calendar-run', 'calendar-resolve')]
     [string] $Action = 'help',
     [Parameter(Position = 1)]
     [ValidatePattern('^R-[0-9]{8}-[0-9]{3}\z')]
@@ -39,6 +39,7 @@ $ErrorActionPreference = 'Stop'
 if ($Action -eq 'help') {
     @'
 Usage: manager.ps1 doctor|start|stop|status
+    manager.ps1 upgrade-check -Config LinuxPath [-RuntimeRoot LinuxPath]
     manager.ps1 sync-runtime
     manager.ps1 sync-env [-EnvFile WindowsPath]
     manager.ps1 report R-YYYYMMDD-NNN
@@ -51,10 +52,12 @@ Lifecycle commands use an existing WSL systemd unit. No unit install or enable.
 Defaults select the historical pilot. For another instance, pass the matching
 -Config and -Unit to status or stop.
 start requires explicit -Config and -Unit; the historical pilot cannot be started here.
+upgrade-check verifies the selected configuration and state stay outside the deployment.
 sync-runtime copies the current checkout into a dedicated Linux runtime directory.
 The unit must be stopped. It retains the previous runtime and never starts the unit.
 sync-env copies only gateway settings from the repo's .env.local (or -EnvFile)
 to a root-only manager.env next to -Config, without starting or reloading any service.
+It requires llm_gateway_base_url (or LLM_BASE_URL) and a gateway key.
 report exports current UTF-8 Markdown under temp/manager-review/.
 Read the current report before review. Approving code can merge it into the
 configured delivery checkout. Never use your main checkout in the config.
@@ -65,6 +68,9 @@ No model, background service, scheduler registration or plan writes.
 '@
     exit 0
 }
+
+if (-not $RuntimeRoot.EndsWith('/agent_loop', [StringComparison]::Ordinal)) { throw '-RuntimeRoot must end with /agent_loop.' }
+$managerEntry = "$($RuntimeRoot.Substring(0, $RuntimeRoot.Length - '/agent_loop'.Length))/src/ai_harness/manager/runtime/main.ts"
 
 function Invoke-WslCommand([string[]] $Arguments, [string] $InputText) {
     $startInfo = [System.Diagnostics.ProcessStartInfo]::new()
@@ -98,7 +104,7 @@ function Invoke-ManagerCommand([string[]] $Arguments) {
 }
 
 function Invoke-HostCommand([string[]] $Arguments) {
-    Invoke-WslCommand (@($Node, '--experimental-strip-types', '--disable-warning=ExperimentalWarning', "$RuntimeRoot/node/main.ts") + $Arguments + @('--config', $Config))
+    Invoke-WslCommand (@($Node, '--experimental-strip-types', '--disable-warning=ExperimentalWarning', $managerEntry) + $Arguments + @('--config', $Config))
 }
 
 function Write-CommandResult($Result) {
@@ -106,7 +112,7 @@ function Write-CommandResult($Result) {
 }
 
 function Assert-ManagerUnitBinding([string] $ExecStart) {
-    $expectedEntry = [regex]::Escape("$RuntimeRoot/node/main.ts manager serve --config $Config")
+    $expectedEntry = [regex]::Escape("$managerEntry manager serve --config $Config")
     if ($ExecStart.Trim() -cnotmatch "^\{ path=[^;]+; argv\[\]=[^ ;]+ (?:--experimental-strip-types )?(?:--disable-warning=ExperimentalWarning )?$expectedEntry ; ignore_errors=no ; [^}]*\}$") {
         throw "The unit is not bound to the selected runtime and config: $Unit. Specify the matching -Config and -Unit."
     }
@@ -184,7 +190,7 @@ if ($Action -in @('calendar-run', 'calendar-resolve')) {
         $outcome = '{"status":"archive_unverified"}'
         try {
             if (-not $snapshot) { throw 'Calendar snapshot is empty.' }
-            $result = Invoke-WslCommand @($Node, '--experimental-strip-types', '--disable-warning=ExperimentalWarning', "$RuntimeRoot/node/main.ts",
+            $result = Invoke-WslCommand @($Node, '--experimental-strip-types', '--disable-warning=ExperimentalWarning', $managerEntry,
                 'manager', 'calendar-report', '--config', $Config) $snapshot
             $delivery = ConvertFrom-Json -AsHashtable -InputObject $result.Text
             if ($delivery -is [System.Collections.IDictionary]) {
@@ -216,16 +222,26 @@ if ($CalendarPython -or $CalendarDatabase -or $CalendarUser -or $CalendarKeyFile
     throw 'Calendar options require calendar-run or calendar-resolve.'
 }
 
-if ($Action -eq 'sync-runtime') {
-    $sourceHead = git -C $PSScriptRoot rev-parse --verify HEAD
-    if ($LASTEXITCODE -ne 0) { throw 'Unable to identify the source checkout.' }
-    $sourceChanges = @(git -C $PSScriptRoot status --porcelain --untracked-files=normal -- agent_loop src/oneStopAgent src/ai_harness/manager/review_contract)
-    if ($LASTEXITCODE -ne 0) { throw 'Unable to inspect runtime source changes.' }
-    $sourceState = if ($sourceChanges.Count) { 'modified' } else { 'clean' }
+if ($Action -in @('sync-runtime', 'upgrade-check')) {
     $source = Invoke-WslCommand @('/usr/bin/wslpath', '-a', $PSScriptRoot)
     if ($source.ExitCode -ne 0) { exit $source.ExitCode }
     $linuxSource = $source.Text.TrimEnd("`r", "`n")
-    $result = Invoke-WslCommand @($Node, '--experimental-strip-types', "$linuxSource/src/ai_harness/manager/sync-runtime.mjs", $linuxSource, $RuntimeRoot, $Unit, $sourceHead, $sourceState)
+}
+
+if ($Action -eq 'upgrade-check') {
+    $result = Invoke-WslCommand @($Node, '--experimental-strip-types', '--disable-warning=ExperimentalWarning',
+        "$linuxSource/src/ai_harness/manager/runtime/main.ts", 'upgrade-check', '--config', $Config, '--runtime-root', $RuntimeRoot)
+    Write-CommandResult $result
+    exit $result.ExitCode
+}
+
+if ($Action -eq 'sync-runtime') {
+    $sourceHead = git -C $PSScriptRoot rev-parse --verify HEAD
+    if ($LASTEXITCODE -ne 0) { throw 'Unable to identify the source checkout.' }
+    $sourceChanges = @(git -C $PSScriptRoot status --porcelain --untracked-files=normal -- agent_loop src/oneStopAgent src/ai_harness/manager/review_contract src/ai_harness/manager/runtime)
+    if ($LASTEXITCODE -ne 0) { throw 'Unable to inspect runtime source changes.' }
+    $sourceState = if ($sourceChanges.Count) { 'modified' } else { 'clean' }
+    $result = Invoke-WslCommand @($Node, '--experimental-strip-types', "$linuxSource/src/ai_harness/manager/sync-runtime.mjs", $linuxSource, $RuntimeRoot, $Unit, $sourceHead, $sourceState, $Config)
     Write-CommandResult $result
     exit $result.ExitCode
 }

@@ -15,8 +15,8 @@ Manager 是在明确授权范围内长期工作的第二 Owner，不是另一个
 
 ## 复用与部署
 
-- **通用核心。** 复用 `agent_loop` 独立 Host 及其 Manager、存储、调度、Worker 隔离、独立复核、报告和审计。根目录 `agent_loop/` 与同版本 `oneStopAgent` 网关工厂随 Wealth Farm Git 维护，部署和烟测均从[当前工作树同步](modules/7-接口/AI%20API与harness模块.md#源码与更新)。不依赖上游源码目录或私有归档，也不复制 One-stop 的 `.env` 或生产配置。
-- **项目适配。** Wealth Farm 只拥有固定配置、目标模板、启停入口、IDE 审阅适配和后续业务采集器。不移植 One-stop 完整 sidecars、站内账号、MongoDB、通知系统或站点前端。确定性研究只调用 [Python 公共编排入口](../.agent/docs/research/question_routing.md)，不另造策略、研究账本或计划日历。
+- **通用核心。** 复用 `agent_loop` 独立 Host 及其 Manager、存储、调度、Worker 隔离、独立复核、报告、审计和通用模型客户端。部署和烟测均从[当前工作树同步](modules/7-接口/AI%20API与harness模块.md#源码与更新)，不依赖上游源码目录或私有归档。
+- **项目适配。** Wealth Farm 拥有模型网关配置、目标模板、启停入口、IDE 审阅适配和业务采集器。网关地址、模型和凭据由本项目选择，不使用 One-stop 的配置。确定性研究只调用 [Python 公共编排入口](../.agent/docs/research/question_routing.md)，不另造策略、研究账本或计划日历。
 - **部署边界。** Windows 主机持续在线；Manager Host、Worker、交付 checkout 和状态放在 WSL2 的 Linux 文件系统。用上游 `doctor` 验证 Node、systemd、bubblewrap 和实际隔离，失败就停止，不降级成宿主裸执行。Windows 主机级计划任务独立保活 WSL，systemd 单独托管 Manager；VS Code 只控制、不持有会话。详见[Windows 主机保活](modules/7-接口/AI%20API与harness模块.md#windows-主机保活)。首版不要求 Manager 开机自启、整机重启恢复或完整 sidecars。
 - **状态与访问。** 正式实例的独立运行目录为 `manager-agent-runtime-formal`；在配置的 `dataDir/manager/` 中使用 `manager.sqlite` 保存报告、任务和审计，目标在 `objectives.md`。不入 Git，不放在 Windows checkout 的 `report/`，不与 Python 的 SQLite 合库。初始化见[首次准备](modules/7-接口/AI%20API与harness模块.md#首次准备不启动-manager)。密钥只由宿主提供，不进入 Worker、报告或日志；不挂载 Windows 主工作树、生产库或未公开个人资料给 Worker。
 
@@ -30,7 +30,8 @@ Manager 是在明确授权范围内长期工作的第二 Owner，不是另一个
 
 | 操作 | 行为 |
 | --- | --- |
-| `sync-runtime` | 从当前工作树刷新未运行的 WSL runtime；备份上一版，不改配置、凭据、服务定义及状态，不启动服务。 |
+| `upgrade-check` | 只读检查指定配置引用的持久文件是否位于整个部署目录之外。按结果 `issues` 处理，不触发迁移或启动。 |
+| `sync-runtime` | 从当前工作树刷新已停机的 WSL runtime；同步前检查所选配置和服务绑定的配置。上游 `agent_loop/` 整目录复制，项目入口与清单在目录外；备份上一版，不改配置、凭据、服务定义及状态，不启动服务。旧单元迁移见模块说明。 |
 | `start` / `stop` | `start` 先预检，再操作上游运行开关和 systemd unit；重复启动不产生第二实例。`stop` 先关闭运行开关，再有界等待 Worker 和宿主退出；退出未确认就报失败，不把开关关闭当成停机成功。默认不运行，不自动开始付费工作。 |
 | `status` | 合看 unit 和上游状态，区分已停、运行、启动失败或不可达，列出待审报告及其 ID。模型故障或数据过期不显示为一切正常。 |
 | `report <报告ID>` | 导出当前版本的 Markdown 到 `temp/manager-review/`，返回可在 IDE 打开的路径。报告是只读投影，不是新的存储；显示所审版本、决定项和关联提交，工作报告与正式投研产物分开。 |
@@ -87,7 +88,7 @@ Manager 是在明确授权范围内长期工作的第二 Owner，不是另一个
 - [x] 通过真实报告存储的离线导出、中文批注和回读 smoke。测试使用临时数据，不接正式 checkout。
 - [x] 关 IDE 实机验收：未持有 WSL 的对照实例在空闲后退出；同账号 Windows 独立任务持有 WSL 后，临时 Manager 的同一进程在 21:08:38 完成基线轮次，在关窗期间由一次性定时器于 21:13:19 唤醒并完成下一轮（北京时间）。本地模型应答与日志一致，临时服务和任务已清理。
 - [x] 负责人已配置独立于 Manager 的 `wsl keepalive` 主机任务；已核实任务和 `Ubuntu-24.04` 均在运行，开机触发已启用，未实测重启。
-- [x] 原样接入同版本 One-stop 模型网关；离线验证主轻模型、双鉴权、缺少密钥时的报错和特定错误重试。
+- [x] 使用 Wealth Farm 独立模型网关配置；离线验证显式地址、主轻模型、双鉴权、缺少配置时的报错和特定错误重试。
 - [x] 使用 `sync-env` 从本项目 `.env.local` 同步白名单网关变量到 WSL 专用环境文件；用合成值验证 systemd 读取及权限，不调用真实网关。
 - [x] 源码已导入根目录；从根目录同步的离线烟测通过，已刷新并核对 WSL 部署副本。旧归档只作备份，不再用于部署和烟测。
 - [x] 真实网关只报告试点的三类到期状态正确；试点已停机，`D1` 不要求审阅，历史记录不带入启用状态。

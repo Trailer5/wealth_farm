@@ -73,19 +73,23 @@ WSL 保活和 Manager 启停是两件事。本机曾观察到只有 systemd 服�
 
 ### 首次准备（不启动 Manager）
 
-1. 在项目根目录用 PowerShell 7.3+ 运行 `./manager.ps1 sync-runtime`。它从当前工作树把 CLI、源码、预置技能和网关适配复制到 WSL 的 `/opt/wealth-farm`，默认入口为 `/opt/wealth-farm/agent_loop/node/main.ts`。优先使用 Node 24 LTS；WSL 需已有 systemd、bubblewrap 和 [Host 依赖](../../../agent_loop/node/README.md#prerequisites)。
-2. 将 [配置模板](../../../src/ai_harness/manager/config.example.json)置于 WSL 的 `/etc/wealth-farm/manager-formal/manager.json`，保持 `manager.run: false`、`discovery: false` 和 `network: false`，先不配置交付仓库。把正式配置放在独立目录，避免与试点共用 `manager.env`。JSON 的 `model` 占位供独立宿主校验；选择 One-stop 网关后，不用在这里重复填写模型或凭据。首轮目标由负责人放在 `<dataDir>/manager/objectives.md`，只给明确的只读任务。
-3. 确认状态目录独立且无写入进程后，用 `/usr/local/bin/node --experimental-strip-types /opt/wealth-farm/agent_loop/node/main.ts manager migrate --config /etc/wealth-farm/manager-formal/manager.json` 初始化 `<dataDir>/manager/manager.sqlite`。新目录应导入零条；已有该库则不重跑。不复制历史试点数据。用同一配置的 `manager status` 核对停机状态；报告用 `manager report --report ID` 回读。数据库只用于 Manager 的报告、任务和审计，不同步到 Windows 研究归档。
-4. 获准准备运行时，由 Linux 管理员用同一个入口和配置执行 `manager unit`。在 `[Service]` 中加 `Environment=WEALTH_FARM_MODEL_SOURCE=one-stop`，核对生成的 `EnvironmentFile` 指向正式实例的凭据文件。审核后安装为 `/etc/systemd/system/wealth-farm-manager-formal.service`，执行 `systemctl daemon-reload`，不执行 `enable` 或 `start`。
+1. 在项目根目录用 PowerShell 7.3+ 运行 `./manager.ps1 sync-runtime`。它从当前工作树把 `agent_loop/` 和独立的 Wealth Farm 适配复制到 WSL 的 `/opt/wealth-farm`。项目入口是 `/opt/wealth-farm/src/ai_harness/manager/runtime/main.ts`；`-RuntimeRoot` 仍指向同级的 `/opt/wealth-farm/agent_loop`。优先使用 Node 24 LTS；WSL 需已有 systemd、bubblewrap 和 [Host 依赖](../../../agent_loop/node/README.md#prerequisites)。
+2. 将 [配置模板](../../../src/ai_harness/manager/config.example.json)置于 WSL 的 `/etc/wealth-farm/manager-formal/manager.json`，保持 `manager.run: false`、`discovery: false` 和 `network: false`，先不配置交付仓库。把正式配置放在独立目录，避免与试点共用 `manager.env`。启用模型前，将 JSON 的 `model.model` 占位替换为本项目选定的模型，或在本地网关配置中设置 `LLM_MODEL`；凭据不填入 JSON。首轮目标由负责人放在 `<dataDir>/manager/objectives.md`，只给明确的只读任务。
+3. 确认状态目录独立且无写入进程后，用 `/usr/local/bin/node --experimental-strip-types /opt/wealth-farm/src/ai_harness/manager/runtime/main.ts manager migrate --config /etc/wealth-farm/manager-formal/manager.json` 初始化 `<dataDir>/manager/manager.sqlite`。新目录应导入零条；已有该库则不重跑。不复制历史试点数据。用同一配置的 `manager status` 核对停机状态；报告用 `manager report --report ID` 回读。数据库只用于 Manager 的报告、任务和审计，不同步到 Windows 研究归档。
+4. 获准准备运行时，由 Linux 管理员用同一个入口和配置执行 `manager unit`。在 `[Service]` 中加 `Environment=WEALTH_FARM_MODEL_SOURCE=gateway`，核对生成的 `EnvironmentFile` 指向正式实例的凭据文件。审核后安装为 `/etc/systemd/system/wealth-farm-manager-formal.service`，执行 `systemctl daemon-reload`，不执行 `enable` 或 `start`。
 5. 从 Windows 运行 `manager.ps1 sync-env` 和 `manager.ps1 doctor` 时显式指定 `-Config /etc/wealth-farm/manager-formal/manager.json`；涉及服务启停或状态时加 `-Unit wealth-farm-manager-formal.service`。预检验证 WSL2、Linux 文件系统和 systemd + bubblewrap 隔离，不验证真实模型连通性或凭据。仅在获准且密钥就绪后 `start`，验证实际轮次、报告和 `stop`。不同 Node、发行版或路径先看 `help` 的覆盖参数。
 
 ### 源码与更新
 
-根目录 [agent_loop/](../../../agent_loop/package.json) 和 [One-stop 网关源码](../../../src/oneStopAgent/host.ts) 随 Wealth Farm 的 Git 一起维护，不依赖嵌套仓库、临时参考目录或本机归档。首次导入以 One-stop 提交 `b3c7918835402b3a447d51831cc9eab7efa5c351` 为基线，接线和仅报告限制直接维护在本仓源码，不再另打补丁。旧归档仅作来源备份。源码来自另一个项目，推送到公开远端前由负责人确认发布许可。
+**设计说明。** 根目录 [agent_loop/](../../../agent_loop/package.json) 是随本仓 Git 管理的只读上游快照。2026-12-02 从负责人提供的 0.2.0 目录整包替换，之后同步上游修正的两份测试；逐文件核对确认其余文件不变。该快照未附 `RELEASE.json`，不推造来源提交。以后从[上游目录发布流程](../../../agent_loop/README.md)取得整包，保留其 `RELEASE.json`，比较文件清单与摘要后整目录换入，不合并核心改动。根目录 [.gitattributes](../../../.gitattributes) 禁止为该目录自动转换换行。源码不依赖临时目录或嵌套仓库；对外发布仍需负责人确认许可。
 
-Git 更新不会自动替换 WSL 的运行副本。拉取或切换版本后，先对可信工作树运行下述烟测；若服务在运行，先执行 `./manager.ps1 stop`，传入下方示例中的匹配 `-Config` 和 `-Unit`。停机后运行 `./manager.ps1 sync-runtime` 更新运行时，再对同一目标执行 `doctor` 和 `status`。同步读取当前工作树（含未提交修改），不改变 Git，也不自动启动服务；不要与 `start` 并行执行。只有获得本轮授权才再启动。
+项目扩展集中在[宿主入口](../../../src/ai_harness/manager/runtime/main.ts)和[项目网关](../../../src/ai_harness/manager/runtime/gateway.ts)。宿主在标准 JSON 上单独校验日历配置，组合上游 Worker 工厂、`ManagerHost` 和模型策略，用 `ManagerStore` 子类为交付附加可信回放、为日历提供同库事务。普通状态、报告格式和沙箱仍复用上游。SQLite 不提供可注入的报告写事务，日历适配因此直接约束同一数据库中 `reports`、短词索引和 `calendar_deliveries` 的写入；升级须重放旧库测试，不用另一张库做双写。VS Code 使用外层入口，独立上游 CLI 不包含 Wealth Farm 策略，不能替代项目服务单元。
 
-同步在 Linux 文件系统暂存并加载 CLI 成功后才替换；运行中或目录不符合专用运行时布局时拒绝替换。默认目录的同步还拒绝任何活跃的 Wealth Farm Manager unit。同步写入部署文件 SHA-256、源 HEAD 和工作树是否含改动，供运行概览核对。配置、凭据、systemd unit、目标和报告状态均保留在运行目录之外。更新时输出 `Previous runtime` 路径，旧版保留在 `/opt/.wealth-farm-runtime-*/previous`。需要回滚时，先确认服务已停，由 Linux 管理员移开当前 `/opt/wealth-farm`，再将指定 `previous` 移回 `/opt/wealth-farm`。这只回滚源码，不回滚状态；涉及状态或配置格式变更的升级须单独备份并验证兼容性。验收完成后可由管理员清理不再需要的旧版。
+Git 更新不会自动替换 WSL 的运行副本。拉取或切换版本后，先对可信工作树运行下述烟测。对每个要保留的实例执行 `./manager.ps1 upgrade-check -Config <Linux配置路径>`；自定义部署加 `-RuntimeRoot <Linux路径>/agent_loop`。这是从新源码执行的只读预检，不要求已部署新入口。`ok: false` 时按 `issues` 将配置或状态移出 `deployment`，退出码为 `2`。预检能读取日历专用配置；它同时检查原路径和解析符号链接后的路径，涵盖状态、技能、指定的沙箱程序、交付仓库及其依赖源。只有随包且路径完全相符的 `agent_loop/skills` 可以置于替换范围内。它不是数据库、凭据或上游测试的兼容性证明。
+
+若从旧入口首次迁移，Linux 管理员须先停机并备份配置、unit、状态，用 `manager unit` 生成或核对外层 `ExecStart`，保留原来的环境和约束，再重载 unit 定义；历史试点不要改为可启动服务。共享同步会拒绝仍绑定旧裸入口的 unit。同一外层入口的常规更新用匹配 `-Config` 和 `-Unit` 的 `./manager.ps1 stop` 先停机。之后用同一目标执行 `sync-runtime`、`doctor` 和 `status`。同步读取当前工作树（含未提交修改），不改 Git，也不自动启动服务；不要与 `start` 并行。只有获得本轮授权才再启动。
+
+同步在 Linux 文件系统暂存并加载 CLI 成功后才替换；运行中或目录不符合专用运行时布局时拒绝替换。暂存前和替换前都检查所选配置及绑定到该部署的已发现服务配置；默认部署也检查已存在的试点、正式和日历配置，并拒绝任何活跃的 Wealth Farm Manager unit。自定义目录请显式指定 unit 和配置，额外的无服务配置需逐一预检。部署文件 SHA-256、源 HEAD 和工作树状态写入宿主目录，绝不写进 `agent_loop/`；部署哈希不等同于上游来源提交。配置、凭据、systemd unit、目标和报告状态均保留在运行目录之外。更新时输出 `Previous runtime` 路径，旧版保留在 `/opt/.wealth-farm-runtime-*/previous`。回滚时先停机，由 Linux 管理员移开当前 `/opt/wealth-farm`，再将指定 `previous` 移回并核对匹配的 unit 和客户端。这只回滚代码，不回滚状态；涉及状态或配置格式变更的升级须单独备份并验证兼容性。
 
 ### 开发交付与宿主复验
 
@@ -93,13 +97,13 @@ Git 更新不会自动替换 WSL 的运行副本。拉取或切换版本后，�
 2. 独立 Worker 从交付分支的新快照审阅；接受完成结果后，负责人在可信宿主复验同一提交。用 `manager --help` 中的 `record-replay --branch NAME --commit SHA --check TEXT --log HOST_FILE` 登记。它不运行候选代码、不解析日志判断是否通过；只接受宿主所属、不可由其他用户写入的日志，记录检查说明和日志摘要。只有负责人应在复验成功后调用。日志本体保留在受控位置，不传给 Worker。
 3. 报告交付、落地和旧 CLI 合入检查同一仓库、分支、提交及当前独立审阅运行；换提交或审阅重新开始须重新核对。IDE 审阅保存不唤醒、不合入；宿主在下一轮处理并注明实际结果。部署和复验不授权提交、推送、操作业务数据或启动服务。
 
-### One-stop 模型网关
+### Wealth Farm 模型网关
 
-Manager 和 Worker 在 `WEALTH_FARM_MODEL_SOURCE=one-stop` 下直接调用本仓原样导入的 `createGatewayModel`，沿用默认地址、Responses API、主模型和轻模型、推理档、超时、双鉴权和特定错误重试。未移植 One-stop 的 MongoDB、站点、通知、sidecars 或真实配置，也不改旧 Python Harness。`network: false` 关闭 Worker 命令出网，不阻止可信宿主访问模型网关。
+Manager 和 Worker 在 `WEALTH_FARM_MODEL_SOURCE=gateway` 下使用本项目的配置和上游通用模型客户端；不再加载 One-stop 的模块、默认地址或默认模型。旧单元的 `one-stop` 开关暂时指向相同的项目网关，不表示仍有外部依赖。新部署不复制旧模块。`network: false` 关闭 Worker 命令出网，不阻止可信宿主访问模型网关。
 
-One-stop 工厂只在选择该来源时加载，局部 ESM 声明随运行时一起同步。仅提取 `agent_loop/` 仍可用独立 CLI 和通用模型配置；One-stop 网关与 `manager owner-review` 是完整项目部署的可选能力，不属于独立包。
+地址必填 `llm_gateway_base_url`（优先）或 `LLM_BASE_URL`，不允许在 URL 中夹带凭据、查询参数或片段。Bearer 密钥取 `llm_gateway_api_key`（优先）或 `LLM_API_KEY`；`LLM_SUBSCRIPTION_KEY` 未设时复用 Bearer 密钥。`LLM_API` 默认为 `responses`，也可选 `chat`。主模型取 `LLM_MODEL` 或宿主 JSON 的 `model.model`；轻模型按 `LLM_LIGHT_MODEL`、JSON 的 `lightModel.model`、主模型的顺序选择。没有显式主模型时，不以模板占位值发请求。推理档可用 `LLM_REASONING_EFFORT` 和 `LLM_LIGHT_REASONING_EFFORT` 设置，`off` 表示不发送；未覆盖时沿用宿主模型配置或项目默认 `xhigh` / `low`。网关保留 600 秒默认超时，双鉴权和对 `400 Missing required header` 的特定重试。
 
-凭据来源是 Git 忽略的项目根目录 `.env.local`。`manager.ps1 sync-env` 只同步 One-stop 网关变量到 WSL 的 `/etc/wealth-farm/manager.env`，原子替换文件，权限为 root 专用 `0600`。必填 `llm_gateway_api_key` 或 `LLM_API_KEY`（前者优先）；网关订阅密钥不同时才设 `LLM_SUBSCRIPTION_KEY`。可选覆盖项为 `LLM_BASE_URL`、`LLM_API`、`LLM_MODEL`、`LLM_LIGHT_MODEL`、`LLM_REASONING_EFFORT` 和 `LLM_LIGHT_REASONING_EFFORT`。不复制整份 dotenv，不打印凭据，也不回退到其他模型。可用 `-EnvFile` 指定其他本地源；使用自定义 `-Config` 时，systemd 的 `EnvironmentFile` 要指向该配置目录下的 `manager.env`。
+凭据来源是 Git 忽略的项目根目录 `.env.local`。`manager.ps1 sync-env` 只同步白名单内的项目网关变量，原子替换 `-Config` 同目录下的 `manager.env`，权限为 root 专用 `0600`。地址或密钥缺失时拒绝替换。可用 `-EnvFile` 指定其他本地源；systemd 的 `EnvironmentFile` 要指向该配置目录。旧部署在启用新宿主前需重新同步显式地址并核对所选模型。未选择项目网关时，宿主仍采用上游的通用 JSON 模型配置；独立 `agent_loop/` 不受影响。
 
 轮换时更新 `.env.local` 后重跑 `sync-env`。同步不启动或重载服务；正在运行的 Manager 需要正常停机再启动，才会读取新凭据。运行期间 systemd 不依赖 Windows 工作区或 VS Code。
 
@@ -151,11 +155,15 @@ Windows CLI 默认仍指向历史试点，正式实例按示例显式指定目�
 
 ### 离线验收
 
-从根目录运行 `./src/tests/ai_harness/smoke_tests/smoke_manager.ps1 -WithDoctor -WithSystemd`，通过 `sync-runtime` 部署当前源码到临时 WSL 目录。用假凭据和模拟响应检查双鉴权、主轻模型选择与重试，再验证报告回写、沙箱预检、临时 systemd 启停及运行中拒绝更新。不访问真实模型、生产库和交付仓库，也不会读取真实凭据、替换或停止已部署的 Manager。
+从根目录运行 `./src/tests/ai_harness/smoke_tests/smoke_manager.ps1 -WithDoctor -WithSystemd`，通过 `sync-runtime` 部署当前源码到临时 WSL 目录。用假凭据和模拟响应检查双鉴权、主轻模型选择与重试，再验证报告回写、沙箱预检、临时 systemd 启停、运行中拒绝更新，以及停机时状态路径在替换范围内仍拒绝更新。不访问真实模型、生产库和交付仓库，也不会读取真实凭据、替换或停止已部署的 Manager。
 
 仅验收审阅传输可用 `./src/tests/ai_harness/smoke_tests/smoke_manager.ps1 -WithOwnerReview`，不启停服务。桌面图标、信任和多根边界的人工步骤见扩展计划。
 
 加入 `-WithCalendar -CalendarPython <项目的 Windows Python>` 可手动验收从临时 Windows 日历到隔离 Manager SQLite、同键去重和本地节点定位。仅额外指定 `-WithCalendarScheduler` 时使用临时 Windows 单次计划任务；不调用网关。真实 CLI 定向测试另外验证进程中断、同键竞争及报告无法核验时拒绝重发。
+
+升级前在 WSL 运行 `node --experimental-strip-types --test src/tests/ai_harness/unit_tests/manager-runtime.test.mts`。把 `WEALTH_FARM_PREVIOUS_AGENT_LOOP` 指向可信的旧 Wealth Farm 版本目录可运行旧库到新版及回退读取的测试。该测试只用临时库、临时 Git 仓和本地 socket，验证审阅无唤醒、回放失效拒绝合入及日历同事务回滚，不替代生产副本的升级验证。
+
+2026-12-02：项目端到端验收（含临时 Windows 计划任务、systemd、审阅、日历和升级预检）通过，旧库夹具双向回读通过。原始 0.2.0 快照的上游测试曾为 220/225。负责人同步两份上游测试修订后，旧修订替换用例等待审阅轮次而非只等待 `idle()`；四项并发用例的夹具仅放行模块解析器对当前白名单源码的 `realpathSync`。本仓更新版在独立 WSL Linux 文件系统以 root 和 Node 24.22.3 复验，类型检查及全量 225/225 通过；上游工作区报告的 231/231 不作为本仓计数。五项测试不再阻塞；运行代码未变，发布来源和正式切换授权仍须单独确认。
 
 已用临时 Windows 保活任务和本地测试模型验证：关闭 VS Code 和相关终端后，同一 Manager 进程仍能被定时器唤醒并完成下一轮。此项是带模型的 Manager Host 验收，不是自动日历归档；不把重开 IDE 后再唤醒的轮次算作通过。
 

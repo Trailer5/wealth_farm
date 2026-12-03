@@ -1,6 +1,20 @@
+export { createProcessLauncher, handleCreateRun, handleListRuns, handleCancelRun, type CreateRunOptions, type RunnerCommand, type RunnerLine, type RunnerLauncher } from "./host/runService.ts";
+export * from "./host/conversations/store.ts";
+export { handleListConversations, handleGetConversation, handleDeleteConversation } from "./host/conversations/http.ts";
+export { createSQLiteConversationStore, type WorkerConversation } from "./host/conversations/sqlite.ts";
+export { resolveHistoryLimits, type HistoryLimits } from "./host/conversations/store.ts";
+export { executeHostedRun, type ExecuteHostedRunOptions, type HostedRunnerLine, type PreparedHostedRun, type RunnerErrorLine, type RunTrace } from "./host/execute.ts";
+export { createAgentBackend, type AgentBackendOptions } from "./host/backend.ts";
+export { createChatRunner, type ChatRunnerOptions } from "./host/chat.ts";
+export { createAgentHttpHandler, type AgentHttpAccess, type AgentHttpOptions } from "./host/http.ts";
+export { conversationMessages, parseAgentRunBody, RequestValidationError, type ParsedAgentRun } from "./host/request.ts";
+export { openRunTraceLog, runTerminalTrace, type RunTraceLog, type RunTraceOrigin } from "./host/trace.ts";
+export { runProcessEntry } from "./host/process.ts";
+export { startDeveloperWorker, startWorkspaceWorker, type DeveloperWorkerOptions, type WorkerInputs, type WorkspaceWorkerOptions } from "./host/workers.ts";
+export { developerArtifacts } from "./repo/branches.ts";
 export type { JsonObject, JsonPrimitive, JsonValue, Message, ToolCall, Usage } from "./core/types.ts";
-export { UsageObserver, type UsageMetrics, type UsageObservation, type UsageObservationOptions } from "./observability/usage.ts";
-export { readUsageObservations, type ReadUsageOptions } from "./observability/traces.ts";
+export { summarizeInputCache, UsageObserver, type InputCacheSummary, type UsageMetrics, type UsageObservation, type UsageObservationOptions } from "./observability/usage.ts";
+export { failedRunsSource, readUsageObservations, type ReadUsageOptions } from "./observability/traces.ts";
 export {
   DEFAULT_RUN_LIMITS,
   runAgent,
@@ -31,7 +45,9 @@ export {
 } from "./agents/workers.ts";
 export { composeInstructions, NETWORK_RULES, OUTPUT_BASICS, renderSection, TOOL_OUTPUT_IS_DATA, type AgentIdentity, type InstructionSection } from "./agents/identity.ts";
 export {
+  assertContextBudget,
   compactMessages,
+  DEFAULT_CONTEXT_BUDGET,
   messageChars,
   OMITTED_TOOL_OUTPUT,
   type CompactionResult,
@@ -52,7 +68,7 @@ export {
   type PermissionRequest,
   type ToolPolicy,
 } from "./policy/policy.ts";
-export { ModelResponseError, type FinishReason, type ModelAdapter, type ModelObserver, type ModelRequest, type ModelResponse, type ModelStreamDiagnostics, type ToolSpec } from "./providers/model.ts";
+export { ModelResponseError, type FinishReason, type ModelAdapter, type ModelObserver, type ModelRequest, type ModelRequestDiagnostics, type ModelResponse, type ToolSpec } from "./providers/model.ts";
 export { ChatCompletionStream, ModelHttpError, OpenAICompatibleModel, parseChatCompletion, type OpenAICompatibleOptions } from "./providers/openai-compatible.ts";
 export { OpenAIResponsesModel, parseResponse, type OpenAIResponsesOptions } from "./providers/openai-responses.ts";
 export {
@@ -91,7 +107,7 @@ export { createDelegateTool, DELEGATE_TOOL_NAME, type DelegateToolOptions } from
 export { BoundedOutput, type CommandExecutor, type CommandRequest, type CommandResult } from "./executors/executor.ts";
 export { isOrphanName, isProcessAlive, ownedName, ownerPidFromName } from "./core/ownership.ts";
 export { DOCKER_SANDBOX_PREFIX, DockerExecutor, type DockerExecutorOptions } from "./executors/docker.ts";
-export { BWRAP_SANDBOX_PREFIX, BubblewrapExecutor, type BubblewrapExecutorOptions, type ReadOnlyBind } from "./executors/bubblewrap.ts";
+export { BWRAP_SANDBOX_PREFIX, DEFAULT_SANDBOX_USER, BubblewrapExecutor, type BubblewrapExecutorOptions, type ReadOnlyBind } from "./executors/bubblewrap.ts";
 export {
   RunRegistry,
   RunRequestError,
@@ -169,12 +185,15 @@ export {
   NOTIFICATION_TOOL_NAMES,
   LANDING_TOOL_NAMES,
   openCycleTrace,
+  type ManagerDevelopmentPolicy,
   type ManagerEnvironment,
   type ManagerToolContext,
   type ModelCycleOptions,
 } from "./manager/agent.ts";
 export { callHostApi, serveHostApi, type HostApiTarget } from "./manager/api.ts";
 export { ACTIVE_TASK_STATUSES, saveOwnerReview, type DecisionMerge, type ReviewOutcome } from "./manager/review.ts";
+export { handleManagerOverview, handleManagerStatistics, handleGetReport, handleSaveReview, handleSaveReviewRequest, handleGetTask, handleManagerControl, type OverviewOptions, type ManagerOverviewOptions } from "./manager/http.ts";
+export { handleManagerCode, type ManagerCodeOptions } from "./manager/code.ts";
 export { AGENT_BRANCH_PREFIX, BASE_REF_PATTERN, gitSucceeds, HOST_GIT_ARGS, hostGit, isValidBaseRef, resolveBaseCommit, type HostGitOptions } from "./repo/git.ts";
 export { readRepositoryChanges, type RepositoryChange, type RepositoryChanges } from "./repo/inspect.ts";
 export {
@@ -189,6 +208,7 @@ export {
   MAX_SERIES_COMMITS,
   prepareDeveloperRepo,
   prepareDeveloperWorkspace,
+  resolveDeveloperSession,
   REPO_DIRECTORY,
   selectSnapshotFiles,
   type ChangeSet,

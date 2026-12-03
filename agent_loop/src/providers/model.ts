@@ -14,9 +14,18 @@ export type ModelRequest = {
   readonly tools: readonly ToolSpec[];
 };
 
+export type ModelRequestDiagnostics = {
+  readonly instructionsPlacement: "none" | "top_level" | "input";
+  readonly instructionsHash: string;
+  readonly toolsHash: string;
+  readonly toolCount: number;
+  readonly reasoningEffort?: string;
+};
+
 export type ModelObserver = {
   // Streaming adapters report assistant text as it arrives; the complete response is still returned at the end.
   readonly onTextDelta?: (text: string) => void;
+  readonly onRequestDiagnostics?: (diagnostics: ModelRequestDiagnostics) => void;
 };
 
 export type ModelResponse = {
@@ -36,11 +45,11 @@ export type ModelAdapter = {
 
 export type ModelStreamDiagnostics = {
   readonly httpStatus: number;
-  readonly end: "eof" | "done" | "terminal" | "stream_error" | "invalid_event" | "read_error";
-  readonly events: number;
   readonly requestIds?: Readonly<Record<string, string>>;
   readonly responseId?: string;
   readonly lastEvent?: string;
+  readonly events: number;
+  readonly end: "eof" | "done" | "terminal" | "stream_error" | "invalid_event" | "read_error";
 };
 
 export class ModelResponseError extends Error {

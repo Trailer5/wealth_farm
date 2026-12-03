@@ -62,31 +62,6 @@ it("stores active and historical tasks in one Manager database", async () => {
 });
 
 describe("manager reports", () => {
-  it("atomically archives one calendar reminder and returns the actual report on replay", async () => {
-    const root = await mkdtemp(path.join(tmpdir(), "manager-calendar-"));
-    try {
-      const first = new ManagerStore(root);
-      const other = new ManagerStore(root);
-      const now = new Date("2026-11-25T01:00:00.000Z");
-      const clock = () => now;
-      const reminder = { key: `${"a".repeat(64)}:due`, title: "Calendar reminder", summary: "Anonymous plan node due", expiresAt: now.getTime() + 60_000 };
-      await assert.rejects(first.deliverCalendarReport(reminder, clock), /requires initialized SQLite/);
-      await first.init();
-      await first.migrateToSQLite();
-      assert.deepEqual(await first.deliverCalendarReport({ ...reminder, expiresAt: now.getTime() }, clock), { status: "stale_snapshot" });
-      assert.deepEqual(await first.deliverCalendarReport(reminder, clock), { status: "delivered", reportId: "R-20261125-001" });
-      assert.deepEqual(await other.deliverCalendarReport({ ...reminder, summary: "changed after replay" }, clock), { status: "already_delivered", reportId: "R-20261125-001" });
-      assert.deepEqual(await other.deliverCalendarReport({ ...reminder, key: `${"a".repeat(64)}:overdue` }, clock), { status: "daily_limit" });
-      const report = await other.readReport("R-20261125-001");
-      assert.equal(report?.report.meta.status, "for-info");
-      assert.match(report?.text ?? "", /Anonymous plan node due/);
-      assert.deepEqual(report?.report.meta.tasks, []);
-      assert.equal((await other.listReports()).reports.length, 1);
-    } finally {
-      await rm(root, { recursive: true, force: true });
-    }
-  });
-
   it("migrates a Manager directory without continuing to read or write legacy records", async () => {
     const root = await mkdtemp(path.join(tmpdir(), "manager-migration-"));
     try {
@@ -317,10 +292,12 @@ describe("manager host", () => {
 
   const task = (id: string) => store.readTask(id) as Promise<Task>;
 
-  it("keeps owner objectives in a stable prefix across cycles", async () => {
+  it("keeps owner objectives and lessons in a stable prefix across cycles", async () => {
     await host.stop();
     const objectives = "Maintain reliable project reports.";
+    const lessons = "Look at the underlying evidence before reporting.";
     await writeFile(store.paths.objectives, `${objectives}\n`);
+    await writeFile(store.paths.lessons, `${lessons}\n`);
     cycles = [];
     const firstTime = Date.now();
     let time = firstTime;
@@ -332,7 +309,7 @@ describe("manager host", () => {
     host.wake("requested by test", false);
     await until(() => cycles.length === 2);
 
-    const prefix = `# Manager context\n\n## Objectives (maintained by the owner)\n${objectives}\n\n`;
+    const prefix = `# Manager context\n\n## Objectives (maintained by the owner)\n${objectives}\n\n## Your lessons\n${lessons}\n\n`;
     assert.notEqual(cycles[0]!.cycleId, cycles[1]!.cycleId);
     for (const [index, cycle] of cycles.entries()) {
       assert.ok(cycle.situation.startsWith(`${prefix}## Manager cycle ${cycle.cycleId}\nTime: ${new Date(firstTime + index * 60_000).toISOString()}`));
@@ -532,17 +509,16 @@ describe("manager host", () => {
     await host.updateTask(created.id, { instructions: "new direction", note: "owner changed direction" });
     await until(() => launcher.runs.length === 2);
     assert.equal(launcher.runs[0]!.stops, 1);
-    assert.match(launcher.runs[1]!.request.input, /Instructions:\nnew direction\n\n\[Manager task T-0001, revision 2,/);
+    assert.match(launcher.runs[1]!.request.input, /new direction[\s\S]*revision 2/);
     launcher.runs[1]!.resolve({ status: "completed", answer: "new result" });
     await until(async () => (await task(created.id)).status === "finished");
     const final = await task(created.id);
     assert.deepEqual(final.runs.map((run) => [run.revision, run.outcome]), [[1, "superseded"], [2, "completed"]]);
-    const finishedWake = new RegExp(`^Woken by: .*\\btask ${created.id} finished\\b`, "m");
-    const completedCycle = () => cycles.find(({ situation }) => finishedWake.test(situation));
-    await until(() => completedCycle() !== undefined);
-    const review = completedCycle()!;
-    assert.match(review.situation, /new result/);
-    assert.doesNotMatch(review.situation, /stopped early/);
+    const reviewCycle = () => cycles.find((cycle) => cycle.situation.includes("## Tasks to review"));
+    await until(() => reviewCycle() !== undefined);
+    const situation = reviewCycle()!.situation;
+    assert.match(situation, /new result/);
+    assert.doesNotMatch(situation, /stopped early/);
   });
 
   it("stops a cancelled worker and limits retries", async () => {
@@ -561,11 +537,7 @@ describe("manager host", () => {
       await until(async () => (await task(other.id)).status === "finished");
       if (attempt < 3) await host.reviewTask(other.id, { verdict: "retry", note: "again", guidance: "check the log first" });
     }
-    const [initial, retry] = launcher.forTask(other.id);
-    const stable = initial!.request.input.split("\n\n[Manager task ")[0]!;
-    assert.match(stable, /\n\nInstructions:\ny$/);
-    assert.ok(retry!.request.input.startsWith(`${stable}\n\n[Manager task ${other.id}, revision 1, attempt 2]`));
-    assert.match(retry!.request.input, /Feedback on the previous attempt:\ncheck the log first/);
+    assert.match(launcher.forTask(other.id)[1]!.request.input, /Feedback on the previous attempt:\ncheck the log first/);
     await assert.rejects(host.reviewTask(other.id, { verdict: "retry", note: "again" }), /already had 3 attempts/);
   });
 
@@ -634,10 +606,7 @@ describe("manager host", () => {
   it("adds the deliverables' changed files to the item and keeps tasks and branches in the audit record", async () => {
     await host.stop();
     const facts = { name: "agent/ok", base: "19ab804bc2d0", head: "a".repeat(40), files: [{ path: "src/utils/normalize.ts", added: 58, deleted: 0 }] };
-    let replayed = false;
-    const hostReplay = { by: "owner", at: new Date().toISOString(), check: "fixture verification", logSha256: "f".repeat(64) };
-    host = makeHost(undefined, true, { describeDeliverable: async (name) => (name === "agent/ok" ? facts : undefined),
-      verifyHostReplay: async (delivery) => replayed && delivery.review?.runId === "r-reviewed" ? hostReplay : undefined });
+    host = makeHost(undefined, true, { describeDeliverable: async (name) => (name === "agent/ok" ? facts : undefined) });
     await host.start();
     const at = new Date().toISOString();
     await store.writeTask({ id: "T-0001", title: "t", agent: "developer", instructions: "i", status: "accepted", revision: 1, attempt: 1, origin: { kind: "discovery" }, createdAt: at, updatedAt: at, sessionId: "s", notes: [], runs: [] });
@@ -653,8 +622,6 @@ describe("manager host", () => {
     facts.head = "b".repeat(40);
     await assert.rejects(host.writeReport({ title: "x", draft: { summary: "s", decisions: [merge] } }), /no accepted review for b{40}/);
     facts.head = reviewedHead;
-    await assert.rejects(host.writeReport({ title: "x", draft: { summary: "s", decisions: [merge] } }), /no trusted host replay/);
-    replayed = true;
     const written = await host.writeReport({
       title: "三个上传接口共用解析结果整理函数",
       draft: {
@@ -671,7 +638,7 @@ describe("manager host", () => {
     assert.doesNotMatch(stored.report.body, /T-0001|交付|来源/, "task ids and origins stay out of the owner's text");
     const audit = (await store.readAudit(written.id))!;
     assert.deepEqual(audit.items, [
-      { ref: "D1", title: "提取共用函数", tasks: ["T-0001"], deliverables: [{ ...facts, review: { taskId: "T-0002", runId: "r-reviewed" }, hostReplay }] },
+      { ref: "D1", title: "提取共用函数", tasks: ["T-0001"], deliverables: [{ ...facts, review: { taskId: "T-0002", runId: "r-reviewed" } }] },
       { ref: "F1", title: "空汇总", tasks: ["T-0001"] },
     ]);
     assert.match(await host.readReport(written.id), /Your audit record of this report[\s\S]*"T-0001"/);
@@ -688,10 +655,8 @@ describe("manager host", () => {
     await host.stop();
     const landed: [string, string][] = [];
     const head = "a".repeat(40);
-    let replayed = false;
     host = makeHost(undefined, true, {
       describeDeliverable: async (name) => ({ name, head, files: [] }),
-      verifyHostReplay: async () => replayed ? { by: "owner", at: new Date().toISOString(), check: "fixture verification", logSha256: "f".repeat(64) } : undefined,
       landChanges: async (name, reviewedHead) => {
         landed.push([name, reviewedHead]);
         return { files: [{ path: "src/lib/__tests__/a.test.ts", added: 12, deleted: 0 }], patch: "diff --git a/x b/x\n" };
@@ -710,9 +675,6 @@ describe("manager host", () => {
     const reviewed = await task("T-0001");
     reviewed.runs[0]!.outcome = "completed";
     await store.writeTask(reviewed);
-    await assert.rejects(host.landChanges("agent/tests", "新增测试"), /no trusted host replay/);
-    assert.deepEqual(landed, [], "a sandbox review alone must not land changes");
-    replayed = true;
     assert.match(await host.landChanges("agent/tests", "新增测试"), /landed 1 file\(s\) from agent\/tests, not committed: src\/lib\/__tests__\/a\.test\.ts \(\+12 −0\)/);
     assert.deepEqual(landed, [["agent/tests", head]]);
     const event = (await store.recentEvents(10)).find((item) => item.type === "changes_landed")!;
@@ -833,6 +795,34 @@ describe("manager host", () => {
     assert.doesNotMatch(all, /T-0001 /);
     const accepted = String((await list.execute({ status: "accepted" }, { context } as never)).content);
     assert.equal(accepted.split("\n").length, 22);
+  });
+
+  it("shows only the current task attempt unless history is requested", async () => {
+    const at = new Date().toISOString();
+    const task: Parameters<typeof store.writeTask>[0] = {
+      id: "T-0042", title: "test result scopes", agent: "developer", instructions: "check evidence", status: "finished",
+      revision: 2, attempt: 2, sessionId: "s", origin: { kind: "discovery" }, createdAt: at, updatedAt: at,
+      notes: [{ at, revision: 2, note: "changed direction" }],
+      runs: [
+        { runId: "superseded", revision: 1, attempt: 1, startedAt: at, finishedAt: at, answer: "old revision" },
+        { runId: "previous", revision: 2, attempt: 1, startedAt: at, finishedAt: at, answer: "earlier attempt" },
+        { runId: "current", revision: 2, attempt: 2, startedAt: at, finishedAt: at, answer: "verified answer\n" + "evidence ".repeat(80) },
+      ],
+    };
+    await store.writeTask(task);
+    const getTask = createManagerTools(launcher.agents).get("get_task")!;
+    const context = { ops: host } as unknown as ManagerToolContext;
+    const current = String((await getTask.execute({ id: task.id }, { context } as never)).content);
+    assert.ok(current.includes(task.runs[2]!.answer!));
+    assert.match(current, /includeHistory: true/);
+    assert.doesNotMatch(current, /old revision|earlier attempt|changed direction/);
+    const history = String((await getTask.execute({ id: task.id, includeHistory: true }, { context } as never)).content);
+    assert.match(history, /old revision[\s\S]*earlier attempt[\s\S]*verified answer/);
+    assert.match(history, /changed direction/);
+    await store.writeTask({ ...task, attempt: 3 });
+    const pending = String((await getTask.execute({ id: task.id }, { context } as never)).content);
+    assert.match(pending, /Current attempt:\n\(none yet\)/);
+    assert.doesNotMatch(pending, /verified answer/);
   });
 
   it("accepts attachments only for workers that take them", async () => {

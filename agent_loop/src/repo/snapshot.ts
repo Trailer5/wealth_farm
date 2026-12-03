@@ -5,7 +5,7 @@ import path from "node:path";
 import { BubblewrapExecutor, type BubblewrapExecutorOptions, type ReadOnlyBind } from "../executors/bubblewrap.ts";
 import type { CommandExecutor } from "../executors/executor.ts";
 import type { SandboxEgress } from "../network/sandbox-network.ts";
-import type { FileOwner, ManagedWorkspace, Workspace, WorkspaceManager } from "../workspace/workspace.ts";
+import type { FileOwner, ManagedWorkspace, PersistentWorkspace, Workspace, WorkspaceManager } from "../workspace/workspace.ts";
 import { HOST_GIT_ARGS, resolveBaseCommit, hostGit } from "./git.ts";
 
 // A developer workspace holds repo/: a copy of one commit of a git repository, with its own baseline commit.
@@ -225,6 +225,27 @@ export async function prepareDeveloperWorkspace(
   }
 }
 
+export async function resolveDeveloperSession(
+  workspace: Workspace,
+  options: Parameters<typeof prepareDeveloperRepo>[1] & {
+    readonly persistent?: PersistentWorkspace;
+    baseMismatch?(previous: string | undefined, requested: string): Error;
+  },
+): Promise<{ repo: DeveloperRepo; inputCommit?: string }> {
+  const existing = options.persistent?.created ? undefined : options.persistent?.data.developer as DeveloperRepo | undefined;
+  if (existing) {
+    if (options.baseRef !== undefined && existing.baseRef !== options.baseRef) {
+      throw options.baseMismatch?.(existing.baseRef, options.baseRef) ?? new TypeError(
+        `this session's workspace started from ${existing.baseRef ?? "HEAD"}, not ${options.baseRef}; use a new session for another base`,
+      );
+    }
+    return { repo: existing };
+  }
+  const repo = await prepareDeveloperRepo(workspace, options);
+  await options.persistent?.setData({ developer: repo });
+  return { repo, inputCommit: repo.baseCommit };
+}
+
 export type PatchResult = { readonly stat: string; readonly patch: string; readonly truncated: boolean };
 
 export type ChangeSet = PatchResult & {
@@ -261,12 +282,14 @@ export async function collectChanges(
   signal: AbortSignal,
   identity: GitIdentity = DEFAULT_AGENT_IDENTITY,
 ): Promise<ChangeSet> {
+  signal.throwIfAborted();
   const git = sandboxGit(identity);
   const diff = await executor.run(
     workspace.workspace,
     { argv: ["sh", "-c", changesScript(workspace.baselineCommit, git)], cwd: workspace.workspace.root, timeoutMs: 60_000, maxOutputBytes: MAX_PATCH_BYTES },
     signal,
   );
+  signal.throwIfAborted();
   if (diff.exitCode !== 0 && !diff.outputTruncated) throw new Error(`git diff failed: ${diff.stderr.slice(0, 500)}`);
   const [stat = "", patch = ""] = diff.stdout.split("\n=====PATCH=====\n");
   const result = { stat: stat.trim(), patch, truncated: diff.outputTruncated };
@@ -277,6 +300,7 @@ export async function collectChanges(
     { argv: ["sh", "-c", seriesScript(workspace.baselineCommit, git)], cwd: workspace.workspace.root, timeoutMs: 60_000, maxOutputBytes: MAX_SERIES_BYTES },
     signal,
   );
+  signal.throwIfAborted();
   const [count = "", series = ""] = exported.stdout.split("=====SERIES=====\n");
   const commits = Number(count.trim());
   if (exported.exitCode !== 0 || !Number.isInteger(commits)) return { ...result, commits: 0, seriesSkipped: `could not export commits: ${exported.stderr.trim().slice(0, 300)}` };

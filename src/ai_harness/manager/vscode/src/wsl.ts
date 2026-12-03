@@ -25,8 +25,9 @@ export async function requestWsl<Op extends ReviewRequest["op"]>(target: Target,
   if (input.length > REQUEST_BYTES) return reviewFailure("invalid_request", "本次审阅内容超过提交上限。");
   return new Promise((resolve) => {
     const executable = path.win32.join(process.env.SystemRoot!, "System32", "wsl.exe");
+    const entry = path.posix.join(path.posix.dirname(target.runtimeRoot), "src/ai_harness/manager/runtime/main.ts");
     const subprocess = spawn(executable, ["--distribution", "Ubuntu-24.04", "--user", "root", "--cd", "/", "--exec",
-      "/usr/local/bin/node", "--experimental-strip-types", "--disable-warning=ExperimentalWarning", `${target.runtimeRoot}/node/main.ts`,
+      "/usr/local/bin/node", "--experimental-strip-types", "--disable-warning=ExperimentalWarning", entry,
       "manager", "owner-review", "--config", target.config], { shell: false, windowsHide: true, stdio: ["pipe", "pipe", "ignore"], signal });
     const chunks: Buffer[] = [];
     let bytes = 0;

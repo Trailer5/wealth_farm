@@ -1,9 +1,10 @@
-import { readFile } from "node:fs/promises";
+import { lstat, readFile, realpath } from "node:fs/promises";
 import path from "node:path";
-import { validateHealthSource, validateTunables, type HealthSource, type ManagerSettings, type ProjectProfile, type RepoDependency } from "../src/index.ts";
+import { fileURLToPath } from "node:url";
+import { assertContextBudget, DEFAULT_SANDBOX_USER, validateHealthSource, validateTunables, type BubblewrapExecutorOptions, type ContextBudget, type EgressProxyOptions, type HealthSource, type HistoryLimits, type ManagerDevelopmentPolicy, type ManagerSettings, type ProjectProfile, type RepoDependency, type RepoSnapshotOptions, type RunLimits } from "../src/index.ts";
 
 // The git repository developer workers copy, and where their result branches go.
-export type RepositoryConfig = {
+export type RepositoryConfig = Pick<RepoSnapshotOptions, "identity" | "maxFileBytes" | "maxTotalBytes"> & {
   readonly path: string;
   readonly project?: ProjectProfile;
   // Extra paths kept out of the copy, as regular expressions on repository-relative paths.
@@ -19,8 +20,9 @@ export type ManagerConfig = ManagerSettings & {
   readonly workerMaxTurns: number;
   readonly workerMaxToolCalls: number;
   readonly workerMaxMinutes: number;
+  readonly cycleLimits?: Partial<RunLimits>;
+  readonly developmentPolicy?: ManagerDevelopmentPolicy;
   readonly stopGraceSec: number;
-  readonly calendarReports?: boolean;
   // Repository directories where reviewed test-only changes may land in the working copy.
   readonly landTests: readonly string[];
   // Facts about this deployment for the manager's instructions, one per line.
@@ -28,19 +30,37 @@ export type ManagerConfig = ManagerSettings & {
   readonly monitors: readonly HttpMonitorConfig[];
 };
 
+export type ModelConfig = {
+  readonly api: "responses" | "chat";
+  readonly baseUrl: string;
+  readonly model: string;
+  readonly apiKeyEnv?: string;
+  readonly headersEnv: Readonly<Record<string, string>>;
+  readonly reasoningEffort?: string;
+  readonly requestTimeoutMs?: number;
+  readonly maxRetries?: number;
+  readonly maxOutputTokens?: number;
+};
+
+const SANDBOX_BINARIES = { bwrapBinary: "/usr/bin/bwrap", systemdRunBinary: "/usr/bin/systemd-run", systemctlBinary: "/usr/bin/systemctl" };
+const SANDBOX_BINARY_FIELDS = Object.keys(SANDBOX_BINARIES) as (keyof typeof SANDBOX_BINARIES)[];
+const SANDBOX_RESOURCES = ["memoryMb", "tasksMax", "cpuQuotaPercent", "tmpfsMb", "maxFileMb"] as const;
+type SandboxConfig = Pick<BubblewrapExecutorOptions, keyof typeof SANDBOX_BINARIES | (typeof SANDBOX_RESOURCES)[number]> & { readonly user: typeof DEFAULT_SANDBOX_USER };
+type EgressConfig = Pick<EgressProxyOptions, "denyCidrs" | "connectTimeoutMs" | "idleTimeoutMs">;
+
 export type HostConfig = {
-  readonly model: {
-    readonly api: "responses" | "chat";
-    readonly baseUrl: string;
-    readonly model: string;
-    readonly apiKeyEnv?: string;
-    readonly headersEnv: Readonly<Record<string, string>>;
-    readonly reasoningEffort?: string;
-  };
+  readonly model: ModelConfig;
+  readonly lightModel?: ModelConfig;
   readonly dataDir: string;
   readonly skills: readonly string[];
   readonly network: boolean;
+  readonly sandbox?: SandboxConfig;
+  readonly egress?: EgressConfig;
   readonly instructions: string;
+  readonly contextBudget?: ContextBudget | null;
+  readonly historyLimits?: Partial<HistoryLimits>;
+  readonly maxStoredAnswerChars?: number;
+  readonly maxConversationMessages?: number;
   readonly repository?: RepositoryConfig;
   readonly manager?: ManagerConfig;
 };
@@ -52,6 +72,17 @@ function record(value: unknown, label: string): Record<string, unknown> {
 
 function keys(value: Record<string, unknown>, allowed: readonly string[], label: string): void {
   if (Object.keys(value).some((key) => !allowed.includes(key))) throw new TypeError(`${label} contains an unsupported field`);
+}
+
+function integers<Key extends string>(value: Record<string, unknown>, fields: readonly Key[], label: string, min = 1): Partial<Record<Key, number>> {
+  const parsed: Partial<Record<Key, number>> = {};
+  for (const field of fields) {
+    const option = value[field];
+    if (option === undefined) continue;
+    if (typeof option !== "number" || !Number.isSafeInteger(option) || option < min) throw new TypeError(`${label}.${field} must be an integer of at least ${min}`);
+    parsed[field] = option;
+  }
+  return parsed;
 }
 
 function text(value: unknown, label: string): string {
@@ -71,52 +102,92 @@ function linuxPath(value: unknown, base: string, label: string): string {
   return path.resolve(base, input);
 }
 
-export function parseHostConfig(value: unknown, configDirectory: string): HostConfig {
-  const config = record(value, "config");
-  keys(config, ["model", "dataDir", "skills", "network", "instructions", "repository", "manager"], "config");
-  const model = record(config.model, "model");
-  keys(model, ["api", "baseUrl", "model", "apiKeyEnv", "headersEnv", "reasoningEffort"], "model");
+function parseModelConfig(value: unknown, label: string): ModelConfig {
+  const model = record(value, label);
+  keys(model, ["api", "baseUrl", "model", "apiKeyEnv", "headersEnv", "reasoningEffort", "requestTimeoutMs", "maxRetries", "maxOutputTokens"], label);
   const api = model.api ?? "responses";
-  if (api !== "responses" && api !== "chat") throw new TypeError("model.api must be responses or chat");
+  if (api !== "responses" && api !== "chat") throw new TypeError(`${label}.api must be responses or chat`);
   let url: URL;
   try {
-    url = new URL(text(model.baseUrl, "model.baseUrl"));
+    url = new URL(text(model.baseUrl, `${label}.baseUrl`));
   } catch {
-    throw new TypeError("model.baseUrl must be an HTTP(S) URL without credentials, query or fragment");
+    throw new TypeError(`${label}.baseUrl must be an HTTP(S) URL without credentials, query or fragment`);
   }
   if (!["http:", "https:"].includes(url.protocol) || url.username || url.password || url.search || url.hash) {
-    throw new TypeError("model.baseUrl must be an HTTP(S) URL without credentials, query or fragment");
+    throw new TypeError(`${label}.baseUrl must be an HTTP(S) URL without credentials, query or fragment`);
   }
   const headersEnv: Record<string, string> = {};
-  for (const [header, variable] of Object.entries(model.headersEnv === undefined ? {} : record(model.headersEnv, "model.headersEnv"))) {
-    if (!/^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/.test(header)) throw new TypeError("model.headersEnv contains an invalid header name");
-    headersEnv[header] = envName(variable, "model.headersEnv value");
+  for (const [header, variable] of Object.entries(model.headersEnv === undefined ? {} : record(model.headersEnv, `${label}.headersEnv`))) {
+    if (!/^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/.test(header)) throw new TypeError(`${label}.headersEnv contains an invalid header name`);
+    headersEnv[header] = envName(variable, `${label}.headersEnv value`);
   }
+  return {
+    api, baseUrl: url.href.replace(/\/$/, ""), model: text(model.model, `${label}.model`), headersEnv,
+    ...integers(model, ["requestTimeoutMs", "maxOutputTokens"], label),
+    ...integers(model, ["maxRetries"], label, 0),
+    ...(model.apiKeyEnv === undefined ? {} : { apiKeyEnv: envName(model.apiKeyEnv, `${label}.apiKeyEnv`) }),
+    ...(model.reasoningEffort === undefined ? {} : { reasoningEffort: text(model.reasoningEffort, `${label}.reasoningEffort`) }),
+  };
+}
+
+export function parseHostConfig(value: unknown, configDirectory: string): HostConfig {
+  const config = record(value, "config");
+  keys(config, ["model", "lightModel", "dataDir", "skills", "network", "sandbox", "egress", "instructions", "contextBudget", "historyLimits", "maxStoredAnswerChars", "maxConversationMessages", "repository", "manager"], "config");
+  const model = parseModelConfig(config.model, "model");
   const dataDir = linuxPath(config.dataDir ?? ".agent-loop", configDirectory, "dataDir");
   if (/^\/mnt\/[a-z](?:\/|$)/i.test(dataDir)) throw new TypeError("dataDir must be on the WSL2 Linux filesystem, not a Windows drive under /mnt");
   if (config.skills !== undefined && !Array.isArray(config.skills)) throw new TypeError("skills must be an array of Linux paths");
   if (config.network !== undefined && typeof config.network !== "boolean") throw new TypeError("network must be a boolean");
   if (config.instructions !== undefined && typeof config.instructions !== "string") throw new TypeError("instructions must be a string");
-  const manager = config.manager === undefined ? undefined : parseManager(config.manager);
-  if (manager?.calendarReports && (manager.run || manager.discovery || config.network || config.repository !== undefined || manager.monitors.length)) {
-    throw new TypeError("manager.calendarReports requires a dedicated stopped configuration without discovery, network, repository or monitors");
-  }
+  const historyLimits = config.historyLimits === undefined ? undefined : record(config.historyLimits, "historyLimits");
+  if (historyLimits) keys(historyLimits, ["maxChars", "maxMessages"], "historyLimits");
+  const retention = integers(config, ["maxStoredAnswerChars", "maxConversationMessages"], "config");
+  if (retention.maxConversationMessages !== undefined && retention.maxConversationMessages % 2 !== 0) throw new TypeError("maxConversationMessages must be even");
   return {
-    model: {
-      api,
-      baseUrl: url.href.replace(/\/$/, ""),
-      model: text(model.model, "model.model"),
-      ...(model.apiKeyEnv === undefined ? {} : { apiKeyEnv: envName(model.apiKeyEnv, "model.apiKeyEnv") }),
-      headersEnv,
-      ...(model.reasoningEffort === undefined ? {} : { reasoningEffort: text(model.reasoningEffort, "model.reasoningEffort") }),
-    },
+    model,
+    ...(config.lightModel === undefined ? {} : { lightModel: parseModelConfig(config.lightModel, "lightModel") }),
     dataDir,
     skills: ((config.skills ?? []) as unknown[]).map((entry) => linuxPath(entry, configDirectory, "skills entry")),
     network: config.network ?? false,
+    ...(config.sandbox === undefined ? {} : { sandbox: parseSandbox(config.sandbox, configDirectory) }),
+    ...(config.egress === undefined ? {} : { egress: parseEgress(config.egress) }),
     instructions: config.instructions ?? "",
+    ...(config.contextBudget === undefined ? {} : { contextBudget: parseContextBudget(config.contextBudget) }),
+    ...(historyLimits ? { historyLimits: integers(historyLimits, ["maxChars", "maxMessages"], "historyLimits", 0) } : {}),
+    ...retention,
     ...(config.repository === undefined ? {} : { repository: parseRepository(config.repository, configDirectory) }),
-    ...(manager ? { manager } : {}),
+    ...(config.manager === undefined ? {} : { manager: parseManager(config.manager) }),
   };
+}
+
+export function sandboxOptions(config?: HostConfig): SandboxConfig {
+  return { ...SANDBOX_BINARIES, user: DEFAULT_SANDBOX_USER, ...config?.sandbox };
+}
+
+function parseSandbox(value: unknown, directory: string): SandboxConfig {
+  const raw = record(value, "sandbox");
+  keys(raw, [...SANDBOX_BINARY_FIELDS, ...SANDBOX_RESOURCES, "uid", "gid"], "sandbox");
+  const user = { ...DEFAULT_SANDBOX_USER, ...integers(raw, ["uid", "gid"], "sandbox") };
+  if (user.uid >= 0xffffffff || user.gid >= 0xffffffff) throw new TypeError("sandbox uid and gid must be valid unprivileged Linux IDs");
+  return {
+    user, ...integers(raw, SANDBOX_RESOURCES, "sandbox"),
+    ...Object.fromEntries(SANDBOX_BINARY_FIELDS.filter((binary) => raw[binary] !== undefined).map((binary) => [binary, linuxPath(raw[binary], directory, `sandbox.${binary}`)])),
+  };
+}
+
+function parseEgress(value: unknown): EgressConfig {
+  const raw = record(value, "egress");
+  keys(raw, ["denyCidrs", "connectTimeoutMs", "idleTimeoutMs"], "egress");
+  return { denyCidrs: textList(raw.denyCidrs, "egress.denyCidrs"), ...integers(raw, ["connectTimeoutMs", "idleTimeoutMs"], "egress") };
+}
+
+function parseContextBudget(value: unknown): ContextBudget | null {
+  if (value === null) return null;
+  const budget = record(value, "contextBudget");
+  keys(budget, ["maxChars", "keepRecentToolResults", "summarizeAtChars", "keepRecentChars", "maxSummaryChars"], "contextBudget");
+  const parsed = budget as ContextBudget;
+  assertContextBudget(parsed);
+  return parsed;
 }
 
 function textList(value: unknown, label: string): string[] {
@@ -127,7 +198,7 @@ function textList(value: unknown, label: string): string[] {
 
 function parseRepository(value: unknown, configDirectory: string): RepositoryConfig {
   const repository = record(value, "repository");
-  keys(repository, ["path", "project", "exclude", "dependencies"], "repository");
+  keys(repository, ["path", "project", "exclude", "dependencies", "identity", "maxFileBytes", "maxTotalBytes"], "repository");
   let project: ProjectProfile | undefined;
   if (repository.project !== undefined) {
     const raw = record(repository.project, "repository.project");
@@ -152,7 +223,13 @@ function parseRepository(value: unknown, configDirectory: string): RepositoryCon
     if (link !== undefined && (link.includes("/") || link === "." || link === "..")) throw new TypeError("dependency link must be a file name in repo/");
     return { source: linuxPath(dependency.source, configDirectory, "dependency source"), target, ...(link ? { link } : {}) };
   });
-  return { path: linuxPath(repository.path, configDirectory, "repository.path"), ...(project ? { project } : {}), exclude, dependencies };
+  const identity = repository.identity === undefined ? undefined : record(repository.identity, "repository.identity");
+  if (identity) keys(identity, ["name", "email"], "repository.identity");
+  return {
+    path: linuxPath(repository.path, configDirectory, "repository.path"), ...(project ? { project } : {}), exclude, dependencies,
+    ...integers(repository, ["maxFileBytes", "maxTotalBytes"], "repository"),
+    ...(identity ? { identity: { name: text(identity.name, "repository.identity.name"), email: text(identity.email, "repository.identity.email") } } : {}),
+  };
 }
 
 const MANAGER_DEFAULTS = {
@@ -191,8 +268,7 @@ function parseMonitors(value: unknown): HttpMonitorConfig[] {
 
 function parseManager(value: unknown): ManagerConfig {
   const manager = record(value, "manager");
-  keys(manager, ["owner", "landTests", "environment", "monitors", "calendarReports", ...Object.keys(MANAGER_DEFAULTS)], "manager");
-  if (manager.calendarReports !== undefined && typeof manager.calendarReports !== "boolean") throw new TypeError("manager.calendarReports must be true or false");
+  keys(manager, ["owner", "landTests", "environment", "monitors", "cycleLimits", "developmentPolicy", ...Object.keys(MANAGER_DEFAULTS)], "manager");
   const settings: Record<string, unknown> = { ...MANAGER_DEFAULTS, ...manager };
   for (const key of ["run", "discovery"]) if (typeof settings[key] !== "boolean") throw new TypeError(`manager.${key} must be true or false`);
   for (const key of ["wakeIntervalMin", "concurrency", "pauseAbovePendingReports", "maxNotificationsPerDay", "workerMaxTurns", "workerMaxToolCalls", "workerMaxMinutes", "stopGraceSec"]) {
@@ -208,11 +284,31 @@ function parseManager(value: unknown): ManagerConfig {
   return {
     ...(settings as typeof MANAGER_DEFAULTS),
     owner: text(manager.owner ?? "owner", "manager.owner"),
-    ...(manager.calendarReports === true ? { calendarReports: true } : {}),
+    ...(manager.cycleLimits === undefined ? {} : { cycleLimits: parseRunLimits(manager.cycleLimits, "manager.cycleLimits") }),
+    ...(manager.developmentPolicy === undefined ? {} : { developmentPolicy: parseDevelopmentPolicy(manager.developmentPolicy) }),
     landTests,
     environment: textList(manager.environment, "manager.environment"),
     monitors: parseMonitors(manager.monitors),
   };
+}
+
+function parseDevelopmentPolicy(value: unknown): ManagerDevelopmentPolicy {
+  const label = "manager.developmentPolicy";
+  const raw = record(value, label);
+  keys(raw, ["failureAssessment", "maxReviewRounds"], label);
+  return {
+    ...integers(raw, ["maxReviewRounds"], label),
+    ...(raw.failureAssessment === undefined ? {} : { failureAssessment: textList(raw.failureAssessment, `${label}.failureAssessment`) }),
+  };
+}
+
+export function parseRunLimits(value: unknown, label: string): Partial<RunLimits> {
+  const raw = record(value, label);
+  const fields = ["maxTurns", "maxToolCalls", "maxMinutes"] as const;
+  keys(raw, fields, label);
+  const { maxMinutes, ...limits } = integers(raw, fields, label);
+  if (maxMinutes !== undefined && maxMinutes * 60_000 > 2 ** 31 - 1) throw new TypeError(`${label}.maxMinutes exceeds the Node.js timer range`);
+  return { ...limits, ...(maxMinutes === undefined ? {} : { maxDurationMs: maxMinutes * 60_000 }) };
 }
 
 export async function readHostConfig(file: string): Promise<HostConfig> {
@@ -226,7 +322,56 @@ export async function readHostConfig(file: string): Promise<HostConfig> {
   return parseHostConfig(value, path.dirname(path.resolve(file)));
 }
 
-export function modelCredentials(config: HostConfig, env: Readonly<Record<string, string | undefined>>): { apiKey?: string; headers: Record<string, string> } {
+function missing(error: unknown): boolean {
+  return (error as NodeJS.ErrnoException | undefined)?.code === "ENOENT";
+}
+
+async function realLocation(location: string): Promise<string> {
+  try {
+    return await realpath(location);
+  } catch (error) {
+    if (!missing(error)) throw error;
+    const stat = await lstat(location).catch((failure: unknown) => {
+      if (!missing(failure)) throw failure;
+    });
+    const parent = path.dirname(location);
+    if (parent === location || stat?.isSymbolicLink()) throw error;
+    return path.join(await realLocation(parent), path.basename(location));
+  }
+}
+
+function isWithin(directory: string, candidate: string): boolean {
+  const relative = path.relative(directory, candidate);
+  return !path.isAbsolute(relative) && relative.split(path.sep)[0] !== "..";
+}
+
+export async function inspectUpgradeLayout(file: string, runtime = fileURLToPath(new URL("../", import.meta.url))) {
+  const config = await readHostConfig(file);
+  const runtimePath = path.resolve(runtime);
+  const resolvedRuntime = await realpath(runtimePath);
+  const fields = [
+    { field: "config", location: path.resolve(file) },
+    { field: "dataDir", location: config.dataDir },
+    ...config.skills.map((location) => ({ field: "skills", location })),
+    ...SANDBOX_BINARY_FIELDS.flatMap((field) => {
+      const location = config.sandbox?.[field];
+      return location ? [{ field: `sandbox.${field}`, location }] : [];
+    }),
+    ...(config.repository ? [
+      { field: "repository.path", location: config.repository.path },
+      ...config.repository.dependencies.map(({ source: location }) => ({ field: "repository.dependencies", location })),
+    ] : []),
+  ];
+  const issues: typeof fields = [];
+  for (const entry of fields) {
+    const resolved = await realLocation(entry.location);
+    const bundled = entry.field === "skills" && entry.location === path.join(runtimePath, "skills") && resolved === path.join(resolvedRuntime, "skills");
+    if (!bundled && (isWithin(runtimePath, entry.location) || isWithin(resolvedRuntime, resolved))) issues.push(entry);
+  }
+  return { ok: issues.length === 0, runtime: runtimePath, issues };
+}
+
+export function modelCredentials(config: HostConfig, env: Readonly<Record<string, string | undefined>>, model = config.model): { apiKey?: string; headers: Record<string, string> } {
   const required = (name: string): string => {
     const value = env[name];
     if (!value?.trim()) throw new TypeError(`required environment variable is missing: ${name}`);
@@ -234,7 +379,7 @@ export function modelCredentials(config: HostConfig, env: Readonly<Record<string
     return value;
   };
   return {
-    ...(config.model.apiKeyEnv ? { apiKey: required(config.model.apiKeyEnv) } : {}),
-    headers: Object.fromEntries(Object.entries(config.model.headersEnv).map(([header, name]) => [header, required(name)])),
+    ...(model.apiKeyEnv ? { apiKey: required(model.apiKeyEnv) } : {}),
+    headers: Object.fromEntries(Object.entries(model.headersEnv).map(([header, name]) => [header, required(name)])),
   };
 }

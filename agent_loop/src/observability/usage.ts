@@ -73,6 +73,16 @@ function metrics(totals: UsageTotals) {
 }
 
 export type UsageMetrics = ReturnType<typeof metrics>;
+
+export function summarizeInputCache(samples: Iterable<unknown>) {
+  const totals = emptyTotals();
+  for (const sample of samples) addCall(totals, sample);
+  const { inputTokens, cachedInputTokens, cacheReportedInputTokens } = metrics(totals);
+  return { inputTokens, cachedInputTokens, cacheReportedInputTokens, samples: totals.calls, missingUsageSamples: totals.calls - totals.usageCalls };
+}
+
+export type InputCacheSummary = ReturnType<typeof summarizeInputCache>;
+
 export type UsageObservation = {
   readonly since: string | null;
   readonly until: string | null;

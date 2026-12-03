@@ -10,6 +10,7 @@ export type HostGitOptions = {
   readonly input?: string;
   // The complete environment of the git process; omitted, git inherits the host's.
   readonly env?: Readonly<Record<string, string | undefined>>;
+  readonly signal?: AbortSignal;
 };
 
 function subcommand(args: readonly string[]): string {
@@ -20,25 +21,28 @@ function subcommand(args: readonly string[]): string {
 
 export async function hostGit(cwd: string, args: readonly string[], options: HostGitOptions = {}): Promise<string> {
   const env = options.env as NodeJS.ProcessEnv | undefined;
-  if (options.input === undefined) {
+  const { signal } = options;
+  signal?.throwIfAborted();
+  if (options.input === undefined && !signal) {
     const { stdout } = await execFileAsync("git", [...HOST_GIT_ARGS, ...args], { cwd, ...(env ? { env } : {}), maxBuffer: 64 * 1024 * 1024 });
     return stdout;
   }
   return new Promise((resolve, reject) => {
-    const child = spawn("git", [...HOST_GIT_ARGS, ...args], { cwd, ...(env ? { env } : {}), stdio: ["pipe", "pipe", "pipe"] });
+    const child = spawn("git", [...HOST_GIT_ARGS, ...args], { cwd, ...(env ? { env } : {}), signal, stdio: ["pipe", "pipe", "pipe"] });
     let stdout = "";
     let stderr = "";
+    let processError: Error | undefined;
     child.stdout.setEncoding("utf8").on("data", (chunk: string) => (stdout += chunk));
     child.stderr.setEncoding("utf8").on("data", (chunk: string) => (stderr += chunk));
-    child.on("error", reject);
-    child.on("close", (code) => (code === 0 ? resolve(stdout) : reject(new Error(`git ${subcommand(args)} failed: ${(stderr || stdout).trim().slice(0, 500)}`))));
+    child.on("error", (error) => { processError = error; });
+    child.on("close", (code) => (code === 0 ? resolve(stdout) : reject(processError ?? new Error(`git ${subcommand(args)} failed: ${(stderr || stdout).trim().slice(0, 500)}`))));
     child.stdin.on("error", () => undefined);
     child.stdin.end(options.input);
   });
 }
 
-export function gitSucceeds(cwd: string, args: readonly string[]): Promise<boolean> {
-  return hostGit(cwd, args).then(
+export function gitSucceeds(cwd: string, args: readonly string[], options?: HostGitOptions): Promise<boolean> {
+  return hostGit(cwd, args, options).then(
     () => true,
     () => false,
   );

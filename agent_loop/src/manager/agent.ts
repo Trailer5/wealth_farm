@@ -16,14 +16,27 @@ import type { WorkerAgentInfo } from "./worker.ts";
 
 export type ManagerToolContext = { readonly ops: ManagerOps };
 
+export type ManagerDevelopmentPolicy = {
+  readonly failureAssessment?: readonly string[];
+  readonly maxReviewRounds?: number;
+};
+
 // What differs between deployments: project facts, the owner's preferences, and tools that exist only there.
 export type ManagerEnvironment = {
   readonly name: string;
   readonly sections: readonly InstructionSection[];
+  readonly developmentPolicy?: ManagerDevelopmentPolicy;
   readonly tools?: readonly ToolDefinition<ManagerToolContext>[];
   // Environment tools that could stop the manager; they run only while a risk notice is open.
   readonly riskyTools?: readonly string[];
 };
+
+const DEFAULT_FAILURE_ASSESSMENT = [
+  "Before working on a failure or a robustness gap, assess it in this order and stop at the first step that says no. 1: what the current design already does against it, such as unique timestamped names, version checks or retries. 2: what would have to go wrong despite that, and how likely that is in this deployment. 3: whether it has actually happened; cite uploads, log lines, runs or user reports. Pursue it only when the safeguard is really weak or a real case exists; otherwise note it and move on.",
+  "Never make a failure happen by hand to argue that a fix is needed. Pre-creating a colliding file, injecting I/O errors, killing processes or feeding inputs no user sends only shows that a safeguard can be bypassed, which is true of any system. Such tests come after a real case, to verify its fix.",
+  "Apply this to threads already in progress: drop or park one that fails the assessment rather than finishing and reporting it. Without a real case, ask for a decision on a fix only when the owner asked for it.",
+  "This assessment is for failure fixes only. Other objective work, such as cleanup and refactoring, parsing coverage of real uploads, front-end improvements and exploration, needs no failure case; judge it by its value to the objectives.",
+] as const;
 
 export const MANAGER_TOOL_NAMES = [
   "list_tasks",
@@ -83,9 +96,12 @@ export class ManagerAgent extends BaseAgent {
 
   protected define(): AgentDefinition {
     const notifications = this.#capabilities.notifications;
+    const development = this.#environment?.developmentPolicy;
+    const reviewRounds = development?.maxReviewRounds;
+    if (reviewRounds !== undefined && (!Number.isSafeInteger(reviewRounds) || reviewRounds < 1)) throw new TypeError("maxReviewRounds must be a positive integer");
         return {
           id: "manager",
-          version: "13",
+          version: "12",
       description: "Delegates project work to worker agents, reviews their results and reports to the owner.",
       instructions: composeInstructions(
         {
@@ -103,10 +119,7 @@ export class ManagerAgent extends BaseAgent {
           method: [
             "Each cycle: first act on reviewed reports (follow every decision and comment, then acknowledge the report saying what you did), then review finished tasks, then start new work if capacity and discovery allow.",
             "What the owner asked for, in comments and decisions sent back for revision, comes before new discovery. Keep working on each request until a report answers it.",
-            "Before working on a failure or a robustness gap, assess it in this order and stop at the first step that says no. 1: what the current design already does against it, such as unique timestamped names, version checks or retries. 2: what would have to go wrong despite that, and how likely that is in this deployment. 3: whether it has actually happened; cite uploads, log lines, runs or user reports. Pursue it only when the safeguard is really weak or a real case exists; otherwise note it and move on.",
-            "Never make a failure happen by hand to argue that a fix is needed. Pre-creating a colliding file, injecting I/O errors, killing processes or feeding inputs no user sends only shows that a safeguard can be bypassed, which is true of any system. Such tests come after a real case, to verify its fix.",
-            "Apply this to threads already in progress: drop or park one that fails the assessment rather than finishing and reporting it. Without a real case, ask for a decision on a fix only when the owner asked for it.",
-            "This assessment is for failure fixes only. Other objective work, such as cleanup and refactoring, parsing coverage of real uploads, front-end improvements and exploration, needs no failure case; judge it by its value to the objectives.",
+            ...(development?.failureAssessment ?? DEFAULT_FAILURE_ASSESSMENT),
             "Give every task one clear goal, the context the worker needs, the expected deliverable, and how to verify it. Workers do not see the objectives, reports or other tasks.",
             "Ask for tests in proportion to the change, preferably added to existing test files. A small fix needs a few focused cases, not a new test harness.",
             "Verification output such as logs, JSON dumps and transcripts stays in task artifacts. A branch carries only the code, tests and documentation a maintainer would keep.",
@@ -124,12 +137,11 @@ export class ManagerAgent extends BaseAgent {
             "Plans and roadmaps you write are information for the owner, not a gate, unless a step needs one of the decisions above.",
             "To continue or fix earlier work, start the new task from that work's starting point (such as its branch) instead of starting over.",
             "Every development change gets an independent review before it is reported, merged or landed: a fresh task started from the exact branch version, checking the change against its goal and running tests without rewriting it. Accept the successful review. If the branch moves, or the review reused a workspace, start a new review task.",
-            "When the host requires replay evidence, do not report a deliverable as ready after the independent review alone. Park it at the exact commit pending separately recorded Owner host verification; never represent sandbox tests as host verification.",
             "Ask the reviewer three more questions: does the change solve the problem it set out to solve without leaving half-finished state of its own; does every claim, such as unchanged behavior or a passed check, have evidence; are the tests in proportion to the change. A no to any of them means the work is not finished.",
-            "Fix what a review finds within the change's goal; do not widen the goal to answer it. When a change still fails after two rounds of review, narrow it or drop it instead of starting another round.",
+            `Fix what a review finds within the change's goal; do not widen the goal to answer it. When a change still fails after ${reviewRounds === 1 ? "one round" : `${reviewRounds ?? "two"} rounds`} of review, narrow it or drop it instead of starting another round.`,
             "When a result's summary is not enough, read its saved outputs with read_artifact.",
             "Keep an ideas list with update_ideas: bold improvements, better ways of working for the owner, and new uses of agents. Drop ideas once tried or no longer promising.",
-            "When the owner has authorized exploration and it has capacity, consider small experiments toward the objectives even without a new failure or request. Exploration may use only its allotted share of workers. Do not expand authorization to fill a quota.",
+            "Proactive exploration is a core duty, not a fallback for new failures or owner requests. Look for useful experiments toward the objectives, better ways of working, and new uses of agents. Try promising ideas with exploration tasks; they may use only a share of the workers, so objective work keeps its capacity.",
             "Record durable lessons with update_lessons: what works, what the owner valued, what wastes effort, and what the owner rejected. Hold a retrospective when the situation says one is due.",
             "Write each lesson as one plain sentence that guides future work. Keep case details, task ids and technical findings in notes or reports, and merge or drop lessons rather than compressing them into shorthand.",
             "Report only finished work: a change ready to merge after its separate review, or an investigation with a conclusion. Do not report work in progress, plans or intermediate steps; keep them in your notes until the topic is finished.",
@@ -138,14 +150,14 @@ export class ManagerAgent extends BaseAgent {
             "An answer to the owner's comment on a report replaces that report, so it does not wait for the next report window.",
             "Answer each decision the owner sent back for revision with an item whose source names it: a new decision, or a finding that explains why no change is needed. Until you can, do not replace its report.",
             "Keep your notes short: plans, open threads and what to check next. They are your only memory between cycles.",
-            `Keep the wake-up interval short while tasks are active. Before a long sleep (up to ${SETTING_LIMITS.wakeIntervalMin.max} minutes), consider a small authorized experiment against the objectives and ideas. If none should start, record why in the schedule reason. A review backlog limit is not a quota. Finished tasks and explicit owner wake requests can wake you. VS Code reviews are recorded for the next cycle without waking you.`,
+            `Match your wake-up interval to the work: keep it shorter while tasks are active. Before a long sleep, including the maximum (${SETTING_LIMITS.wakeIntervalMin.max} minutes), review the objectives and ideas and consider a small exploratory experiment even if there are no new failures or owner requests. Start a worthwhile, unblocked experiment rather than sleeping. Otherwise explain in the schedule reason what you considered and why it should wait. A review backlog limit is not a quota to fill. Finished tasks, saved reviews and the owner's wake requests still wake you at once.`,
           ],
           output: [
             "A report is a review document. The owner must be able to judge each item without opening tasks or code: what problem it addresses, what exactly changed, how far the effect reaches, and what could go wrong.",
             "Write report detail as Markdown. Choose paragraphs, subheadings, lists, tables and fenced code blocks to suit the work rather than forcing identical labels on every item. Put concrete repository file paths in backticks so the owner can inspect delivered code on the page.",
             "Title: name the work itself, such as which feature changes and how; never its status or the number of items.",
             "Summary: name each piece of work in concrete terms, then say what you need from the owner.",
-            "Background: the concrete problem or need today, such as what happens in which feature. Evidence: for a fix, the existing safeguard, why it is not enough, and the real cases with their ids; for other changes, the concrete need. Change: which functions, files or components changed and how the logic differs; for an investigation, what was found. Impact: which features, routes or pages run this code, and whether user-visible behavior changes. Risk: what could break, and the specific tests or checks that show it does not.",
+            `Background: the concrete problem or need today, such as what happens in which feature. Evidence: for a fix, ${development?.failureAssessment ? "the evidence behind the assessment and its limitations" : "the existing safeguard, why it is not enough, and the real cases with their ids"}; for other changes, the concrete need. Change: which functions, files or components changed and how the logic differs; for an investigation, what was found. Impact: which features, routes or pages run this code, and whether user-visible behavior changes. Risk: what could break, and the specific tests or checks that show it does not.`,
             "When the owner must choose a design, describe at least two options in the change, including the simplest one that would work, with what each costs; recommend one.",
             "Leave out what does not help the owner judge: the verification process (reviewed, re-run, independently checked) and who will merge. Cite task ids where the owner may want the details; origins and branch facts go into the audit record automatically.",
             "Name the checks that show the risk is covered, not their size: leave out counts of tests, assertions, scenarios or bytes unless the decision depends on them.",
@@ -192,8 +204,11 @@ function shortRun(run: Task["runs"][number], current: boolean): string {
   return lines.join("\n");
 }
 
-export function describeTask(task: Task): string {
-  const current = [...task.runs].reverse().find((run) => run.revision === task.revision && run.finishedAt);
+export function describeTask(task: Task, { includeHistory = true }: { readonly includeHistory?: boolean } = {}): string {
+  const runs = includeHistory
+    ? task.runs
+    : task.runs.slice(-1).filter((run) => run.revision === task.revision && run.attempt === task.attempt);
+  const current = includeHistory ? [...runs].reverse().find((run) => run.revision === task.revision && run.finishedAt) : runs[0];
   return [
     `${task.id} [${task.agent}] ${task.title}`,
     `Status ${task.status}; revision ${task.revision}; attempt ${task.attempt}; origin ${JSON.stringify(task.origin)}; created ${task.createdAt}; updated ${task.updatedAt}.`,
@@ -201,10 +216,11 @@ export function describeTask(task: Task): string {
     ...(task.attachments?.length ? [`Attachments: ${task.attachments.join(", ")}`] : []),
     ...(task.base ? [`Starting point: ${task.base}`] : []),
     ...(task.guidance ? [`Guidance for the next attempt:\n${task.guidance}`] : []),
-    ...(task.notes.length ? [`Change notes:\n${task.notes.map((note) => `- ${note.at} (revision ${note.revision}) ${note.note}`).join("\n")}`] : []),
+    ...(includeHistory && task.notes.length ? [`Change notes:\n${task.notes.map((note) => `- ${note.at} (revision ${note.revision}) ${note.note}`).join("\n")}`] : []),
     ...(task.review ? [`Review: ${task.review.verdict} at ${task.review.at}: ${task.review.note}`] : []),
     ...(task.cancelRequested ? [`Cancel requested at ${task.cancelRequested.at}: ${task.cancelRequested.reason}`] : []),
-    `Runs (results of older revisions are superseded and never current):\n${task.runs.map((run) => shortRun(run, run === current)).join("\n") || "(none yet)"}`,
+    `${includeHistory ? "Runs (results of older revisions are superseded and never current)" : "Current attempt"}:\n${runs.map((run) => shortRun(run, run === current)).join("\n") || "(none yet)"}`,
+    ...(!includeHistory && (runs.length < task.runs.length || task.notes.length) ? ["For earlier runs and change notes, pass includeHistory: true."] : []),
   ].join("\n\n");
 }
 
@@ -274,13 +290,13 @@ export function createManagerTools(
     }),
     tool({
       name: "get_task",
-      description: "Shows one task in full: instructions, notes, every run, and the complete answer of the current run.",
-      inputSchema: { type: "object", properties: { id: ID }, required: ["id"], additionalProperties: false },
+      description: "Shows task instructions, status, and the current attempt with its full answer when available. Request includeHistory only to see earlier runs and change notes.",
+      inputSchema: { type: "object", properties: { id: ID, includeHistory: { type: "boolean" } }, required: ["id"], additionalProperties: false },
       effect: "read",
       concurrencySafe: true,
       maxResultChars: 40_000,
       async run(input, ops) {
-        return describeTask(await ops.getTask(text(input, "id")!));
+        return describeTask(await ops.getTask(text(input, "id")!), { includeHistory: input.includeHistory === true });
       },
     }),
     tool({
@@ -599,7 +615,7 @@ export function createManagerTools(
     }),
     tool({
       name: "set_schedule",
-      description: `Changes your own schedule: wake-up interval (${SETTING_LIMITS.wakeIntervalMin.min}-${SETTING_LIMITS.wakeIntervalMin.max} minutes), whether you look for new work, and how many workers run at once (${SETTING_LIMITS.concurrency.min}-${SETTING_LIMITS.concurrency.max}). Before choosing a long interval, consider an authorized small experiment and record why it should wait. VS Code reviews do not wake you; read them on the next cycle.`,
+      description: `Changes your own schedule: wake-up interval (${SETTING_LIMITS.wakeIntervalMin.min}-${SETTING_LIMITS.wakeIntervalMin.max} minutes), whether you look for new work, and how many workers run at once (${SETTING_LIMITS.concurrency.min}-${SETTING_LIMITS.concurrency.max}). Before choosing a long interval, consider a concrete exploration candidate and record in reason why the best candidate should wait. Saved reviews and finished tasks still wake you immediately.`,
       inputSchema: {
         type: "object",
         properties: {
@@ -739,7 +755,6 @@ export type ModelCycleOptions = {
   // For context summaries inside a cycle.
   readonly lightModel?: ModelAdapter;
   readonly limits?: Partial<RunLimits>;
-  readonly allowedTools?: readonly string[];
   readonly contextBudget?: ContextBudget;
   // Directory for one trace file per cycle; omitted disables cycle traces.
   readonly traceDirectory?: string;
@@ -758,7 +773,7 @@ export function createModelCycle(options: ModelCycleOptions): CycleRunner {
         model: options.model,
         ...(options.lightModel ? { lightModel: options.lightModel } : {}),
         tools,
-        allowedTools: options.allowedTools ?? tools.names(),
+        allowedTools: tools.names(),
         policy: effectPolicy<ManagerToolContext>(["read", "write", "external"]),
         context: { ops },
         input: situation,

@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Manager · Agent Loop</title>
+  <link rel="icon" href="./icons.svg#workflow" type="image/svg+xml">
+  <link rel="stylesheet" href="./style.css">
+  <script type="module" src="./manager.js"></script>
+</head>
+<body>
+  <aside class="shell-sidebar">
+    <a class="brand" href="./chat.html"><span class="brand-mark"><svg aria-hidden="true"><use href="./icons.svg#workflow"/></svg></span>Agent Loop</a>
+    <nav class="navigation" aria-label="Workspace">
+      <a href="./chat.html"><svg aria-hidden="true"><use href="./icons.svg#chat"/></svg>Agent Chat</a>
+      <a href="./manager.html" aria-current="page"><svg aria-hidden="true"><use href="./icons.svg#manager"/></svg>Manager</a>
+    </nav>
+  </aside>
+  <header class="topbar">
+    <h1>Manager</h1>
+    <div class="actions"><span class="environment" id="environment">Local</span>
+      <button type="button" class="icon-button theme-toggle" id="theme-toggle" title="Switch theme" aria-label="Dark mode" aria-pressed="false"><svg class="theme-moon" aria-hidden="true"><use href="./icons.svg#moon"/></svg><svg class="theme-sun" aria-hidden="true"><use href="./icons.svg#sun"/></svg></button>
+    </div>
+  </header>
+  <main class="workspace">
+    <div class="notice" id="manager-notice" role="status" hidden></div>
+    <div class="manager-layout">
+      <div class="manager-sidebar">
+        <section class="overview" aria-label="Manager overview">
+          <div class="panel-head"><h2>Host</h2><div class="actions">
+            <button type="button" class="button" id="wake" hidden>Wake Manager</button>
+            <button type="button" class="icon-button" id="refresh" title="Refresh Manager" aria-label="Refresh Manager"><svg aria-hidden="true"><use href="./icons.svg#refresh"/></svg></button>
+          </div></div>
+          <div class="host-overview">
+            <div><p class="metric-label">Host status</p><strong class="host-state" id="host-status">Loading</strong><small id="host-config" class="muted"></small></div>
+            <div><p class="metric-label">Next wake</p><strong class="host-state" id="next-wake">—</strong></div>
+            <div><p class="metric-label">Needs review</p><strong class="metric" id="pending-count">—</strong></div>
+            <div><p class="metric-label">Active tasks</p><strong class="metric" id="active-count">—</strong></div>
+          </div>
+        </section>
+        <aside class="rail manager-rail" aria-label="Reports and tasks">
+          <div class="section-tabs" role="group" aria-label="Record type">
+            <button type="button" class="section-tab" data-tab="report" aria-pressed="true"><svg aria-hidden="true"><use href="./icons.svg#file"/></svg>Reports</button>
+            <button type="button" class="section-tab" data-tab="task" aria-pressed="false"><svg aria-hidden="true"><use href="./icons.svg#manager"/></svg>Tasks</button>
+          </div>
+          <form id="record-search" class="search-form"><label class="search"><svg aria-hidden="true"><use href="./icons.svg#search"/></svg><input id="search-records" type="search" placeholder="Find a report" aria-label="Find records"></label></form>
+          <div class="rail-list" id="records"><p class="muted empty-list">Loading records…</p></div>
+          <button type="button" class="button more-records" id="more-records" hidden>Show more</button>
+        </aside>
+      </div>
+      <section class="detail" id="record-detail" aria-label="Record details"><p class="muted empty-record">Loading details…</p></section>
+    </div>
+  </main>
+</body>
+</html>
