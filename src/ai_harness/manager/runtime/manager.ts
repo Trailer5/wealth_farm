@@ -4,8 +4,9 @@ import path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import {
-  agentBranchesSource, callHostApi, createModelCycle, describeBranch, landTestBranch, ManagerHost, ManagerRuleError,
-  ProcessWorkerLauncher, serveHostApi, type DecisionChange,
+  agentBranchesSource, callHostApi, createManagerTools, createModelCycle, describeBranch, effectPolicy, landTestBranch,
+  ManagerAgent, ManagerHost, ManagerRuleError, MANAGER_RUN_LIMITS, openCycleTrace, ProcessWorkerLauncher, runToCompletion,
+  serveHostApi, type CycleRunner, type DecisionChange, type ManagerToolContext, type ModelCycleOptions,
 } from "../../../../agent_loop/src/index.ts";
 import {
   configSettingsSource, localWorkerAgents, managerEnvironment, managerMain as agentManagerMain,
@@ -27,18 +28,50 @@ const NODE_FLAGS = ["--experimental-strip-types", "--disable-warning=Experimenta
 type Env = Readonly<Record<string, string | undefined>>;
 type Log = (level: "info" | "warn" | "error", message: string) => void;
 
+export function createReportOnlyCycle(options: Omit<ModelCycleOptions, "limits">): CycleRunner {
+  return async ({ cycleId, situation, ops, signal }) => {
+    const capabilities = ops.capabilities();
+    const tools = createManagerTools(ops.agents(), { capabilities, environment: options.environment });
+    const trace = options.traceDirectory ? openCycleTrace(options.traceDirectory, cycleId) : undefined;
+    try {
+      const result = await runToCompletion({
+        agent: new ManagerAgent(capabilities, options.environment), model: options.model, lightModel: options.lightModel,
+        tools, allowedTools: ["write_report"], policy: effectPolicy<ManagerToolContext>(["write"]), context: { ops },
+        input: situation, contextBudget: options.contextBudget, signal, runId: cycleId, answerOnLimit: true,
+        limits: { ...MANAGER_RUN_LIMITS, maxTurns: 4, maxToolCalls: 2, maxDurationMs: 210_000 }, trace: trace?.sink,
+      });
+      return { status: result.status, summary: result.finalText, ...(result.error ? { error: result.error } : {}), usage: result.usage };
+    } finally { trace?.close(); }
+  };
+}
+
 async function createHost(config: HostConfig, configFile: string, env: Env, log: Log, onRunDisabled: () => void) {
   const manager = requireManager(config);
   const repository = config.repository;
+  const reportOnly = env.WEALTH_FARM_REPORT_ONLY === "1";
+  if (reportOnly && (repository || config.network || manager.discovery || manager.monitors.length)) {
+    throw new ManagerRuleError("Report-only mode requires network, discovery, repository and monitors to be disabled");
+  }
   const store = new DeliveryStore(path.join(config.dataDir, "manager"), repository?.path);
   await store.init();
+  if (reportOnly && (await store.listTasks(["queued", "running"], 1)).length) {
+    throw new ManagerRuleError("Report-only mode cannot start with queued or running tasks");
+  }
   const model = await createLocalModel(config, env);
   const lightModel = (config.lightModel || usesGateway(env)) ? await createLocalModel(config, env, true) : undefined;
-  const reportOnly = env.WEALTH_FARM_REPORT_ONLY === "1";
   const environment = managerEnvironment(config, configFile);
+  const cycleOptions = {
+    model, lightModel, traceDirectory: store.paths.cycles, contextBudget: localRunBehavior(config).contextBudget,
+    environment: { ...environment, sections: [...environment.sections.map((section) => ({ ...section,
+      lines: section.lines.map((line) => line.replace(AGENT_ENTRY, ENTRY)),
+    })), { title: "Wealth Farm delivery policy", lines: ["A code deliverable needs accepted independent review and trusted host replay for the exact commit before report delivery, landing, or merging."] }] },
+  };
   const host = new ManagerHost({
     store, settings: configSettingsSource(configFile),
-    launcher: new ProcessWorkerLauncher({
+    launcher: reportOnly ? {
+      agents: localWorkerAgents(config),
+      start() { throw new ManagerRuleError("Report-only mode cannot start a worker"); },
+    } : new ProcessWorkerLauncher({
       command: process.execPath, args: [...NODE_FLAGS, ENTRY, "run", "--config", configFile], cwd: path.dirname(ENTRY), env,
       agents: localWorkerAgents(config),
       buildRequest: ({ task, runId, input }) => ({
@@ -52,12 +85,7 @@ async function createHost(config: HostConfig, configFile: string, env: Env, log:
         return path.join(directory, "stderr.log");
       },
     }),
-    cycle: createModelCycle({ model, lightModel, traceDirectory: store.paths.cycles, contextBudget: localRunBehavior(config).contextBudget,
-      ...(reportOnly ? { allowedTools: ["write_report"], limits: { maxTurns: 4, maxToolCalls: 2, maxDurationMs: 210_000 } } : { limits: manager.cycleLimits }),
-      environment: { ...environment, sections: [...environment.sections.map((section) => ({ ...section,
-        lines: section.lines.map((line) => line.replace(AGENT_ENTRY, ENTRY)),
-      })), { title: "Wealth Farm delivery policy", lines: ["A code deliverable needs accepted independent review and trusted host replay for the exact commit before report delivery, landing, or merging."] }] },
-    }),
+    cycle: reportOnly ? createReportOnlyCycle(cycleOptions) : createModelCycle({ ...cycleOptions, limits: manager.cycleLimits }),
     discovery: repository ? [agentBranchesSource(repository.path)] : [],
     monitors: manager.monitors.map(({ url, ...settings }) => ({ ...settings, async check(signal) {
       const response = await fetch(url, { signal, redirect: "manual" });

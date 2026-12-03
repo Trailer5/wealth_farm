@@ -6,10 +6,11 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import { pathToFileURL } from "node:url";
-import { ManagerStore } from "../../../../agent_loop/src/index.ts";
+import { ManagerStore, type ManagerOps } from "../../../../agent_loop/src/index.ts";
 import { openCalendarDatabase, WealthFarmManagerStore } from "../../../ai_harness/manager/runtime/calendar-store.ts";
 import { inspectUpgradeLayout, parseHostConfig } from "../../../ai_harness/manager/runtime/config.ts";
 import { DeliveryStore, recordOwnerReview, reviewDelivery } from "../../../ai_harness/manager/runtime/delivery.ts";
+import { createReportOnlyCycle } from "../../../ai_harness/manager/runtime/manager.ts";
 import { hostReplayRegistry } from "../../../ai_harness/manager/runtime/replay.ts";
 import { createLocalModel } from "../../../ai_harness/manager/runtime/run.ts";
 
@@ -29,6 +30,33 @@ test("Wealth Farm gateway uses explicitly configured project credentials and add
     const model = await createLocalModel(config, { ...env, llm_gateway_base_url: "https://project-gateway.invalid/v1", LLM_BASE_URL: "https://unused.invalid/v1" });
     assert.equal((await model.generate({ messages: [], tools: [] }, new AbortController().signal)).content, "fixture");
   } finally { globalThis.fetch = savedFetch; }
+});
+
+test("report-only cycle exposes and executes only write_report", async () => {
+  const calls: string[] = [];
+  const timestamp = "2026-12-03T00:00:00Z";
+  const ops: Pick<ManagerOps, "agents" | "capabilities" | "readReport" | "writeReport"> = {
+    agents: () => [{ name: "workspace", description: "Fixture worker" }],
+    capabilities: () => ({ notifications: false, landing: false }),
+    readReport: async () => { calls.push("read_report"); return "must not be read"; },
+    writeReport: async ({ title }) => {
+      calls.push("write_report");
+      return { id: "R-20261203-001", title, status: "for-info", revision: 1, created: timestamp, updated: timestamp, tasks: [], replaced: [], keptOpen: [] };
+    },
+  };
+  const exposed: string[][] = [];
+  const cycle = createReportOnlyCycle({ model: { async generate(request) {
+    exposed.push(request.tools.map(({ name }) => name));
+    if (exposed.length > 1) return { content: "Done", toolCalls: [], finishReason: "stop" };
+    return { content: "", finishReason: "tool_calls", toolCalls: [
+      { id: "read", name: "read_report", arguments: '{"id":"R-20261203-001"}' },
+      { id: "write", name: "write_report", arguments: '{"title":"Fixture","summary":"Synthetic verification"}' },
+    ] };
+  } } });
+  await cycle({ cycleId: "C-fixture", situation: "Use the report tool.", ops: ops as ManagerOps, signal: new AbortController().signal });
+  assert.ok(exposed.length > 0);
+  assert.ok(exposed.every((names) => names.length === 1 && names[0] === "write_report"));
+  assert.deepEqual(calls, ["write_report"]);
 });
 
 test("project upgrade layout detects state through a link into the outer deployment", { skip: process.platform !== "linux" }, async () => {

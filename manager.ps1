@@ -55,7 +55,7 @@ start requires explicit -Config and -Unit; the historical pilot cannot be starte
 upgrade-check verifies the selected configuration and state stay outside the deployment.
 sync-runtime copies the current checkout into a dedicated Linux runtime directory.
 The unit must be stopped. It retains the previous runtime and never starts the unit.
-sync-env copies only gateway settings from the repo's .env.local (or -EnvFile)
+sync-env copies only gateway settings from .env and .env.local (or -EnvFile)
 to a root-only manager.env next to -Config, without starting or reloading any service.
 It requires llm_gateway_base_url (or LLM_BASE_URL) and a gateway key.
 report exports current UTF-8 Markdown under temp/manager-review/.
@@ -128,14 +128,24 @@ if ($Action -eq 'start' -and (-not $PSBoundParameters.ContainsKey('Config') -or 
 }
 
 if ($Action -eq 'sync-env') {
-    if (-not $EnvFile) { $EnvFile = Join-Path $PSScriptRoot '.env.local' }
-    $source = (Resolve-Path -LiteralPath $EnvFile).ProviderPath
+    $sources = if ($EnvFile) {
+        (Resolve-Path -LiteralPath $EnvFile).ProviderPath
+    } else {
+        foreach ($name in @('.env', '.env.local')) {
+            $candidate = Join-Path $PSScriptRoot $name
+            if (Test-Path -LiteralPath $candidate -PathType Leaf) { $candidate }
+        }
+    }
+    if (-not $sources) { throw 'No .env or .env.local found; specify -EnvFile.' }
+    $linuxSources = foreach ($source in $sources) {
+        $mapped = Invoke-WslCommand @('/usr/bin/wslpath', '-a', $source)
+        if ($mapped.ExitCode -ne 0) { exit $mapped.ExitCode }
+        $mapped.Text.TrimEnd("`r", "`n")
+    }
     $script = Join-Path $PSScriptRoot 'src/ai_harness/manager/sync-env.mjs'
-    $linuxSource = Invoke-WslCommand @('/usr/bin/wslpath', '-a', $source)
-    if ($linuxSource.ExitCode -ne 0) { exit $linuxSource.ExitCode }
     $linuxScript = Invoke-WslCommand @('/usr/bin/wslpath', '-a', $script)
     if ($linuxScript.ExitCode -ne 0) { exit $linuxScript.ExitCode }
-    $result = Invoke-WslCommand @($Node, $linuxScript.Text.TrimEnd("`r", "`n"), $linuxSource.Text.TrimEnd("`r", "`n"), $Config)
+    $result = Invoke-WslCommand (@($Node, $linuxScript.Text.TrimEnd("`r", "`n"), $Config) + @($linuxSources))
     Write-CommandResult $result
     exit $result.ExitCode
 }

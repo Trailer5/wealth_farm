@@ -9,13 +9,13 @@ const allowed = [
   'LLM_REASONING_EFFORT', 'LLM_LIGHT_REASONING_EFFORT',
 ];
 
-function syncEnv(source, config) {
-  if (process.getuid?.() !== 0 || !source || !config || !isAbsolute(config)) {
-    throw new Error('Run with Linux root, a dotenv source and an absolute Manager config path.');
+function syncEnv(config, sources) {
+  if (process.getuid?.() !== 0 || !config || !isAbsolute(config) || !sources.length) {
+    throw new Error('Run with Linux root, an absolute Manager config path and one or more dotenv sources.');
   }
   let parsed;
   try {
-    parsed = parseEnv(readFileSync(source, 'utf8'));
+    parsed = Object.assign(Object.create(null), ...sources.map(source => parseEnv(readFileSync(source, 'utf8'))));
   } catch {
     throw new Error('Cannot read or parse the Manager dotenv source.');
   }
@@ -49,7 +49,7 @@ function syncEnv(source, config) {
 }
 
 try {
-  syncEnv(process.argv[2], process.argv[3]);
+  syncEnv(process.argv[2], process.argv.slice(3));
   console.log('Manager gateway environment synchronized (root-only).');
 } catch (error) {
   console.error(error.message);

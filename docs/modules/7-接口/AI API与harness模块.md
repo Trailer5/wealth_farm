@@ -103,9 +103,11 @@ Manager 和 Worker 在 `WEALTH_FARM_MODEL_SOURCE=gateway` 下使用本项目的�
 
 地址必填 `llm_gateway_base_url`（优先）或 `LLM_BASE_URL`，不允许在 URL 中夹带凭据、查询参数或片段。Bearer 密钥取 `llm_gateway_api_key`（优先）或 `LLM_API_KEY`；`LLM_SUBSCRIPTION_KEY` 未设时复用 Bearer 密钥。`LLM_API` 默认为 `responses`，也可选 `chat`。主模型取 `LLM_MODEL` 或宿主 JSON 的 `model.model`；轻模型按 `LLM_LIGHT_MODEL`、JSON 的 `lightModel.model`、主模型的顺序选择。没有显式主模型时，不以模板占位值发请求。推理档可用 `LLM_REASONING_EFFORT` 和 `LLM_LIGHT_REASONING_EFFORT` 设置，`off` 表示不发送；未覆盖时沿用宿主模型配置或项目默认 `xhigh` / `low`。网关保留 600 秒默认超时，双鉴权和对 `400 Missing required header` 的特定重试。
 
-凭据来源是 Git 忽略的项目根目录 `.env.local`。`manager.ps1 sync-env` 只同步白名单内的项目网关变量，原子替换 `-Config` 同目录下的 `manager.env`，权限为 root 专用 `0600`。地址或密钥缺失时拒绝替换。可用 `-EnvFile` 指定其他本地源；systemd 的 `EnvironmentFile` 要指向该配置目录。旧部署在启用新宿主前需重新同步显式地址并核对所选模型。未选择项目网关时，宿主仍采用上游的通用 JSON 模型配置；独立 `agent_loop/` 不受影响。
+`manager.ps1 sync-env` 默认从 Git 忽略的项目根目录 `.env` 和 `.env.local` 读取，只同步项目网关白名单内的变量；两者都存在时，同名项以 `.env.local` 为准。可将模型配置放在 `.env`，凭据留在 `.env.local`。指定 `-EnvFile` 时只读取该文件。同步原子替换 `-Config` 同目录下的 root 专用 `0600` 文件 `manager.env`，地址或密钥缺失时不替换。systemd 的 `EnvironmentFile` 要指向该文件。未选择项目网关时，宿主仍采用上游通用 JSON 模型配置；独立 `agent_loop/` 不受影响。
 
 轮换时更新 `.env.local` 后重跑 `sync-env`。同步不启动或重载服务；正在运行的 Manager 需要正常停机再启动，才会读取新凭据。运行期间 systemd 不依赖 Windows 工作区或 VS Code。
+
+`WEALTH_FARM_REPORT_ONLY=1` 由项目宿主在 Runner 执行层只开放 `write_report`，不是用提示词约束。专用配置必须关闭 Worker 网络、发现和监控，不得关联仓库，也不得有排队或执行中的任务；宿主不接入 Worker 启动器。该模式仍会访问模型网关。验收使用空白临时状态和合成目标，不读取或写入正式研究数据，不保留常驻服务。
 
 ### 提示缓存与调用诊断
 
