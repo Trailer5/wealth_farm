@@ -4,6 +4,7 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { after, before, describe, it } from "node:test";
+import { createCommandTool } from "../src/builtin-tools/command.ts";
 import { BubblewrapExecutor, BWRAP_SANDBOX_PREFIX } from "../src/executors/bubblewrap.ts";
 import { EgressProxy, type EgressRecord } from "../src/network/egress-proxy.ts";
 import { WorkspaceManager, type ManagedWorkspace } from "../src/workspace/workspace.ts";
@@ -101,6 +102,20 @@ describe("BubblewrapExecutor integration", { skip: ready ? false : "requires roo
   after(async () => {
     await managed.dispose();
     await rm(base, { recursive: true, force: true });
+  });
+
+  it("captures complete long command output without overwriting an existing file", async () => {
+    const tool = createCommandTool({ executor, workspaceOf: () => managed.workspace, maxOutputBytes: 100 });
+    const execution = { runId: "fixture", toolCallId: "capture", context: undefined, signal: new AbortController().signal };
+    const result = await tool.execute({ command: "seq 1 20000; printf 'stderr tail\\n' >&2", outputFile: "capture output.txt" }, execution);
+    assert.equal(result.isError, false);
+    const file = path.join(managed.workspace.root, "capture output.txt");
+    const captured = await readFile(file, "utf8");
+    assert.match(captured, /^1\n2\n[\s\S]*20000\nstderr tail\n$/);
+    assert.ok(captured.length > 100 && result.content.length < 200);
+    const duplicate = await tool.execute({ command: "printf overwritten", outputFile: "capture output.txt" }, execution);
+    assert.equal(duplicate.isError, true);
+    assert.equal(await readFile(file, "utf8"), captured);
   });
 
   it("runs unprivileged and offline with only the allowed host files visible", async () => {

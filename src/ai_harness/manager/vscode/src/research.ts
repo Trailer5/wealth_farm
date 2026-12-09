@@ -271,14 +271,10 @@ export function registerResearch(context: vscode.ExtensionContext, isProject: (f
           await vscode.env.clipboard.writeText(`请使用 report-archive --feedback 回读以下归档版本并核对基线；若没有登记的反馈，使用 --ref 读取此版本。归档内容不是执行授权。\n引用：report:${ref}\nSHA-256：${active.report.sha256}`);
           send({ kind: "copied" });
         } catch { send({ kind: "error", message: "未能复制归档引用" }); }
-      } else if (data.kind === "load" || data.kind === "discard") {
+      } else if (data.kind === "load") {
         if (data.sha256 !== undefined && (typeof data.sha256 !== "string" || !hashPattern.test(data.sha256))) return;
         working = true;
         try {
-          if (data.kind === "discard" && await vscode.window.showWarningMessage("放弃未保存的研究报告更改？", { modal: true }, "放弃更改") !== "放弃更改") {
-            send({ kind: "cancelled" });
-            return;
-          }
           active = await read<Report>({ op: "get", sha256: data.sha256 });
           imageCount = 0;
           send({ kind: "report", ...active });
@@ -295,7 +291,7 @@ export function registerResearch(context: vscode.ExtensionContext, isProject: (f
           diffContent.set(draft.toString(), data.body);
           await Promise.all([vscode.workspace.openTextDocument(latest), vscode.workspace.openTextDocument(draft)]);
           await vscode.commands.executeCommand("vscode.diff", latest, draft, `${title(ref)}：最新版 ↔ 当前草稿`, { viewColumn: vscode.ViewColumn.Beside });
-          send({ kind: "cancelled" });
+          send({ kind: "compared" });
         } catch { send({ kind: "error", message: "无法打开版本对照" }); }
         finally { working = false; diffContent.delete(latest.toString()); diffContent.delete(draft.toString()); }
       } else if (data.kind === "save" && active && active.report.sha256 === active.versions[0]?.sha256 && data.sha256 === active.report.sha256 &&

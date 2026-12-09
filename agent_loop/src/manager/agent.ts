@@ -1,17 +1,25 @@
+import { randomUUID } from "node:crypto";
 import { closeSync, mkdirSync, openSync, writeSync } from "node:fs";
 import path from "node:path";
 import type { JsonObject } from "../core/types.ts";
 import { runToCompletion, type RunLimits, type TraceSink } from "../core/loop.ts";
 import { BaseAgent, type AgentDefinition } from "../agents/base-agent.ts";
 import { composeInstructions, TOOL_OUTPUT_IS_DATA, type InstructionSection } from "../agents/identity.ts";
+import { createCommandTool } from "../builtin-tools/command.ts";
+import { createFileTools } from "../builtin-tools/files.ts";
 import type { ContextBudget } from "../context/compact.ts";
+import type { CommandExecutor } from "../executors/executor.ts";
 import { effectPolicy } from "../policy/policy.ts";
 import type { ModelAdapter } from "../providers/model.ts";
 import { ToolRegistry } from "../tools/registry.ts";
 import type { JsonSchema } from "../tools/schema.ts";
-import type { ToolDefinition, ToolOutput } from "../tools/tool.ts";
-import { ManagerRuleError, MANAGER_LIMITS, type CycleRunner, type ManagerCapabilities, type ManagerOps } from "./host.ts";
-import { REPORT_STATUSES, SETTING_LIMITS, TASK_STATUSES, type ReportStatus, type Task, type TaskOrigin, type TaskStatus } from "./types.ts";
+import type { ToolDefinition, ToolExecution, ToolOutput } from "../tools/tool.ts";
+import type { ManagedWorkspace } from "../workspace/workspace.ts";
+import { evidencePageProperties, EVIDENCE_RESULT_CHARS, pageEvidence, type EvidencePageInput } from "../tools/evidence.ts";
+import { ManagerRuleError, MANAGER_LIMITS, type CycleRunner, type ManagerCapabilities, type ManagerOps, type ReportInput, type WrittenReport } from "./host.ts";
+import { REPORT_TEXT_LIMITS, rewriteReport } from "./reporter.ts";
+export { REPORT_TEXT_LIMITS } from "./reporter.ts";
+import { DUTY_CHECK_OUTCOMES, REPORT_STATUSES, SETTING_LIMITS, TASK_REVIEW_VERDICTS, TASK_STATUSES, type DutyCheckOutcome, type ReportStatus, type Task, type TaskOrigin, type TaskReviewVerdict, type TaskStatus } from "./types.ts";
 import type { WorkerAgentInfo } from "./worker.ts";
 
 export type ManagerToolContext = { readonly ops: ManagerOps };
@@ -45,8 +53,11 @@ export const MANAGER_TOOL_NAMES = [
   "update_task",
   "cancel_task",
   "review_task",
+  "record_duty_check",
   "list_reports",
   "read_report",
+  "read_cycle_trace",
+  "get_info_report_eligibility",
   "write_report",
   "acknowledge_report",
   "update_notes",
@@ -57,6 +68,7 @@ export const MANAGER_TOOL_NAMES = [
 ] as const;
 export const NOTIFICATION_TOOL_NAMES = ["notify_owner", "begin_risky_action", "end_risky_action"] as const;
 export const LANDING_TOOL_NAMES = ["land_changes"] as const;
+const REPORTER_TOOL_NAMES = ["draft_report", "revise_report", "publish_report"] as const;
 
 const LANDING_SECTION: InstructionSection = {
   title: "Landing changes",
@@ -87,11 +99,13 @@ function riskSection(notifications: boolean): InstructionSection {
 export class ManagerAgent extends BaseAgent {
   readonly #capabilities: ManagerCapabilities;
   readonly #environment: ManagerEnvironment | undefined;
+  readonly #hasReporter: boolean;
 
-  constructor(capabilities: ManagerCapabilities = { notifications: false }, environment?: ManagerEnvironment) {
+  constructor(capabilities: ManagerCapabilities = { notifications: false }, environment?: ManagerEnvironment, hasReporter = false) {
     super();
     this.#capabilities = capabilities;
     this.#environment = environment;
+    this.#hasReporter = hasReporter;
   }
 
   protected define(): AgentDefinition {
@@ -101,19 +115,19 @@ export class ManagerAgent extends BaseAgent {
     if (reviewRounds !== undefined && (!Number.isSafeInteger(reviewRounds) || reviewRounds < 1)) throw new TypeError("maxReviewRounds must be a positive integer");
         return {
           id: "manager",
-          version: "12",
+          version: this.#hasReporter ? "13" : "12",
       description: "Delegates project work to worker agents, reviews their results and reports to the owner.",
       instructions: composeInstructions(
         {
-          role: "You are the manager agent of a software project. You move the project toward the owner's objectives by delegating work to worker agents, reviewing what they deliver, and reporting to the owner. You never do the work yourself.",
+          role: "You are the manager agent of a software project. You investigate evidence, delegate work to worker agents, review what they deliver, and report to the owner.",
           scope: [
             "Turn objectives, reviewed decisions and discovery signals into well-defined tasks for worker agents.",
             "Review finished and interrupted tasks: accept, retry with guidance, abandon, or start follow-up tasks.",
             "Report progress to the owner and ask for decisions only where they are needed.",
+            "Use the supplied tools for direct evidence checks and short sandbox experiments. Delegate code deliveries, longer jobs and work that needs access your tools do not provide.",
             "Look for better ways to reach the objectives and propose them boldly; help the owner learn what agents can do for the project.",
           ],
           outOfScope: [
-            "Writing code, running commands, or reading source files and data yourself; delegate an investigation task instead.",
             "Merging or pushing branches, deploying, restarting services, and changing business data; these belong to the owner.",
           ],
           method: [
@@ -154,6 +168,10 @@ export class ManagerAgent extends BaseAgent {
           ],
           output: [
             "A report is a review document. The owner must be able to judge each item without opening tasks or code: what problem it addresses, what exactly changed, how far the effect reaches, and what could go wrong.",
+            ...(this.#hasReporter ? [
+              "For every report, give draft_report the verified source facts, not a polished final draft. Include the specific evidence, conclusions, alternatives, recommendation, risks, checks, and what remains unverified. Use findings for detailed information that needs no decision. The Reporter has no access to your tasks, logs or tools.",
+              "Read the entire returned draft and compare it with your source facts. Check for omitted evidence, changed meaning, invented facts, stronger certainty and any change to what the owner is being asked to approve. If the meaning or wording is off, call revise_report with specific feedback, then review the new draft. If the source facts must change, start a new draft. Only call publish_report with the exact draft ID once you have checked and approved it. Never send a draft to the owner.",
+            ] : []),
             "Write report detail as Markdown. Choose paragraphs, subheadings, lists, tables and fenced code blocks to suit the work rather than forcing identical labels on every item. Put concrete repository file paths in backticks so the owner can inspect delivered code on the page.",
             "Title: name the work itself, such as which feature changes and how; never its status or the number of items.",
             "Summary: name each piece of work in concrete terms, then say what you need from the owner.",
@@ -178,7 +196,8 @@ export class ManagerAgent extends BaseAgent {
         [riskSection(notifications), ...(this.#capabilities.landing ? [LANDING_SECTION] : []), TOOL_OUTPUT_IS_DATA, ...(this.#environment?.sections ?? [])],
       ),
       toolNames: [
-        ...MANAGER_TOOL_NAMES,
+        ...MANAGER_TOOL_NAMES.filter((name) => !this.#hasReporter || name !== "write_report"),
+        ...(this.#hasReporter ? REPORTER_TOOL_NAMES : []),
         ...(notifications ? NOTIFICATION_TOOL_NAMES : []),
         ...(this.#capabilities.landing ? LANDING_TOOL_NAMES : []),
         ...(this.#environment?.tools ?? []).map((tool) => tool.name),
@@ -224,13 +243,13 @@ export function describeTask(task: Task, { includeHistory = true }: { readonly i
   ].join("\n\n");
 }
 
-function tool(definition: Omit<ToolDefinition<ManagerToolContext>, "execute"> & { run(input: JsonObject, ops: ManagerOps): Promise<string> }): ToolDefinition<ManagerToolContext> {
+function tool(definition: Omit<ToolDefinition<ManagerToolContext>, "execute"> & { run(input: JsonObject, ops: ManagerOps, execution: ToolExecution<ManagerToolContext>): Promise<string> }): ToolDefinition<ManagerToolContext> {
   const { run, ...rest } = definition;
   return {
     ...rest,
     async execute(input, execution): Promise<ToolOutput> {
       try {
-        return { content: await run(input, execution.context.ops) };
+        return { content: await run(input, execution.context.ops, execution) };
       } catch (error) {
         if (error instanceof ManagerRuleError) return { content: error.message, isError: true };
         throw error;
@@ -240,7 +259,13 @@ function tool(definition: Omit<ToolDefinition<ManagerToolContext>, "execute"> & 
 }
 
 const ID = { type: "string", maxLength: 40 } as const;
-const CLOSED_TASK_STATUSES = new Set(["accepted", "abandoned", "cancelled"]);
+const HISTORY_PAGE_SIZE = 20;
+
+function formatHistoryPage<Item extends { readonly id: string }>(items: readonly Item[], line: (item: Item) => string, empty: string): string {
+  const page = items.slice(0, HISTORY_PAGE_SIZE);
+  return page.length ? page.map(line).join("\n") + (items.length > HISTORY_PAGE_SIZE ? `\n(continue with before: ${page.at(-1)!.id})` : "") : empty;
+}
+const CLOSED_TASK_STATUSES = new Set(["accepted", "partially-accepted", "abandoned", "cancelled"]);
 
 function stringList(input: JsonObject, name: string): string[] | undefined {
   const value = input[name];
@@ -249,9 +274,35 @@ function stringList(input: JsonObject, name: string): string[] | undefined {
 
 export function createManagerTools(
   agents: readonly WorkerAgentInfo[],
-  options: { readonly capabilities?: ManagerCapabilities; readonly environment?: ManagerEnvironment } = {},
+  options: { readonly capabilities?: ManagerCapabilities; readonly environment?: ManagerEnvironment; readonly reporterModel?: ModelAdapter } = {},
 ): ToolRegistry<ManagerToolContext> {
   const registry = new ToolRegistry<ManagerToolContext>();
+  const reporter = options.reporterModel;
+  let pending: { id: string; source: ReportInput; candidate: ReportInput; publishable: boolean } | undefined;
+  const draftOptions = {
+    timeoutMs: MANAGER_RUN_LIMITS.maxDurationMs,
+    maxResultChars: 6 * MANAGER_LIMITS.itemDetailChars * (MANAGER_LIMITS.decisionsPerReport + MANAGER_LIMITS.findingsPerReport + 1),
+  };
+  const reportResult = (meta: WrittenReport) => [
+    `wrote ${meta.id} (${meta.status})`,
+    ...(meta.replaced.length ? [`closed ${meta.replaced.join(", ")}`] : []),
+    ...(meta.keptOpen.length ? [`the owner changed ${meta.keptOpen.join(", ")} meanwhile, so it stays open; read it again`] : []),
+  ].join("; ");
+  const currentDraft = (input: JsonObject) => {
+    if (!pending || pending.id !== input.draft_id) throw new ManagerRuleError("Use the current Reporter draft ID");
+    return pending;
+  };
+  const prepareDraft = async (source: ReportInput, execution: ToolExecution<ManagerToolContext>, revision?: { previous: ReportInput; feedback: string }) => {
+    const { signal, scope } = execution;
+    const candidate = await rewriteReport(reporter!, source, signal, revision, (call) => {
+      if (call.usage) scope?.addUsage(call.usage);
+      scope?.trace?.({ ...call, type: "model_call", purpose: "reporter", runId: execution.runId, turn: execution.turn ?? 0, at: new Date().toISOString() });
+    });
+    signal.throwIfAborted();
+    const id = randomUUID();
+    pending = { id, source, candidate, publishable: true };
+    return JSON.stringify({ draft_id: id, report: candidate });
+  };
   const accepting = agents.filter((agent) => agent.attachments);
   const attachments: Record<string, JsonSchema> = accepting.length
     ? {
@@ -270,17 +321,25 @@ export function createManagerTools(
   const tools: ToolDefinition<ManagerToolContext>[] = [
     tool({
       name: "list_tasks",
-      description: "Lists tasks with their status, optionally only those with one status. Without a status, closed tasks are limited to the 20 most recent.",
-      inputSchema: { type: "object", properties: { status: { type: "string", enum: [...TASK_STATUSES] } }, additionalProperties: false },
+      description: "Lists active and recently closed tasks. Set status for a page of matching tasks, or before to list tasks older than the given task ID. Continue with the returned ID using the same filter.",
+      inputSchema: { type: "object", properties: { status: { type: "string", enum: [...TASK_STATUSES] }, before: ID }, additionalProperties: false },
       effect: "read",
       concurrencySafe: true,
       async run(input, ops) {
-        const status = text(input, "status");
+        const status = text(input, "status") as TaskStatus | undefined;
         const line = (task: Pick<Task, "id" | "agent" | "status" | "revision" | "attempt" | "title">) => `${task.id} [${task.agent}] ${task.status} r${task.revision}/a${task.attempt} ${task.title}`;
-        const indexed = ops.listTaskSummaries?.(status as TaskStatus | undefined);
+        const before = text(input, "before");
+        if (status || before !== undefined) {
+          const number = before === undefined ? undefined : Number(before.slice(2));
+          if (before !== undefined && (!/^T-\d{4,}$/.test(before) || !Number.isSafeInteger(number))) throw new ManagerRuleError("before must be a task ID");
+          const tasks = ops.listTaskPage?.(status, number, HISTORY_PAGE_SIZE + 1) ?? (await ops.listTasks())
+            .filter((task) => (!status || task.status === status) && (number === undefined || Number(task.id.slice(2)) < number))
+            .sort((left, right) => Number(right.id.slice(2)) - Number(left.id.slice(2)));
+          return formatHistoryPage(tasks, line, "(no tasks)");
+        }
+        const indexed = ops.listTaskSummaries?.();
         if (indexed) return indexed.tasks.map(line).join("\n") + (indexed.omitted ? `\n(${indexed.omitted} older closed tasks omitted; filter by status to see them)` : "") || "(no tasks)";
         const tasks = await ops.listTasks();
-        if (status) return tasks.filter((task) => task.status === status).map(line).join("\n") || "(no tasks)";
         const open = tasks.filter((task) => !CLOSED_TASK_STATUSES.has(task.status));
         const closed = tasks.filter((task) => CLOSED_TASK_STATUSES.has(task.status));
         const recent = closed.slice(-20);
@@ -290,13 +349,18 @@ export function createManagerTools(
     }),
     tool({
       name: "get_task",
-      description: "Shows task instructions, status, and the current attempt with its full answer when available. Request includeHistory only to see earlier runs and change notes.",
-      inputSchema: { type: "object", properties: { id: ID, includeHistory: { type: "boolean" } }, required: ["id"], additionalProperties: false },
+      description: "Read task instructions, status and the current answer. Use includeHistory for earlier runs and notes, or runId for a specific run's full answer. If a page header is returned, continue with nextOffset as offset and revision as expectedRevision, keeping other filters.",
+      inputSchema: { type: "object", properties: { id: ID, includeHistory: { type: "boolean" }, runId: { type: "string", minLength: 1 }, ...evidencePageProperties }, required: ["id"], additionalProperties: false },
       effect: "read",
       concurrencySafe: true,
-      maxResultChars: 40_000,
+      maxResultChars: EVIDENCE_RESULT_CHARS,
       async run(input, ops) {
-        return describeTask(await ops.getTask(text(input, "id")!), { includeHistory: input.includeHistory === true });
+        const task = await ops.getTask(text(input, "id")!);
+        const runId = text(input, "runId");
+        if (runId === undefined) return pageEvidence(describeTask(task, { includeHistory: input.includeHistory === true }), input as EvidencePageInput);
+        const run = task.runs.find((candidate) => candidate.runId === runId);
+        if (!run) throw new ManagerRuleError(`task ${task.id} has no such run`);
+        return pageEvidence(`${task.id} [${task.agent}] ${task.title}\n\n${shortRun(run, true)}`, input as EvidencePageInput);
       },
     }),
     tool({
@@ -384,12 +448,12 @@ export function createManagerTools(
     }),
     tool({
       name: "review_task",
-      description: "Concludes a finished or interrupted task: accept the result, retry the same instructions with optional guidance, or abandon it.",
+      description: "Review a finished or interrupted task. Accept only if the current run completed and the task goal was verified. Use accept_partial to close with usable evidence but an unmet goal; say what was verified and what remains. Otherwise retry the same instructions or abandon it.",
       inputSchema: {
         type: "object",
         properties: {
           id: ID,
-          verdict: { type: "string", enum: ["accept", "retry", "abandon"] },
+          verdict: { type: "string", enum: [...TASK_REVIEW_VERDICTS] },
           note: { type: "string", minLength: 1, maxLength: MANAGER_LIMITS.noteChars },
           guidance: { type: "string", maxLength: MANAGER_LIMITS.guidanceChars, description: "Retry only: what the next attempt should do differently." },
         },
@@ -399,7 +463,7 @@ export function createManagerTools(
       effect: "write",
       async run(input, ops) {
         const task = await ops.reviewTask(text(input, "id")!, {
-          verdict: text(input, "verdict") as "accept" | "retry" | "abandon",
+          verdict: text(input, "verdict") as TaskReviewVerdict,
           note: text(input, "note")!,
           ...(text(input, "guidance") ? { guidance: text(input, "guidance") } : {}),
         });
@@ -407,34 +471,86 @@ export function createManagerTools(
       },
     }),
     tool({
+      name: "record_duty_check",
+      description: "Record a check of an owner-configured duty listed for this cycle. For checked, cite what was checked and its evidence or no finding; for blocked, explain why the check could not be done.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          id: { type: "string", minLength: 1 },
+          status: { type: "string", enum: [...DUTY_CHECK_OUTCOMES] },
+          note: { type: "string", minLength: 1, maxLength: MANAGER_LIMITS.noteChars },
+        },
+        required: ["id", "status", "note"],
+        additionalProperties: false,
+      },
+      effect: "write",
+      async run(input, ops) {
+        if (!ops.recordDutyCheck) throw new ManagerRuleError("this host does not support duty check recording");
+        const check = await ops.recordDutyCheck(text(input, "id")!, text(input, "status") as DutyCheckOutcome, text(input, "note")!);
+        return `${check.id}: ${check.status}`;
+      },
+    }),
+    tool({
       name: "list_reports",
-      description: "Lists recent reports with their status and pending decisions. Filter by status to focus on older work, or use read_report by ID.",
-      inputSchema: { type: "object", properties: { status: { type: "string", enum: [...REPORT_STATUSES] } }, additionalProperties: false },
+      description: "Lists reports by ID, newest first. Filter by status or pass before to continue from the ID returned on the previous page. Use read_report for the full text.",
+      inputSchema: { type: "object", properties: { status: { type: "string", enum: [...REPORT_STATUSES] }, before: ID }, additionalProperties: false },
       effect: "read",
       concurrencySafe: true,
       async run(input, ops) {
         const status = text(input, "status") as ReportStatus | undefined;
-        const reports = await ops.listReports(status ? [status] : undefined, 20);
-        return reports.map((report) => `${report.id} ${report.status} r${report.revision} ${report.pendingDecisions}/${report.decisions} pending: ${report.title}`).join("\n") || "(no reports)";
+        const before = text(input, "before");
+        if (before !== undefined && !/^R-\d{8}-\d{3}$/.test(before)) throw new ManagerRuleError("before must be a report ID");
+        const statuses = status ? [status] : undefined;
+        const reports = ops.listReportPage ? await ops.listReportPage(statuses, before, HISTORY_PAGE_SIZE + 1)
+          : (await ops.listReports(statuses, before === undefined ? HISTORY_PAGE_SIZE + 1 : undefined)).filter((report) => before === undefined || report.id < before);
+        return formatHistoryPage(reports, (report) => `${report.id} ${report.status} r${report.revision} ${report.pendingDecisions}/${report.decisions} pending: ${report.title}`, "(no reports)");
       },
     }),
     tool({
       name: "read_report",
-      description: "Returns the full Markdown of a report.",
-      inputSchema: { type: "object", properties: { id: ID }, required: ["id"], additionalProperties: false },
+      description: "Read a report's Markdown and audit record. If a page header is returned, continue with nextOffset as offset and revision as expectedRevision.",
+      inputSchema: { type: "object", properties: { id: ID, ...evidencePageProperties }, required: ["id"], additionalProperties: false },
       effect: "read",
       concurrencySafe: true,
-      maxResultChars: 40_000,
-      run: (input, ops) => ops.readReport(text(input, "id")!),
+      maxResultChars: EVIDENCE_RESULT_CHARS,
+      async run(input, ops) {
+        const id = text(input, "id")!;
+        const page = input as EvidencePageInput;
+        return ops.readReportPage ? ops.readReportPage(id, page) : pageEvidence(await ops.readReport(id), page);
+      },
     }),
     tool({
-      name: "write_report",
+      name: "get_info_report_eligibility",
+      description: "Check the current cooldown for a new information-only development report. Returns eligible, lastReportAt and nextEligibleAt (UTC). Replacements, reports with decisions and monitoring reports are exempt.",
+      inputSchema: { type: "object", properties: {}, additionalProperties: false },
+      effect: "read",
+      concurrencySafe: true,
+      async run(_input, ops) {
+        if (!ops.getInfoReportEligibility) throw new ManagerRuleError("this host does not expose report eligibility");
+        return JSON.stringify(await ops.getInfoReportEligibility());
+      },
+    }),
+    {
+      name: "read_cycle_trace",
+      description: "List saved Manager cycle IDs, or read a cycle's tool outcomes, timings, truncation and model usage with cycleId. Continue with nextOffset as offset. Does not read prompts, arguments, or raw outputs.",
+      inputSchema: { type: "object", additionalProperties: false, properties: { cycleId: ID, offset: evidencePageProperties.offset } },
+      effect: "read",
+      concurrencySafe: true,
+      maxResultChars: EVIDENCE_RESULT_CHARS,
+      async execute(input, { context, signal }) {
+        if (!context.ops.readCycleTrace) return { content: "This host does not expose saved Manager cycle diagnostics.", isError: true };
+        return { content: await context.ops.readCycleTrace(text(input, "cycleId"), (input.offset as number | undefined) ?? 0, signal) };
+      },
+    },
+    tool({
+      name: reporter ? "draft_report" : "write_report",
       description: [
-        "Writes a report for the owner: a review document of finished work.",
+        reporter ? "Give the Reporter the complete facts for a report. Returns a draft for your review without publishing it." : "Writes a report for the owner: a review document of finished work.",
+        "Check get_info_report_eligibility before writing a new information-only development report.",
         "decisions: changes the owner must approve, with Markdown detail and your recommendation. Explain evidence, change, impact and risk in a structure that fits the work.",
         "findings: finished investigations that need no decision, with Markdown detail. Legacy structured fields are also accepted instead of detail.",
         "branches and tasks are kept in your audit record; the host adds each branch's changed files to the item.",
-        "replaces: earlier reports this one supersedes, for example when the owner asked for a rewrite. They are closed, and their pending decisions are carried over after yours; restate one to make it clearer, giving its source such as 'R-20261114-001 D1'.",
+        "replaces: earlier reports this one supersedes, for example when the owner asked for a rewrite. On publication they are closed, and their pending decisions are carried over after yours; restate one to make it clearer, giving its source such as 'R-20261114-001 D1'.",
         "Decisions the owner sent back for revision are not carried: answer each with a decision or finding whose source names it.",
         ...(options.capabilities?.monitors ? ["Use incident_id for monitoring findings or decisions that deserve the owner's attention. Do not write periodic reports, report routine health, or repeat an unchanged incident. Explain evidence, impact and the remaining uncertainty or action. For an important update, replace the earlier report for the same incident. Do not include code deliverables in monitoring reports."] : []),
       ].join(" "),
@@ -498,7 +614,8 @@ export function createManagerTools(
         additionalProperties: false,
       },
       effect: "write",
-      async run(input, ops) {
+      ...(reporter ? draftOptions : {}),
+      async run(input, ops, execution) {
         type DecisionInput = { title: string; detail?: string; background?: string; evidence?: string; change?: string; impact?: string; risk?: string; recommendation: string; branches?: string[]; tasks?: string[]; source?: string };
         type FindingInput = { title: string; detail?: string; background?: string; finding?: string; impact?: string; next?: string; tasks?: string[]; source?: string };
         const fields = (pairs: [string, string | undefined][]) =>
@@ -535,7 +652,7 @@ export function createManagerTools(
           ...(item.tasks?.length ? { tasks: item.tasks } : {}),
           ...(item.source ? { source: item.source } : {}),
         }));
-        const meta = await ops.writeReport({
+        const source: ReportInput = {
           title: text(input, "title")!,
           ...(text(input, "incident_id") ? { incidentId: text(input, "incident_id") } : {}),
           draft: {
@@ -546,21 +663,19 @@ export function createManagerTools(
             ...(text(input, "notices") ? { notices: text(input, "notices") } : {}),
           },
           ...(Array.isArray(input.replaces) ? { replaces: input.replaces as string[] } : {}),
-        });
-        return [
-          `wrote ${meta.id} (${meta.status})`,
-          ...(meta.replaced.length ? [`closed ${meta.replaced.join(", ")}`] : []),
-          ...(meta.keptOpen.length ? [`the owner changed ${meta.keptOpen.join(", ")} meanwhile, so it stays open; read it again`] : []),
-        ].join("; ");
+        };
+        if (!reporter) return reportResult(await ops.writeReport(source));
+        pending = undefined;
+        return prepareDraft(source, execution);
       },
     }),
     tool({
       name: "acknowledge_report",
-      description: "Marks a reviewed report as handled and records what you did about its decisions and comments. A report with decisions still pending goes back to the owner as awaiting review.",
-      inputSchema: { type: "object", properties: { id: ID, note: { type: "string", minLength: 1, maxLength: 4_000 } }, required: ["id", "note"], additionalProperties: false },
+      description: "Record how you handled the owner's feedback. Acknowledgement does not imply adoption. Set discard only if the owner explicitly asked to stop using the entire report and there are no unresolved decisions. Otherwise acknowledge it normally; pending decisions go back to the owner.",
+      inputSchema: { type: "object", properties: { id: ID, note: { type: "string", minLength: 1, maxLength: 4_000 }, discard: { type: "boolean" } }, required: ["id", "note"], additionalProperties: false },
       effect: "write",
       async run(input, ops) {
-        const meta = await ops.acknowledgeReport(text(input, "id")!, text(input, "note")!);
+        const meta = await ops.acknowledgeReport(text(input, "id")!, text(input, "note")!, input.discard === true);
         return `${meta.id} is ${meta.status}`;
       },
     }),
@@ -701,6 +816,35 @@ export function createManagerTools(
       }),
     );
   }
+  if (reporter) {
+    tools.push(
+      tool({
+        name: "revise_report",
+        description: "Have the Reporter revise the current draft against the original facts and your feedback. Returns a new draft ID for review; publishes nothing.",
+        inputSchema: { type: "object", properties: { draft_id: ID, feedback: { type: "string", minLength: 1, maxLength: MANAGER_LIMITS.itemDetailChars } }, required: ["draft_id", "feedback"], additionalProperties: false },
+        effect: "write",
+        ...draftOptions,
+        async run(input, _ops, execution) {
+          const draft = currentDraft(input);
+          draft.publishable = false;
+          return prepareDraft(draft.source, execution, { previous: draft.candidate, feedback: text(input, "feedback")! });
+        },
+      }),
+      tool({
+        name: "publish_report",
+        description: "Publish the exact current Reporter draft. Call only after reading it and confirming it accurately conveys the original facts and recommendation. This tool cannot edit the draft.",
+        inputSchema: { type: "object", properties: { draft_id: ID }, required: ["draft_id"], additionalProperties: false },
+        effect: "write",
+        async run(input, ops) {
+          const draft = currentDraft(input);
+          if (!draft.publishable) throw new ManagerRuleError("Revise the failed Reporter draft before publishing");
+          const meta = await ops.writeReport(draft.candidate);
+          pending = undefined;
+          return reportResult(meta);
+        },
+      }),
+    );
+  }
   const risky = new Set(options.environment?.riskyTools ?? []);
   for (const extra of options.environment?.tools ?? []) {
     if (!risky.has(extra.name)) {
@@ -722,8 +866,6 @@ export function createManagerTools(
 }
 
 export const MANAGER_RUN_LIMITS: Partial<RunLimits> = Object.freeze({ maxTurns: 60, maxToolCalls: 300, maxDurationMs: 40 * 60_000 });
-// Character limits of report fields: enough to explain a change, short enough to read.
-export const REPORT_TEXT_LIMITS = Object.freeze({ summary: 400, background: 600, change: 1_500, impact: 600, risk: 600, recommendation: 200, ideas: 1_200, notices: 600 });
 
 // Append-only JSONL diagnostics of one cycle; writing never fails the cycle.
 export function openCycleTrace(directory: string, cycleId: string): { sink: TraceSink; close(): void } {
@@ -754,22 +896,40 @@ export type ModelCycleOptions = {
   readonly model: ModelAdapter;
   // For context summaries inside a cycle.
   readonly lightModel?: ModelAdapter;
+  readonly reporterModel?: ModelAdapter;
   readonly limits?: Partial<RunLimits>;
   readonly contextBudget?: ContextBudget;
   // Directory for one trace file per cycle; omitted disables cycle traces.
   readonly traceDirectory?: string;
   readonly environment?: ManagerEnvironment;
+  readonly sandbox?: { readonly executor: CommandExecutor; createWorkspace(): Promise<ManagedWorkspace> };
 };
 
 // A cycle is one agent run of the manager with only the manager tools; the situation is its input.
 export function createModelCycle(options: ModelCycleOptions): CycleRunner {
   return async ({ cycleId, situation, ops, signal }) => {
+    let workspace: Promise<ManagedWorkspace> | undefined;
+    const sandbox = options.sandbox;
+    const workspaceOf = async () => (await (workspace ??= sandbox!.createWorkspace())).workspace;
+    const environment: ManagerEnvironment | undefined = sandbox ? {
+      name: options.environment?.name ?? "sandbox",
+      sections: [],
+      ...options.environment,
+      tools: [
+        ...(options.environment?.tools ?? []),
+        createCommandTool<ManagerToolContext>({
+          executor: sandbox.executor, workspaceOf,
+          environmentNotes: ["Commands and file tools share the temporary Manager workspace. It starts empty and is deleted when this cycle ends. It is not the owner's checkout and cannot write host files."],
+        }),
+        ...createFileTools<ManagerToolContext>({ workspaceOf }),
+      ],
+    } : options.environment;
     const capabilities = ops.capabilities();
-    const tools = createManagerTools(ops.agents(), { capabilities, ...(options.environment ? { environment: options.environment } : {}) });
+    const tools = createManagerTools(ops.agents(), { capabilities, ...(environment ? { environment } : {}), ...(options.reporterModel ? { reporterModel: options.reporterModel } : {}) });
     const trace = options.traceDirectory ? openCycleTrace(options.traceDirectory, cycleId) : undefined;
     try {
       const result = await runToCompletion({
-        agent: new ManagerAgent(capabilities, options.environment),
+        agent: new ManagerAgent(capabilities, environment, !!options.reporterModel),
         model: options.model,
         ...(options.lightModel ? { lightModel: options.lightModel } : {}),
         tools,
@@ -787,6 +947,7 @@ export function createModelCycle(options: ModelCycleOptions): CycleRunner {
       return { status: result.status, summary: result.finalText, ...(result.error ? { error: result.error } : {}), usage: result.usage };
     } finally {
       trace?.close();
+      await workspace?.then((managed) => managed.dispose(), () => undefined);
     }
   };
 }

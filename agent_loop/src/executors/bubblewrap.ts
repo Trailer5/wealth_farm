@@ -203,6 +203,7 @@ export class BubblewrapExecutor implements CommandExecutor {
         args: this.buildArgs(workspace, request, unitName),
         timeoutMs: request.timeoutMs,
         maxOutputBytes: request.maxOutputBytes,
+        stdoutFd: request.stdoutFd,
         stop: () => runProcess(systemctlBinary, ["kill", "--signal=SIGKILL", `${unitName}.scope`]),
         unavailableMessage: "bubblewrap executor unavailable",
       },

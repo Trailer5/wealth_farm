@@ -116,10 +116,10 @@ export class Workspace {
     }
   }
 
-  async readText(absolute: string, maxBytes: number): Promise<string> {
+  async #openReadableFile(absolute: string) {
     let handle;
     try {
-      handle = await open(absolute, constants.O_RDONLY | constants.O_NOFOLLOW);
+      handle = await open(absolute, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     } catch (error) {
       if (errorCode(error) === "ELOOP") throw new WorkspacePathError("refusing to read through a symbolic link");
       throw error;
@@ -127,10 +127,89 @@ export class Workspace {
     try {
       const info = await handle.stat();
       if (!info.isFile()) throw new WorkspacePathError(`${this.toRelative(absolute)} is not a regular file`);
+      return { handle, info };
+    } catch (error) {
+      await handle.close();
+      throw error;
+    }
+  }
+
+  async *readTextLineChunks(absolute: string, signal?: AbortSignal): AsyncGenerator<readonly string[]> {
+    signal?.throwIfAborted();
+    const { handle } = await this.#openReadableFile(absolute);
+    const stream = handle.createReadStream({ autoClose: false, encoding: "utf8", signal });
+    let pending = "";
+    try {
+      for await (const chunk of stream as AsyncIterable<string>) {
+        if (chunk.includes("\0")) throw new WorkspacePathError(`${this.toRelative(absolute)} looks like a binary file`);
+        const lines = chunk.split("\n");
+        lines[0] = pending + lines[0];
+        pending = lines.pop()!;
+        if (lines.length > 0) yield lines;
+      }
+      yield [pending];
+    } finally {
+      stream.destroy();
+      await handle.close();
+    }
+  }
+
+  async readText(absolute: string, maxBytes: number): Promise<string> {
+    const { handle, info } = await this.#openReadableFile(absolute);
+    try {
       if (info.size > maxBytes) throw new WorkspacePathError(`${this.toRelative(absolute)} is larger than ${maxBytes} bytes`);
       const buffer = await handle.readFile();
       if (buffer.subarray(0, 8192).includes(0)) throw new WorkspacePathError(`${this.toRelative(absolute)} looks like a binary file`);
       return buffer.toString("utf8");
+    } finally {
+      await handle.close();
+    }
+  }
+
+  async copyTextFile(absolute: string, destination: string, signal?: AbortSignal): Promise<void> {
+    signal?.throwIfAborted();
+    const source = await this.resolve(this.toRelative(absolute));
+    const { handle } = await this.#openReadableFile(source);
+    let created = false;
+    try {
+      const output = await open(destination, "wx", 0o600);
+      created = true;
+      const stream = handle.createReadStream({ autoClose: false, signal });
+      const decoder = new TextDecoder("utf-8", { fatal: true });
+      try {
+        for await (const chunk of stream as AsyncIterable<Buffer>) {
+          if (chunk.includes(0)) throw new WorkspacePathError(`${this.toRelative(source)} looks like a binary file`);
+          decoder.decode(chunk, { stream: true });
+          await output.writeFile(chunk);
+        }
+        decoder.decode();
+        signal?.throwIfAborted();
+      } finally {
+        stream.destroy();
+        await output.close();
+      }
+    } catch (error) {
+      if (created) await rm(destination, { force: true });
+      throw error;
+    } finally {
+      await handle.close();
+    }
+  }
+
+  async readTextPreview(absolute: string, maxBytes: number): Promise<{ content: string; truncated: boolean }> {
+    const { handle } = await this.#openReadableFile(absolute);
+    try {
+      const buffer = Buffer.alloc(maxBytes + 1);
+      let end = 0;
+      while (end < buffer.length) {
+        const { bytesRead } = await handle.read(buffer, end, buffer.length - end, end);
+        if (bytesRead === 0) break;
+        end += bytesRead;
+      }
+      if (buffer.subarray(0, end).includes(0)) throw new WorkspacePathError(`${this.toRelative(absolute)} looks like a binary file`);
+      const truncated = end > maxBytes;
+      const content = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(buffer.subarray(0, Math.min(end, maxBytes)), { stream: truncated });
+      return { content, truncated };
     } finally {
       await handle.close();
     }

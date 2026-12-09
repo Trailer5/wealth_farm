@@ -1,7 +1,7 @@
 import MarkdownIt from "markdown-it";
-import { ClipboardCopy, GitCompare, PanelBottomOpen, PanelRightOpen, RefreshCw, X, createElement as icon } from "lucide";
+import { ClipboardCopy, ExternalLink, GitCompare, RefreshCw, X, createElement as icon } from "lucide";
 import {
-  calendarLocator, parseReviewResponse, REVIEW_CHOICES, REVIEW_VERSION, reviewFailure, WORKER_RUN_ID, WORKER_TASK_ID,
+  calendarLocator, parseReviewResponse, reportGroup, REVIEW_CHOICES, REVIEW_VERSION, reviewFailure, WORKER_RUN_ID, WORKER_TASK_ID,
   type Evidence, type ReportDetail, type ReportStatus, type ReviewChange, type ReviewRequest, type ReviewResponse,
 } from "../../review_contract/protocol.ts";
 
@@ -12,7 +12,7 @@ const reportId = app.dataset.report!;
 const taskId = app.dataset.task;
 const runId = app.dataset.run || undefined;
 const markdown = new MarkdownIt({ html: false, linkify: false }).disable(["link", "image", "autolink"]);
-const statusLabels: Record<ReportStatus, string> = { "awaiting-review": "待审", "for-info": "知会", reviewed: "已记录审阅", acknowledged: "已处理", closed: "已关闭" };
+const statusLabels: Record<ReportStatus, string> = { "awaiting-review": "待审", "for-info": "知会", reviewed: "已记录审阅", acknowledged: "已处理", closed: "已关闭", discarded: "已弃用" };
 const choiceLabels: Record<string, string> = { approve: "批准", revise: "退回", reject: "拒绝", pending: "待决定" };
 const evidenceReasons: Record<string, string> = { no_audit: "没有审计记录", no_deliverable: "没有代码交付", not_locked: "没有锁定已复核的提交" };
 
@@ -36,16 +36,15 @@ function button(label: string, run?: () => void, glyph?: SVGElement): HTMLButton
   return control;
 }
 
-function showTask(task: string, direction: "right" | "down", run?: string): void {
-  vscode.postMessage({ kind: "openTask", task, direction, run });
+function showTask(task: string, run?: string): void {
+  vscode.postMessage({ kind: "openTask", task, run });
 }
 
 function taskRow(task: string, label: string, run?: string): HTMLElement {
   const row = element("div", "inspect-row");
   row.append(element("span", "inspect-label", label));
   if (WORKER_TASK_ID.test(task) && (!run || WORKER_RUN_ID.test(run))) {
-    row.append(button("在右侧打开任务", () => showTask(task, "right", run), icon(PanelRightOpen)),
-      button("在下方打开任务", () => showTask(task, "down", run), icon(PanelBottomOpen)));
+    row.append(button("在新标签打开任务", () => showTask(task, run), icon(ExternalLink)));
   }
   return row;
 }
@@ -82,9 +81,9 @@ function renderedText(text: string, tasks: readonly { id: string; status: string
     for (const match of matches) {
       const id = match[0];
       fragment.append(node.data.slice(start, match.index));
-      const open = button(id, () => showTask(id, "right"));
+      const open = button(id, () => showTask(id));
       open.className = "inspect-link";
-      open.title = "在右侧打开任务";
+      open.title = "在新标签打开任务";
       fragment.append(open);
       start = match.index! + id.length;
     }
@@ -117,7 +116,7 @@ function send<Op extends ReviewRequest["op"]>(request: ReviewRequest & { op: Op 
 
 function message(response: Extract<ReviewResponse, { ok: false }>): string {
   switch (response.error.code) {
-    case "conflict": return "报告已更新。请刷新、核对新内容后再确认。";
+    case "conflict": return "报告已更新。请刷新并核对新内容。";
     case "not_found": return "找不到这份报告。";
     case "config_unavailable": return "审阅配置缺失或不可读。请检查 WSL Manager 配置和当前根目录的目标设置。";
     case "invalid_request": return "审阅内容无效，请核对决定项和批注。";
@@ -135,7 +134,6 @@ app.append(detail);
 let report: ReportDetail | undefined;
 let busy = false;
 let detailLoading = false;
-let confirming = false;
 let feedback = "";
 let failed = false;
 
@@ -149,7 +147,6 @@ async function loadDetail(): Promise<void> {
   if (busy || detailLoading) return;
   detailLoading = true;
   feedback = "";
-  confirming = false;
   renderDetail();
   const response = await send({ version: REVIEW_VERSION, op: "getReport", id: reportId });
   detailLoading = false;
@@ -186,18 +183,18 @@ function renderDetail(): void {
   if (feedback) detail.append(state(feedback, failed));
   if (stale) {
     const conflict = element("div", "notice");
-    conflict.append(state("报告已更新。核对当前内容后，可沿用草稿。", true), button("已核对，沿用草稿", () => {
+    conflict.append(state("报告已更新。核对当前内容后，可沿用草稿。", true), button("沿用草稿", () => {
       const ids = new Set(current.decisions.map(({ id }) => id));
       for (const id of draft.changes.keys()) if (!ids.has(id)) draft.changes.delete(id);
       draft.tag = current.tag;
       remember();
-      confirming = false;
       renderDetail();
     }));
     detail.append(conflict);
   }
-  const writable = app.dataset.writable === "true" && current.reviewWritable === true && current.status !== "closed";
+  const writable = app.dataset.writable === "true" && current.reviewWritable === true && current.status !== "closed" && current.status !== "discarded";
   const editable = writable && !busy;
+  const active = reportGroup(current.status) === "active";
   const decisionHeading = element("h3", "section-title", "需要你决定");
   detail.append(decisionHeading);
   if (!current.decisions.length) detail.append(state("这份报告没有决定项。"));
@@ -235,7 +232,7 @@ function renderDetail(): void {
       if (changedComment !== undefined || changedDecision) draft.changes.set(decision.id, { id: decision.id, decision: changedDecision, comment: changedComment });
       else draft.changes.delete(decision.id);
       remember();
-      cancelConfirmation();
+      updateSubmit();
     };
     select.addEventListener("change", changeDraft);
     comment.addEventListener("input", changeDraft);
@@ -251,27 +248,17 @@ function renderDetail(): void {
   comment.maxLength = 4_000;
   comment.value = draft.comment ?? "";
   comment.disabled = !editable;
-  comment.addEventListener("input", () => { draft.comment = comment.value; remember(); cancelConfirmation(); });
+  comment.addEventListener("input", () => { draft.comment = comment.value; remember(); updateSubmit(); });
   const bar = element("div", "save-bar");
-  const confirmCallout = state("此操作只记录审阅，不合入代码或唤醒 Manager。");
-  confirmCallout.hidden = !confirming;
   const dirty = () => draft.changes.size > 0 || Boolean(draft.comment?.trim());
-  const label = () => busy ? "正在记录…" : confirming ? "确认记录" : "记录审阅";
-  const submit = button(label(), () => {
-    if (!confirming) { confirming = true; renderDetail(); return; }
-    void saveDraft(current.id, draft);
-  });
-  const cancel = button("取消", () => { cancelConfirmation(); });
+  const submit = button(busy ? "正在记录…" : "记录审阅", () => { void saveDraft(current.id, draft); });
+  submit.title = active ? "可留空，记录后交由 Manager 处理" : "只记录审阅，不合入代码或唤醒 Manager";
   submit.className = "primary";
-  function cancelConfirmation(): void {
-    confirming = false;
-    confirmCallout.hidden = cancel.hidden = true;
-    submit.textContent = label();
-    submit.disabled = !editable || stale || draft.refreshRequired || !dirty();
+  function updateSubmit(): void {
+    submit.disabled = !editable || stale || draft.refreshRequired || (!active && !dirty());
   }
-  cancel.hidden = !confirming;
-  submit.disabled = !editable || stale || draft.refreshRequired || !dirty();
-  if (writable) { bar.append(confirmCallout, cancel, submit); detail.append(comment, bar); }
+  updateSubmit();
+  if (writable) { bar.append(submit); detail.append(comment, bar); }
   const references = element("details");
   references.open = current.tasks.length > 0;
   references.append(element("summary", "", `相关任务 · ${current.tasks.length}`));
@@ -287,8 +274,8 @@ function renderDetail(): void {
 }
 
 async function saveDraft(id: string, draft: Draft): Promise<void> {
+  if (busy || detailLoading || report?.id !== id || report.tag !== draft.tag || draft.refreshRequired) return;
   busy = true;
-  confirming = false;
   feedback = "";
   renderDetail();
   const response = await send({ version: REVIEW_VERSION, op: "saveReview", id, tag: draft.tag, decisions: [...draft.changes.values()],
@@ -297,7 +284,7 @@ async function saveDraft(id: string, draft: Draft): Promise<void> {
   if (response.ok) {
     draftByReport.delete(id);
     report = response.data.report;
-    feedback = "审阅已记录，未合入代码。";
+    feedback = "审阅已记录，后续由 Manager 处理。";
     failed = false;
   } else {
     draft.refreshRequired = ["timeout", "conflict", "unavailable"].includes(response.error.code);
@@ -316,7 +303,7 @@ async function loadWorker(task: string): Promise<void> {
   const result = await send({ version: REVIEW_VERSION, op: "getTask", id: reportId, task, run: runId });
   reload.disabled = false;
   if (!result.ok) {
-    detail.replaceChildren(toolbar, state(result.error.code === "not_found" ? "找不到此报告关联的任务或运行。" : message(result), true));
+    detail.replaceChildren(toolbar, state(result.error.code === "not_found" ? "找不到此任务或运行。" : message(result), true));
     return;
   }
   const worker = result.data;
@@ -351,7 +338,9 @@ async function loadWorker(task: string): Promise<void> {
     record.append(element("summary", "", `${run.id === runId ? "已复核运行 · " : ""}${run.status} · ${run.at}`));
     if (run.error) record.append(state(run.error, true));
     if (run.answer) record.append(renderedText(run.answer));
-    for (const artifact of run.artifacts) record.append(element("h4", "", artifact.name), renderedText(artifact.summary));
+    for (const artifact of run.artifacts) {
+      record.append(element("h4", "", artifact.name), renderedText(artifact.summary));
+    }
     if (!run.answer && !run.error && !run.artifacts.length) record.append(state("暂无输出。"));
     detail.append(record);
   }

@@ -116,7 +116,7 @@ export type TraceRecord =
       readonly type: "model_call";
       readonly runId: string;
       readonly turn: number;
-      readonly purpose: "turn" | "summary" | "final_answer";
+      readonly purpose: "turn" | "summary" | "final_answer" | "reporter";
       readonly model?: string;
       readonly messagesSent: number;
       readonly charsSent: number;
@@ -518,6 +518,7 @@ export async function* runAgent<TContext>(options: RunOptions<TContext>): AsyncG
     const execution: ToolExecution<TContext> = {
       runId,
       toolCallId: call.id,
+      turn: turns,
       signal: toolController.signal,
       context: options.context,
       scope,

@@ -4,33 +4,37 @@ import path from "node:path";
 import type { RunArtifact } from "../host/runs.ts";
 import { ManagerRuleError, type DiscoverySource } from "../manager/host.ts";
 import type { DeliverableFacts, DeliverableFile } from "../manager/types.ts";
-import { AGENT_BRANCH_PREFIX, gitSucceeds, hostGit, isValidBaseRef, type HostGitOptions } from "./git.ts";
-import { DEFAULT_AGENT_IDENTITY, type ChangeSet, type GitIdentity } from "./snapshot.ts";
+import { AGENT_BRANCH_PREFIX, DELIVERY_DELTA_ARGS, MERGED_ARCHIVE_PREFIX, gitSucceeds, hostGit, isValidBaseRef, type HostGitOptions } from "./git.ts";
+import { DEFAULT_AGENT_IDENTITY, type ChangeSet, type CommitSeries, type GitIdentity } from "./snapshot.ts";
 
 // The host side of developer work: agent commits become local agent/* branches, which the manager describes,
 // lands (tests only) or merges after the owner's approval. Nothing here pushes, and the owner's HEAD only moves on a merge.
 
 export type ImportedBranch = { readonly branch: string; readonly commits: number };
 
-export async function developerArtifacts(changes: ChangeSet, baseCommit: string, importBranch: (series: string) => Promise<ImportedBranch | null>, signal?: AbortSignal): Promise<RunArtifact[]> {
+export async function developerArtifacts(changes: ChangeSet, baseCommit: string, importBranch: (series: CommitSeries) => Promise<ImportedBranch | null>, signal?: AbortSignal): Promise<RunArtifact[]> {
   signal?.throwIfAborted();
-  if (!changes.patch.trim()) return [];
-  let note: string;
+  if (!changes.patch.trim() && !changes.truncated && !changes.series) return [];
+  let imported: ImportedBranch | null = null;
+  let failure: string | undefined;
   if (!changes.series) {
-    note = `No branch created: ${changes.seriesSkipped ?? "no commits to import"}.`;
+    failure = changes.seriesSkipped ?? "no commits to import";
   } else {
     try {
-      const imported = await importBranch(changes.series);
-      if (!imported) signal?.throwIfAborted();
-      note = imported
-        ? `Local branch ${imported.branch} (${imported.commits} commit${imported.commits === 1 ? "" : "s"} on ${baseCommit.slice(0, 10)}); not pushed.`
-        : "No branch created: no commits to import.";
+      imported = await importBranch(changes.series);
+      if (!imported) {
+        signal?.throwIfAborted();
+        failure = "no commits to import";
+      }
     } catch (error) {
       signal?.throwIfAborted();
-      note = `No branch created: ${(error instanceof Error ? error.message : String(error)).slice(0, 300)}`;
+      failure = (error instanceof Error ? error.message : String(error)).slice(0, 300) || "Git import failed";
     }
   }
-  return [{ name: "changes.patch", mediaType: "text/x-diff", summary: `${note}\n${changes.stat}`, content: changes.patch, truncated: changes.truncated }];
+  const note = imported
+    ? `Local branch ${imported.branch} (${imported.commits} commit${imported.commits === 1 ? "" : "s"} on ${baseCommit.slice(0, 10)}); not pushed.`
+    : `No branch created: ${failure}`;
+  return [{ name: "changes.patch", mediaType: "text/x-diff", summary: `${note}\n${changes.stat}`, content: changes.patch, truncated: changes.truncated, ...(failure ? { exportError: note } : {}) }];
 }
 
 // Applies the agent's patch series on top of the commit the sandbox copy came from and records it as a local branch.
@@ -40,7 +44,7 @@ export async function developerArtifacts(changes: ChangeSet, baseCommit: string,
 export async function importAgentBranch(options: {
   readonly projectRoot: string;
   readonly baseCommit: string;
-  readonly series: string;
+  readonly series: CommitSeries;
   readonly runId: string;
   readonly sessionId?: string;
   // Trailer naming the session in each commit; it identifies the session's branch on later runs.
@@ -53,7 +57,8 @@ export async function importAgentBranch(options: {
 }): Promise<ImportedBranch | null> {
   const { projectRoot, baseCommit, runId, sessionId, signal } = options;
   signal?.throwIfAborted();
-  if (!options.series.trim()) return null;
+  const { series } = options;
+  if (typeof series === "string" ? !series.trim() : series.bytes === 0) return null;
   const git = (cwd: string, args: readonly string[], gitOptions?: HostGitOptions) => hostGit(cwd, args, { ...gitOptions, signal });
   const identity = options.identity ?? DEFAULT_AGENT_IDENTITY;
   const day = (options.now ?? new Date()).toISOString().slice(0, 10).replace(/-/g, "");
@@ -83,13 +88,19 @@ export async function importAgentBranch(options: {
   try {
     await git(projectRoot, ["worktree", "add", "--quiet", "--detach", worktree, baseCommit]);
     try {
-      await git(worktree, [...as, "am", "--quiet", "--whitespace=nowarn"], { input: options.series, ...(env ? { env } : {}) });
+      await git(worktree, [...as, "am", "--quiet", "--whitespace=nowarn"], {
+        ...(typeof series === "string" ? { input: series } : { inputFd: series.inputFd }), ...(env ? { env } : {}),
+      });
     } catch (error) {
       await hostGit(worktree, ["am", "--abort"]).catch(() => undefined);
       throw error;
     }
     const applied = (await git(worktree, ["rev-list", "--reverse", `${baseCommit}..HEAD`])).split("\n").filter(Boolean);
     signal?.throwIfAborted();
+    if (typeof series !== "string") {
+      const digest = await git(worktree, ["--no-replace-objects", "-c", "core.quotePath=true", ...DELIVERY_DELTA_ARGS, baseCommit, "HEAD"], { hashStdout: true });
+      if (digest !== series.deltaSha256) throw new Error("imported changes do not match the developer workspace; branch not published");
+    }
     if (applied.length === 0) return null;
     // The patch headers are written by the agent, so authorship is replaced rather than trusted.
     let parent = baseCommit;
@@ -135,8 +146,7 @@ export async function describeBranch(projectRoot: string, name: string): Promise
 export type MergeResult = { readonly branch: string; readonly ok: boolean; readonly commit?: string; readonly alreadyMerged?: boolean; readonly message: string };
 export type Approval = { readonly title: string; readonly report: string; readonly decision: string; readonly by: string };
 
-// The approved commit of every squashed branch stays reachable here, out of `git branch` and plain `git log`.
-export const MERGED_ARCHIVE_PREFIX = "refs/agent-merged/";
+export { MERGED_ARCHIVE_PREFIX } from "./git.ts";
 
 function gitOutput(error: unknown): string {
   return String((error as { stdout?: unknown }).stdout ?? "");

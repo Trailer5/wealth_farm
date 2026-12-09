@@ -1,3 +1,4 @@
+import path from "node:path";
 import type { CommandExecutor } from "../executors/executor.ts";
 import type { ToolDefinition, ToolEffect } from "../tools/tool.ts";
 import type { Workspace } from "../workspace/workspace.ts";
@@ -5,7 +6,7 @@ import type { Workspace } from "../workspace/workspace.ts";
 export const COMMAND_TOOL_NAME = "run_command";
 
 export type CommandToolOptions<TContext> = {
-  workspaceOf(context: TContext): Workspace;
+  workspaceOf(context: TContext): Workspace | Promise<Workspace>;
   readonly executor: CommandExecutor;
   readonly defaultTimeoutSeconds?: number;
   readonly maxTimeoutSeconds?: number;
@@ -31,6 +32,7 @@ export function createCommandTool<TContext>(options: CommandToolOptions<TContext
       "Run a shell command with sh -c in an isolated sandbox whose working directory is the workspace.",
       "Files written in the workspace persist for the session; everything outside the workspace and /tmp is read-only.",
       "Use /tmp only for the current run_command call; write files needed by later calls to the workspace.",
+      "For long stdout and stderr, set outputFile to a new file under the workspace root, then page it with read_file. The parent directory must already exist.",
       "Background processes do not survive after the command returns.",
       ...(options.environmentNotes ?? []),
     ].join(" "),
@@ -46,21 +48,30 @@ export function createCommandTool<TContext>(options: CommandToolOptions<TContext
         command: { type: "string", minLength: 1, maxLength: 20_000 },
         cwd: { type: "string", maxLength: 1024, description: "Working directory relative to the workspace root." },
         timeoutSeconds: { type: "integer", minimum: 1, maximum: maxTimeout },
+        outputFile: { type: "string", minLength: 1, maxLength: 1024, description: "New workspace-relative file capturing both stdout and stderr." },
       },
     },
     async execute(input, execution) {
-      const workspace = options.workspaceOf(execution.context);
+      const workspace = await options.workspaceOf(execution.context);
+      execution.signal.throwIfAborted();
       const cwd = await workspace.resolve((input.cwd as string | undefined) ?? ".");
       const timeoutSeconds = (input.timeoutSeconds as number | undefined) ?? defaultTimeout;
+      const command = input.command as string;
+      const output = typeof input.outputFile === "string" ? workspace.toRelative(await workspace.resolve(input.outputFile)) : undefined;
+      if (output === ".") return { content: "Error: outputFile must name a new file.", isError: true };
+      const argv = output === undefined ? ["sh", "-c", command] : [
+        "sh", "-c", 'set -C\nexec sh -c "$1" > "$2" 2>&1', "capture-output", command, path.posix.join(workspace.mountPath, output),
+      ];
       const result = await options.executor.run(
         workspace,
-        { argv: ["sh", "-c", input.command as string], cwd, timeoutMs: timeoutSeconds * 1000, maxOutputBytes },
+        { argv, cwd, timeoutMs: timeoutSeconds * 1000, maxOutputBytes },
         execution.signal,
       );
       const status = result.timedOut ? `timed out after ${timeoutSeconds}s` : `exit code ${result.exitCode}`;
-      const truncated = result.outputTruncated ? `\n[output truncated at ${maxOutputBytes} bytes per stream]` : "";
+      const truncated = result.outputTruncated ? `\n[preview truncated at ${maxOutputBytes} bytes per stream; use outputFile for complete output on a subsequent invocation]` : "";
+      const saved = output === undefined ? "" : `\n[output file: ${output}; use read_file]`;
       return {
-        content: `${status} (${result.durationMs}ms)${section("stdout", result.stdout)}${section("stderr", result.stderr)}${truncated}`,
+        content: `${status} (${result.durationMs}ms)${section("stdout", result.stdout)}${section("stderr", result.stderr)}${truncated}${saved}`,
         isError: result.timedOut || result.exitCode !== 0,
       };
     },

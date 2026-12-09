@@ -69,6 +69,7 @@ export async function overview(store: ManagerStore, configFile: string, manager:
   }
   return {
     consoleRevision: 1,
+    reviewHandoff: true,
     ...(runtime ? { runtime } : {}),
     state: service === "deactivating" ? "stopping" : host ? (host.cycle.running ? "running" : host.paused ? "paused" : "waiting") :
       service === "failed" ? "failed" : service === "active" && !manager.run ? "paused" :

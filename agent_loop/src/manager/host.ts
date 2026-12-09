@@ -1,19 +1,25 @@
 import { randomUUID } from "node:crypto";
-import { mkdir, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { lstat, mkdir, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import type { Usage } from "../core/types.ts";
 import { isProcessAlive } from "../core/ownership.ts";
+import { EVIDENCE_PAGE_CHARS, pageEvidence, type EvidencePageInput } from "../tools/evidence.ts";
 import { HealthMonitor, type HealthSource, type MonitorStatus } from "./monitor.ts";
 import { acknowledgeReview, closeReport, parseReport, renderDeliverables, type DraftDecision, type DraftFinding, type ReportDraft } from "./reports.ts";
 import { ManagerNotFoundError, ReportConflictError, type ManagerStore, type StoredReport } from "./store.ts";
+import { readCycleTracePage } from "./trace-reader.ts";
 import {
+  DUTY_CHECK_OUTCOMES,
   REVIEWABLE_STATUSES,
   SETTING_LIMITS,
   type CycleRecord,
   type DeliverableFacts,
   type DeliverableFile,
+  type DutyCheck,
+  type DutyCheckOutcome,
   type ItemAudit,
+  type ManagerDuty,
   type ManagerSettings,
   type ManagerState,
   type ReportAudit,
@@ -23,6 +29,7 @@ import {
   type SettingsSource,
   type Task,
   type TaskOrigin,
+  type TaskReviewInput,
   type TaskStatus,
   type TunableSettings,
 } from "./types.ts";
@@ -37,7 +44,6 @@ export const MANAGER_LIMITS = Object.freeze({
   attemptsPerRevision: 3,
   notesChars: 12_000,
   lessonsChars: 8_000,
-  answerChars: 30_000,
   decisionsPerReport: 10,
   findingsPerReport: 5,
   itemDetailChars: 12_000,
@@ -93,6 +99,11 @@ export type ReportInput = {
 };
 // keptOpen: replaced reports the owner changed meanwhile, left open so their changes are seen.
 export type WrittenReport = ReportMeta & { readonly replaced: readonly string[]; readonly keptOpen: readonly string[] };
+export type InfoReportEligibility = {
+  readonly eligible: boolean;
+  readonly lastReportAt: string | null;
+  readonly nextEligibleAt: string | null;
+};
 
 // What the manager's tools can do; implemented by the host so every rule is enforced in one place.
 export type ManagerOps = {
@@ -102,15 +113,21 @@ export type ManagerOps = {
   landChanges(deliverable: string, note: string): Promise<string>;
   listTasks(): Promise<Task[]>;
   listTaskSummaries?(status?: TaskStatus): { tasks: Pick<Task, "id" | "agent" | "status" | "revision" | "attempt" | "title">[]; omitted: number } | undefined;
+  listTaskPage?(status: TaskStatus | undefined, before: number | undefined, limit: number): Pick<Task, "id" | "agent" | "status" | "revision" | "attempt" | "title">[] | undefined;
   getTask(id: string): Promise<Task>;
   createTask(input: { title: string; agent: string; instructions: string; origin: TaskOrigin; attachments?: readonly string[] }): Promise<Task>;
   updateTask(id: string, change: { title?: string; instructions?: string; attachments?: readonly string[]; note: string }): Promise<Task>;
   cancelTask(id: string, reason: string): Promise<Task>;
-  reviewTask(id: string, review: { verdict: "accept" | "retry" | "abandon"; note: string; guidance?: string }): Promise<Task>;
+  reviewTask(id: string, review: TaskReviewInput): Promise<Task>;
+  recordDutyCheck?(id: string, status: DutyCheckOutcome, note: string): Promise<DutyCheck>;
   listReports(statuses?: Parameters<ManagerStore["listReports"]>[0], limit?: number): Promise<ReportSummary[]>;
+  listReportPage?(statuses: Parameters<ManagerStore["listReports"]>[0], before: string | undefined, limit: number): Promise<ReportSummary[]>;
   readReport(id: string): Promise<string>;
+  readReportPage?(id: string, input: EvidencePageInput): Promise<string>;
+  readCycleTrace?(cycleId: string | undefined, offset: number, signal: AbortSignal): Promise<string>;
+  getInfoReportEligibility?(): Promise<InfoReportEligibility>;
   writeReport(input: ReportInput): Promise<WrittenReport>;
-  acknowledgeReport(id: string, note: string): Promise<ReportMeta>;
+  acknowledgeReport(id: string, note: string, discard?: boolean): Promise<ReportMeta>;
   updateNotes(text: string): Promise<void>;
   setSchedule(patch: Partial<TunableSettings>, reason: string): Promise<ManagerSettings>;
   notifyOwner(reportId: string, reason: string): Promise<string>;
@@ -170,7 +187,6 @@ type View = {
 const ORIGIN_KINDS = ["discovery", "decision", "followup", "exploration"];
 const WEEK_MS = 7 * 24 * 3600 * 1000;
 const RETRY_AFTER_UNFINISHED_CYCLE_MS = 30 * 60_000;
-const ARTIFACT_PAGE_CHARS = 30_000;
 const DAY_MS = 24 * 3600 * 1000;
 
 function clip(text: string, limit: number): string {
@@ -246,6 +262,7 @@ export class ManagerHost implements ManagerOps {
   #cyclePromise: Promise<void> | undefined;
   #cycleAbort: AbortController | undefined;
   #cycleId: string | undefined;
+  #cycleDuties: Map<string, DutyCheck> | undefined;
   #cycleAgain = false;
   #wakeReasons: string[] = [];
   #lastCycleEndedAt = 0;
@@ -502,14 +519,16 @@ export class ManagerHost implements ManagerOps {
     return { paused: development > this.#settings.pauseAbovePendingReports, awaiting: waiting.length, development, monitoring };
   }
 
-  #skipReason(view: View, reasons: readonly string[], monitorPending: boolean): string | undefined {
-    if (monitorPending) return undefined;
+  #skipReason(view: View, reasons: readonly string[], monitorPending: boolean, hasDuties: boolean): string | undefined {
+    if (monitorPending || hasDuties) return undefined;
     if (reasons.some((reason) => reason === "host started" || reason.startsWith("requested"))) return undefined;
     const reviewed = view.reports.some((report) => report.status === "reviewed");
     const toReview = view.tasks.some((task) => REVIEWABLE_STATUSES.includes(task.status));
     if (reviewed || toReview) return undefined;
     if (!this.#settings.discovery) return "nothing to review and discovery is off";
-    if (this.#paused(view.reports).paused) return "nothing to review and discovery is paused";
+    if (this.#paused(view.reports).paused) {
+      return this.#discovery.length ? undefined : "nothing to review and no discovery signals are configured";
+    }
     if (view.tasks.some((task) => task.status === "queued")) return "nothing to review and queued tasks are still waiting for workers";
     return undefined;
   }
@@ -521,7 +540,10 @@ export class ManagerHost implements ManagerOps {
     const id = `C-${startedAt.replace(/[-:]/g, "").replace(/\.\d+Z$/, "Z")}-${randomUUID().slice(0, 4)}`;
     const record: CycleRecord = { id, reasons, startedAt };
     const monitorChanges: [string, string][] = [];
+    const checks = new Map<string, DutyCheck>();
     try {
+      const duties = await this.#store.readDuties();
+      for (const { id } of duties) checks.set(id, { id, status: "not-recorded" });
       await this.#reloadSettings();
       const view = await this.#view();
       const monitors = await this.#monitorStatuses();
@@ -529,13 +551,14 @@ export class ManagerHost implements ManagerOps {
         const change = monitorChange(monitor);
         if (change && view.state.monitorHandled?.[monitor.id] !== change) monitorChanges.push([monitor.id, change]);
       }
-      const skipped = this.#skipReason(view, reasons, monitorChanges.length > 0);
+      const skipped = this.#skipReason(view, reasons, monitorChanges.length > 0, duties.length > 0);
       if (skipped) {
         record.skipped = skipped;
       } else {
         this.#cycleAbort = new AbortController();
         this.#cycleId = id;
-        const situation = await this.#situation(view, reasons, id, monitors, new Set(monitorChanges.map(([id]) => id)));
+        this.#cycleDuties = checks;
+        const situation = await this.#situation(view, reasons, id, monitors, new Set(monitorChanges.map(([id]) => id)), duties);
         const outcome = await this.#cycle({ cycleId: id, situation, ops: this, signal: this.#cycleAbort.signal });
         record.status = outcome.status;
         record.summary = clip(outcome.summary, 4_000);
@@ -549,6 +572,8 @@ export class ManagerHost implements ManagerOps {
     } finally {
       this.#cycleAbort = undefined;
       this.#cycleId = undefined;
+      this.#cycleDuties = undefined;
+      if (checks.size) record.duties = [...checks.values()];
       record.finishedAt = this.#iso();
       this.#lastCycleEndedAt = this.#now().getTime();
       // A cycle cut short (model error, limit, crash) tries again soon, even when the regular interval is a day.
@@ -562,7 +587,7 @@ export class ManagerHost implements ManagerOps {
           state.monitorHandled = { ...state.monitorHandled, ...Object.fromEntries(monitorChanges) };
         }
       }).catch((error) => this.#log("error", `cycle state not saved: ${error}`));
-      await this.#event("cycle_finished", { cycle: id, reasons, status: record.status, skipped: record.skipped, error: record.error, ...(record.usage ? { usage: record.usage } : {}) });
+      await this.#event("cycle_finished", { cycle: id, reasons, status: record.status, skipped: record.skipped, error: record.error, ...(record.usage ? { usage: record.usage } : {}), ...(record.duties ? { duties: record.duties } : {}) });
       this.#log("info", `cycle ${id} ${record.skipped ? `skipped (${record.skipped})` : (record.status ?? "ended")}; next wake-up ${nextWakeAt}`);
     }
     await this.#dispatch();
@@ -589,11 +614,12 @@ export class ManagerHost implements ManagerOps {
     return lines.join("\n");
   }
 
-  async #situation(view: View, reasons: readonly string[], cycleId: string, monitors: readonly MonitorStatus[], pendingMonitors: ReadonlySet<string>): Promise<string> {
+  async #situation(view: View, reasons: readonly string[], cycleId: string, monitors: readonly MonitorStatus[], pendingMonitors: ReadonlySet<string>, duties: readonly ManagerDuty[]): Promise<string> {
     const settings = this.#settings;
     const { paused, development, monitoring } = this.#paused(view.reports);
     const since = this.#now().getTime() - DAY_MS;
     const sentToday = view.state.notifications.filter((item) => Date.parse(item.at) >= since).length;
+    const infoReport = this.#infoReportEligibility(view.state.lastReportAt);
     const objectives = await this.#store.readObjectives();
     const notes = await this.#store.readNotes();
     const sections: string[] = [
@@ -605,7 +631,8 @@ export class ManagerHost implements ManagerOps {
         `Time: ${this.#iso()}`,
         `Woken by: ${reasons.join("; ") || "unknown"}`,
         `Settings: wake-up every ${settings.wakeIntervalMin} min, discovery ${settings.discovery ? "on" : "off"}, concurrency ${settings.concurrency} (at most ${SETTING_LIMITS.concurrency.max}), of which exploration tasks may use ${this.#explorationSlots()}.`,
-        `Reports awaiting the owner's review: ${development} development, ${monitoring} monitoring. ${paused ? `Development discovery and exploration are paused above ${settings.pauseAbovePendingReports} development reports; finish existing work and act on reviewed reports. Authorized monitoring investigations and reports can continue.` : `Development discovery pauses when more than ${settings.pauseAbovePendingReports} development reports are waiting.`}`,
+        `Reports awaiting the owner's review: ${development} development, ${monitoring} monitoring. ${paused ? `New development discovery and exploration tasks are paused above ${settings.pauseAbovePendingReports} development reports. Continue read-only evidence checks, recurring duties, and authorized monitoring investigations; finish existing work and act on reviewed reports.` : `New development discovery and exploration tasks pause when more than ${settings.pauseAbovePendingReports} development reports are waiting.`}`,
+        `New information-only development report: ${infoReport.eligible ? "eligible now" : `eligible at ${infoReport.nextEligibleAt}`}. Replacements, reports with decisions, and monitoring reports do not wait for this window.`,
         this.#notifier
           ? `Urgent notifications used in the last 24 h: ${sentToday} of ${settings.maxNotificationsPerDay}.`
           : "No notification channel to the owner exists here.",
@@ -614,6 +641,15 @@ export class ManagerHost implements ManagerOps {
       `## Your ideas list\n${clip((await this.#store.readText(this.#store.paths.ideas)).trim() || "(empty)", MANAGER_LIMITS.notesChars)}`,
       await this.#weeklyStats(view),
     ];
+
+    if (duties.length) {
+      const previous = new Map(view.state.lastCycle?.duties?.map((check) => [check.id, check]));
+      const lines = duties.map(({ id, instructions }) => {
+        const last = previous.get(id);
+        return `- ${id}: ${instructions}${last ? `\n  Previous cycle: ${last.status}${"note" in last ? `: ${last.note}` : ""}` : ""}`;
+      });
+      sections.push(`## Owner's recurring duties\nRecord each check with record_duty_check, even if it yields no finding. If it cannot be checked, record what blocked it. Do not mark unchecked work as checked.\n${lines.join("\n")}`);
+    }
 
     if (monitors.length) {
       const lines = await Promise.all(monitors.map(async ({ id, status, stale, lastObservation, lastEvidence, incident }) => {
@@ -649,7 +685,7 @@ export class ManagerHost implements ManagerOps {
       }
       sections.push(`## Reports the owner reviewed: act on the decisions and comments, then acknowledge each one\n${blocks.join("\n\n")}`);
     }
-    const open = view.reports.filter((report) => report.status !== "reviewed" && report.status !== "closed" && report.pendingDecisions > 0);
+    const open = view.reports.filter((report) => !["reviewed", "closed", "discarded"].includes(report.status) && report.pendingDecisions > 0);
     if (open.length) {
       sections.push(
         `## Reports with decisions still pending (do not ask them again; to restate or rewrite one, replace the report)\n${open
@@ -658,7 +694,7 @@ export class ManagerHost implements ManagerOps {
       );
     }
     const requests: string[] = [];
-    for (const report of view.reports.filter((item) => item.status !== "reviewed" && item.status !== "closed" && item.decisions > 0)) {
+    for (const report of view.reports.filter((item) => !["reviewed", "closed", "discarded"].includes(item.status) && item.decisions > 0)) {
       const stored = await this.#store.readReport(report.id).catch(() => undefined);
       for (const decision of stored?.report.decisions ?? []) {
         if (decision.decision === "revise") requests.push(`- ${report.id} ${decision.id} ${oneLine(decision.title, 100)} (since ${report.updated}): ${oneLine(decision.comment, 300) || "(no comment)"}`);
@@ -679,7 +715,7 @@ export class ManagerHost implements ManagerOps {
     const queued = view.tasks.filter((task) => task.status === "queued");
     sections.push(`## Running\n${running.map((task) => this.#taskLine(task)).join("\n") || "(none)"}`);
     sections.push(`## Queued\n${queued.map((task) => this.#taskLine(task)).join("\n") || "(none)"}`);
-    const closed = view.tasks.filter((task) => ["accepted", "abandoned", "cancelled"].includes(task.status)).slice(-10);
+    const closed = view.tasks.filter((task) => ["accepted", "partially-accepted", "abandoned", "cancelled"].includes(task.status)).slice(-10);
     if (closed.length) sections.push(`## Recently closed tasks\n${closed.map((task) => this.#taskLine(task)).join("\n")}`);
 
     const lastReport = view.state.lastReportAt ? Date.parse(view.state.lastReportAt) : 0;
@@ -690,7 +726,7 @@ export class ManagerHost implements ManagerOps {
       sections.push(`## Since your last report (mention these under 知会)\n${changes.map((event) => `- ${event.at} ${event.type}: ${oneLine(JSON.stringify({ ...event, at: undefined, type: undefined }), 300)}`).join("\n")}`);
     }
 
-    if (settings.discovery && !paused && this.#discovery.length) {
+    if (settings.discovery && this.#discovery.length) {
       const signal = this.#cycleAbort?.signal ?? new AbortController().signal;
       const found: string[] = [];
       for (const source of this.#discovery) {
@@ -745,7 +781,7 @@ export class ManagerHost implements ManagerOps {
     }
     const decisions = new Map<string, number>();
     for (const report of view.reports) {
-      if (Date.parse(report.created) < since || !["reviewed", "acknowledged", "closed"].includes(report.status)) continue;
+      if (Date.parse(report.created) < since || !["reviewed", "acknowledged", "closed", "discarded"].includes(report.status)) continue;
       for (const decision of (await this.#store.readReport(report.id).catch(() => undefined))?.report.decisions ?? []) {
         decisions.set(decision.decision, (decisions.get(decision.decision) ?? 0) + 1);
       }
@@ -811,7 +847,7 @@ export class ManagerHost implements ManagerOps {
       const startedAt = this.#iso();
       let handle: WorkerHandle;
       try {
-        handle = this.#launcher.start({ task, runId, ...this.#workerInput(task) });
+        handle = this.#launcher.start({ task, runId, artifactDirectory: path.join(this.#store.paths.tasks, task.id, runId), ...this.#workerInput(task) });
       } catch (error) {
         task.runs.push({ runId, revision: task.revision, attempt: task.attempt, startedAt, finishedAt: startedAt, outcome: "failed", error: `worker did not start: ${error instanceof Error ? error.message : String(error)}` });
         task.status = "finished";
@@ -836,10 +872,16 @@ export class ManagerHost implements ManagerOps {
     await mkdir(directory, { recursive: true, mode: 0o700 });
     const saved = [];
     for (const artifact of outcome.artifacts) {
+      const original = artifact.storedFile && /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}\.txt$/.test(artifact.storedFile) ? path.join(directory, artifact.storedFile) : undefined;
+      if (original && (await lstat(original).catch(() => undefined))?.isFile()) {
+        saved.push({ name: artifact.name, summary: artifact.summary, truncated: false, file: path.relative(this.#store.root, original) });
+        continue;
+      }
       const name = artifact.name.replace(/[^A-Za-z0-9._-]/g, "_").replace(/^\.+/, "_").slice(0, 100) || "artifact";
       const file = path.join(directory, `${randomUUID()}-${name}`);
       await writeFile(file, artifact.content, { flag: "wx", mode: 0o600 });
-      saved.push({ name: artifact.name, summary: artifact.summary, truncated: artifact.truncated, file: path.relative(this.#store.root, file) });
+      const summary = artifact.storedFile ? `${artifact.summary}; the stored original is unavailable, only the inline preview was saved` : artifact.summary;
+      saved.push({ name: artifact.name, summary, truncated: artifact.truncated || Boolean(artifact.storedFile), file: path.relative(this.#store.root, file) });
     }
     return saved;
   }
@@ -856,7 +898,7 @@ export class ManagerHost implements ManagerOps {
       run.finishedAt = finishedAt;
       if (outcome.status) run.status = outcome.status;
       if (outcome.inputCommit && outcome.exitCode === 0 && !outcome.signal) run.inputCommit = outcome.inputCommit;
-      if (outcome.answer) run.answer = clip(outcome.answer, MANAGER_LIMITS.answerChars);
+      if (outcome.answer) run.answer = outcome.answer;
       const error = outcome.rejected ? `worker refused the task (${outcome.rejected.status}): ${outcome.rejected.error}` : outcome.error;
       if (error) run.error = error;
       if (outcome.turns !== undefined) run.turns = outcome.turns;
@@ -950,6 +992,10 @@ export class ManagerHost implements ManagerOps {
 
   listTaskSummaries(status?: TaskStatus) {
     return this.#store.toolTasks(status);
+  }
+
+  listTaskPage(status: TaskStatus | undefined, before: number | undefined, limit: number) {
+    return this.#store.toolTaskPage(status, before, limit);
   }
 
   async getTask(id: string): Promise<Task> {
@@ -1099,13 +1145,19 @@ export class ManagerHost implements ManagerOps {
     });
   }
 
-  async reviewTask(id: string, review: { verdict: "accept" | "retry" | "abandon"; note: string; guidance?: string }): Promise<Task> {
+  async reviewTask(id: string, review: TaskReviewInput): Promise<Task> {
     const note = requireText(review.note, "note", MANAGER_LIMITS.noteChars);
     const task = await this.#locked(id, async () => {
       const task = await this.getTask(id);
       if (!REVIEWABLE_STATUSES.includes(task.status)) throw new ManagerRuleError(`task ${id} is ${task.status}; only finished or interrupted tasks are reviewed`);
-      const statuses: Record<typeof review.verdict, TaskStatus> = { accept: "accepted", abandon: "abandoned", retry: "queued" };
-      if (!(review.verdict in statuses)) throw new ManagerRuleError("verdict must be accept, retry or abandon");
+      const statuses: Record<typeof review.verdict, TaskStatus> = { accept: "accepted", accept_partial: "partially-accepted", abandon: "abandoned", retry: "queued" };
+      if (!Object.hasOwn(statuses, review.verdict)) throw new ManagerRuleError("verdict must be accept, accept_partial, retry or abandon");
+      if (review.verdict === "accept") {
+        const run = task.runs.at(-1);
+        if (run?.outcome !== "completed" || run.revision !== task.revision || run.attempt !== task.attempt) {
+          throw new ManagerRuleError(`task ${id} has no completed current run; use accept_partial for usable evidence, retry, or abandon`);
+        }
+      }
       if (review.verdict === "retry") {
         if (task.attempt >= MANAGER_LIMITS.attemptsPerRevision) {
           throw new ManagerRuleError(`task ${id} already had ${task.attempt} attempts; change it with update_task or abandon it`);
@@ -1124,16 +1176,56 @@ export class ManagerHost implements ManagerOps {
     return task;
   }
 
+  async recordDutyCheck(id: string, status: DutyCheckOutcome, note: string): Promise<DutyCheck> {
+    if (!this.#cycleDuties?.has(id)) throw new ManagerRuleError(`duty ${id} is not configured for the current cycle`);
+    if (!DUTY_CHECK_OUTCOMES.includes(status)) throw new ManagerRuleError("duty status must be checked or blocked");
+    const check = { id, status, note: requireText(note, "note", MANAGER_LIMITS.noteChars) };
+    this.#cycleDuties.set(id, check);
+    return check;
+  }
+
   async listReports(statuses?: Parameters<ManagerStore["listReports"]>[0], limit?: number): Promise<ReportSummary[]> {
     return (await this.#store.listReports(statuses, limit)).reports;
   }
 
-  async readReport(id: string): Promise<string> {
+  async listReportPage(statuses: Parameters<ManagerStore["listReports"]>[0], before: string | undefined, limit: number): Promise<ReportSummary[]> {
+    return (await this.#store.listReports(statuses, limit, before)).reports;
+  }
+
+  async #reportEvidence(id: string) {
     const stored = await this.#store.readReport(id).catch(() => undefined);
     if (!stored) throw new ManagerRuleError(`report ${id} does not exist`);
-    this.#readRevisions.set(id, stored.report.meta.revision);
     const audit = await this.#store.readAudit(id);
-    return audit ? `${stored.text}\n\nYour audit record of this report (not shown to the owner):\n${JSON.stringify(audit, null, 1)}` : stored.text;
+    const text = audit ? `${stored.text}\n\nYour audit record of this report (not shown to the owner):\n${JSON.stringify(audit, null, 1)}` : stored.text;
+    return { text, revision: stored.report.meta.revision };
+  }
+
+  async readReport(id: string): Promise<string> {
+    const report = await this.#reportEvidence(id);
+    this.#readRevisions.set(id, report.revision);
+    return report.text;
+  }
+
+  async readReportPage(id: string, input: EvidencePageInput): Promise<string> {
+    const report = await this.#reportEvidence(id);
+    const page = pageEvidence(report.text, input);
+    this.#readRevisions.set(id, report.revision);
+    return page;
+  }
+
+  readCycleTrace(cycleId: string | undefined, offset: number, signal: AbortSignal): Promise<string> {
+    return readCycleTracePage(this.#store.paths.cycles, cycleId, offset, signal);
+  }
+
+  #infoReportEligibility(lastReportAt?: string): InfoReportEligibility {
+    if (!lastReportAt || !Number.isFinite(Date.parse(lastReportAt))) return { eligible: true, lastReportAt: null, nextEligibleAt: null };
+    const last = Date.parse(lastReportAt);
+    const next = last + (this.#options.minInfoReportGapMs ?? 6 * 3600_000);
+    return { eligible: this.#now().getTime() >= next, lastReportAt, nextEligibleAt: new Date(next).toISOString() };
+  }
+
+  async getInfoReportEligibility(): Promise<InfoReportEligibility> {
+    return this.#infoReportEligibility((await this.#store.readState()).lastReportAt);
   }
 
   async #draftItem(item: ReportItemInput): Promise<DraftDecision> {
@@ -1197,7 +1289,7 @@ export class ManagerHost implements ManagerOps {
       const stored = await this.#store.readReport(id).catch(() => undefined);
       if (!stored) throw new ManagerRuleError(`report ${id} does not exist`);
       if (stored.report.meta.incidentId !== incidentId) throw new ManagerRuleError("replace only development reports or reports of the same monitoring incident");
-      if (stored.report.meta.status === "closed") throw new ManagerRuleError(`report ${id} is already closed`);
+      if (stored.report.meta.status === "closed" || stored.report.meta.status === "discarded") throw new ManagerRuleError(`report ${id} is already ${stored.report.meta.status}`);
       replaced.push({ stored, audit: await this.#store.readAudit(id) });
     }
     const carried = this.#carryDecisions(decisionInputs, findingInputs, replaced);
@@ -1218,11 +1310,10 @@ export class ManagerHost implements ManagerOps {
       findings.push({ title: findingTitle, detail: detail ?? "", ...(audit ? { audit } : {}) });
     }
     if (incidentId === undefined && decisions.length === 0 && replaced.length === 0) {
-      const { lastReportAt } = await this.#store.readState();
-      const gap = this.#options.minInfoReportGapMs ?? 6 * 3600_000;
-      if (lastReportAt && this.#now().getTime() - Date.parse(lastReportAt) < gap) {
+      const eligibility = await this.getInfoReportEligibility();
+      if (!eligibility.eligible) {
         throw new ManagerRuleError(
-          `the previous report was less than ${Math.round(gap / 3600_000)} h ago; keep this in your notes and put it into the next report, replace the report whose comment it answers, or include a decision if the owner must act now`,
+          `the previous report sets the next information-only development report window at ${eligibility.nextEligibleAt}; keep this in your notes and put it into the next report, replace the report whose comment it answers, or include a decision if the owner must act now`,
         );
       }
     }
@@ -1296,7 +1387,7 @@ export class ManagerHost implements ManagerOps {
     return [...pending.entries()].filter(([source]) => !restated.has(source)).map(([, decision]) => decision);
   }
 
-  async acknowledgeReport(id: string, note: string): Promise<ReportMeta> {
+  async acknowledgeReport(id: string, note: string, discard = false): Promise<ReportMeta> {
     const text = requireText(note, "note", 4_000);
     try {
       const stored = await this.#store.updateReport(id, undefined, (source) => {
@@ -1309,9 +1400,9 @@ export class ManagerHost implements ManagerOps {
               : `the owner saved ${id} again after you read it (revision ${read} → ${current}); read it again and act on the new version first`,
           );
         }
-        return acknowledgeReview(source, text, this.#iso());
+        return acknowledgeReview(source, text, this.#iso(), discard);
       });
-      await this.#event("report_acknowledged", { report: id });
+      await this.#event(discard ? "report_discarded" : "report_acknowledged", { report: id });
       return stored.report.meta;
     } catch (error) {
       if (error instanceof ManagerNotFoundError) throw new ManagerRuleError(`report ${id} does not exist`);
@@ -1347,7 +1438,7 @@ export class ManagerHost implements ManagerOps {
       throw new ManagerRuleError(`task ${taskId} has no saved output ${JSON.stringify(file)}; use a file path listed in its runs`);
     }
     const start = Math.max(0, Math.floor(offset));
-    const found = await this.#store.readArtifact(taskId, file, start, ARTIFACT_PAGE_CHARS);
+    const found = await this.#store.readArtifact(taskId, file, start, EVIDENCE_PAGE_CHARS);
     if (!found) throw new ManagerRuleError(`saved output ${file} is missing`);
     const end = start + found.text.length;
     return `${found.text}\n\n[characters ${start}-${end} of ${found.total}${end < found.total ? `; continue with offset ${end}` : ""}]`;

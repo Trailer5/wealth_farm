@@ -8,7 +8,8 @@ const labels: Record<ManagerOverview["state"], string> = {
 };
 const commands = { wake: "立即唤醒", start: "启动 Manager", stop: "停止 Manager" } as const;
 type Row = { label: string; icon: string; description?: string; children?: Row[]; folder?: vscode.WorkspaceFolder };
-type Dependencies = { roots: () => readonly vscode.WorkspaceFolder[]; target: (folder: vscode.WorkspaceFolder) => Promise<Target | undefined>; canControl: () => boolean };
+type Dependencies = { roots: () => readonly vscode.WorkspaceFolder[]; target: (folder: vscode.WorkspaceFolder) => Promise<Target | undefined>;
+  canControl: () => boolean };
 
 function date(value: string | null): string {
   return value && Number.isFinite(Date.parse(value)) ? new Date(value).toLocaleString() : "—";
@@ -79,15 +80,11 @@ export function createOverview(context: vscode.ExtensionContext, dependencies: D
       if (!(action === "wake" ? current.data.canWake : action === "start" ? current.data.canStart : current.data.canStop)) {
         return void vscode.window.showWarningMessage(action === "start" ? "当前不能启动：需要已安装且绑定正确的正式服务处于停机状态。" : `当前状态不允许${commands[action]}。`);
       }
-      const confirm = action === "stop" ? await vscode.window.showWarningMessage("停止 Manager 会结束本轮调度，并可能中断仍在运行的 Worker。", { modal: true }, "停止") :
-        action === "start" ? await vscode.window.showWarningMessage("启动正式 Manager？它将按配置开始调度，可能调用模型。", { modal: true }, "启动") : "继续";
-      if (!confirm) return;
       const latest = await dependencies.target(folder);
       if (!dependencies.canControl() || latest?.config !== target.config || latest.runtimeRoot !== target.runtimeRoot) return;
       const result = await vscode.window.withProgress({ location: vscode.ProgressLocation.Window, title: commands[action] }, () =>
         requestWsl(target, { version: REVIEW_VERSION, op: "controlManager", action }, lifecycle.signal));
       if (!result.ok) void vscode.window.showWarningMessage(result.error.message);
-      else void vscode.window.showInformationMessage(`已发送操作：${commands[action]}。`);
     } finally {
       busy = false;
       refresh();

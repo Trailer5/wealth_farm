@@ -22,6 +22,7 @@ import {
   startDeveloperWorker,
   startWorkspaceWorker,
   WorkspaceManager,
+  WORKER_ARTIFACT_DIRECTORY_ENV,
   type ChatTurn,
   type CommandExecutor,
   type DeveloperRepo,
@@ -109,7 +110,7 @@ export function snapshotOptions(repository: RepositoryConfig, owner: RepoSnapsho
   };
 }
 
-async function localWorkspaceManager(config: HostConfig) {
+export async function localWorkspaceManager(config: HostConfig) {
   await checkDataDirectory(config.dataDir);
   await mkdir(config.dataDir, { recursive: true, mode: 0o700 });
   const dataDir = await realpath(config.dataDir);
@@ -224,6 +225,7 @@ export async function startLocalRun(config: HostConfig, request: LocalRunRequest
     };
     const worker: WorkspaceWorkerOptions<WorkspaceContext> = {
       managed: { ...managed, dispose }, executor: makeExecutor, run,
+      artifactDirectory: !options.hosted && request.managerTaskId ? options.env[WORKER_ARTIFACT_DIRECTORY_ENV] : undefined,
       toolOptions: { effect: config.network ? "external" : "write" },
       context: { workspace: managed.workspace }, skills, skillsPath: "/workspace/skills",
       readInputs: () => ({ files: inputs }),
@@ -238,6 +240,7 @@ export async function startLocalRun(config: HostConfig, request: LocalRunRequest
     const hosted = developer && repository ? await startDeveloperWorker({
       ...worker,
       agent: new DeveloperAgent(repository.project ? { project: repository.project } : {}),
+      repositoryRead: { projectRoot: repository.path, exclude: repository.exclude },
       async prepareRepository(executor, signal) {
         const { repo, inputCommit } = await resolveDeveloperSession(managed.workspace, {
           ...snapshotOptions(repository, sandboxOptions(config).user), executor, signal, baseRef: request.base, persistent,

@@ -1,7 +1,7 @@
 import { lstat, readFile, realpath } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { assertContextBudget, DEFAULT_SANDBOX_USER, validateHealthSource, validateTunables, type BubblewrapExecutorOptions, type ContextBudget, type EgressProxyOptions, type HealthSource, type HistoryLimits, type ManagerDevelopmentPolicy, type ManagerSettings, type ProjectProfile, type RepoDependency, type RepoSnapshotOptions, type RunLimits } from "../src/index.ts";
+import { assertContextBudget, DEFAULT_SANDBOX_USER, parseRunLimits, validateHealthSource, validateTunables, type BubblewrapExecutorOptions, type ContextBudget, type EgressProxyOptions, type HealthSource, type HistoryLimits, type ManagerDevelopmentPolicy, type ManagerSettings, type ProjectProfile, type RepoDependency, type RepoSnapshotOptions, type RunLimits } from "../src/index.ts";
 
 // The git repository developer workers copy, and where their result branches go.
 export type RepositoryConfig = Pick<RepoSnapshotOptions, "identity" | "maxFileBytes" | "maxTotalBytes"> & {
@@ -51,6 +51,7 @@ type EgressConfig = Pick<EgressProxyOptions, "denyCidrs" | "connectTimeoutMs" | 
 export type HostConfig = {
   readonly model: ModelConfig;
   readonly lightModel?: ModelConfig;
+  readonly reporterModel?: ModelConfig;
   readonly dataDir: string;
   readonly skills: readonly string[];
   readonly network: boolean;
@@ -132,7 +133,7 @@ function parseModelConfig(value: unknown, label: string): ModelConfig {
 
 export function parseHostConfig(value: unknown, configDirectory: string): HostConfig {
   const config = record(value, "config");
-  keys(config, ["model", "lightModel", "dataDir", "skills", "network", "sandbox", "egress", "instructions", "contextBudget", "historyLimits", "maxStoredAnswerChars", "maxConversationMessages", "repository", "manager"], "config");
+  keys(config, ["model", "lightModel", "reporterModel", "dataDir", "skills", "network", "sandbox", "egress", "instructions", "contextBudget", "historyLimits", "maxStoredAnswerChars", "maxConversationMessages", "repository", "manager"], "config");
   const model = parseModelConfig(config.model, "model");
   const dataDir = linuxPath(config.dataDir ?? ".agent-loop", configDirectory, "dataDir");
   if (/^\/mnt\/[a-z](?:\/|$)/i.test(dataDir)) throw new TypeError("dataDir must be on the WSL2 Linux filesystem, not a Windows drive under /mnt");
@@ -146,6 +147,7 @@ export function parseHostConfig(value: unknown, configDirectory: string): HostCo
   return {
     model,
     ...(config.lightModel === undefined ? {} : { lightModel: parseModelConfig(config.lightModel, "lightModel") }),
+    ...(config.reporterModel === undefined ? {} : { reporterModel: parseModelConfig(config.reporterModel, "reporterModel") }),
     dataDir,
     skills: ((config.skills ?? []) as unknown[]).map((entry) => linuxPath(entry, configDirectory, "skills entry")),
     network: config.network ?? false,
@@ -302,14 +304,7 @@ function parseDevelopmentPolicy(value: unknown): ManagerDevelopmentPolicy {
   };
 }
 
-export function parseRunLimits(value: unknown, label: string): Partial<RunLimits> {
-  const raw = record(value, label);
-  const fields = ["maxTurns", "maxToolCalls", "maxMinutes"] as const;
-  keys(raw, fields, label);
-  const { maxMinutes, ...limits } = integers(raw, fields, label);
-  if (maxMinutes !== undefined && maxMinutes * 60_000 > 2 ** 31 - 1) throw new TypeError(`${label}.maxMinutes exceeds the Node.js timer range`);
-  return { ...limits, ...(maxMinutes === undefined ? {} : { maxDurationMs: maxMinutes * 60_000 }) };
-}
+export { parseRunLimits };
 
 export async function readHostConfig(file: string): Promise<HostConfig> {
   let value: unknown;

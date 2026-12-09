@@ -1,11 +1,14 @@
 import type { Usage } from "../core/types.ts";
 
-// queued -> running -> finished | interrupted (awaiting the manager's review) -> accepted | abandoned | queued (retry).
+// queued -> running -> finished | interrupted (awaiting review) -> accepted | partially-accepted | abandoned | queued (retry).
 // cancelled ends a queued or running task. A changed task goes back to queued and its older results are superseded.
-export const TASK_STATUSES = ["queued", "running", "finished", "interrupted", "accepted", "abandoned", "cancelled"] as const;
+export const TASK_STATUSES = ["queued", "running", "finished", "interrupted", "accepted", "partially-accepted", "abandoned", "cancelled"] as const;
 export type TaskStatus = (typeof TASK_STATUSES)[number];
 export const REVIEWABLE_STATUSES: readonly TaskStatus[] = ["finished", "interrupted"];
 export const ACTIVE_STATUSES: readonly TaskStatus[] = ["queued", "running"];
+export const TASK_REVIEW_VERDICTS = ["accept", "accept_partial", "retry", "abandon"] as const;
+export type TaskReviewVerdict = (typeof TASK_REVIEW_VERDICTS)[number];
+export type TaskReviewInput = { readonly verdict: TaskReviewVerdict; readonly note: string; readonly guidance?: string };
 
 export type TaskOrigin = {
   // exploration: trying out one of the manager's own ideas, within the exploration share of the workers.
@@ -64,13 +67,13 @@ export type Task = {
   // Feedback for the next attempt, given when the manager asked for a retry.
   guidance?: string;
   cancelRequested?: { readonly at: string; readonly reason: string };
-  review?: { readonly at: string; readonly verdict: "accept" | "retry" | "abandon"; readonly note: string };
+  review?: { readonly at: string; readonly verdict: TaskReviewVerdict; readonly note: string };
   notes: TaskNote[];
   runs: TaskRun[];
 };
 
-export type ReportStatus = "awaiting-review" | "for-info" | "reviewed" | "acknowledged" | "closed";
-export const REPORT_STATUSES: readonly ReportStatus[] = ["awaiting-review", "for-info", "reviewed", "acknowledged", "closed"];
+export const REPORT_STATUSES = ["awaiting-review", "for-info", "reviewed", "acknowledged", "closed", "discarded"] as const;
+export type ReportStatus = (typeof REPORT_STATUSES)[number];
 export const DECISION_VALUES = ["pending", "approve", "reject", "revise"] as const;
 export type DecisionValue = (typeof DECISION_VALUES)[number];
 
@@ -140,6 +143,13 @@ export type SettingsSource = {
   update(patch: Partial<TunableSettings>): Promise<ManagerSettings>;
 };
 
+export type ManagerDuty = { readonly id: string; readonly instructions: string };
+export const DUTY_CHECK_OUTCOMES = ["checked", "blocked"] as const;
+export type DutyCheckOutcome = (typeof DUTY_CHECK_OUTCOMES)[number];
+export type DutyCheck = { readonly id: string } & (
+  { readonly status: DutyCheckOutcome; readonly note: string } | { readonly status: "not-recorded" }
+);
+
 export type CycleRecord = {
   readonly id: string;
   readonly reasons: readonly string[];
@@ -150,6 +160,7 @@ export type CycleRecord = {
   error?: string;
   usage?: Usage;
   skipped?: string;
+  duties?: DutyCheck[];
 };
 
 export type NotificationRecord = { readonly at: string; readonly reportId: string; readonly reason: string };

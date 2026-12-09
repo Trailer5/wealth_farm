@@ -1,19 +1,23 @@
 import assert from "node:assert/strict";
 import childProcess, { execFile, spawn, spawnSync, type SpawnOptions } from "node:child_process";
+import { createHash, randomBytes } from "node:crypto";
 import { once } from "node:events";
-import { watch } from "node:fs";
+import { watch, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
-import { mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
 import os from "node:os";
 import path from "node:path";
+import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import { describe, it } from "node:test";
 import { inspectUpgradeLayout, modelCredentials, parseHostConfig, readHostConfig, sandboxOptions } from "../node/config.ts";
 import { localRunBehavior, parseRunRequest, snapshotOptions, startLocalRun } from "../node/run.ts";
 import { parseArguments } from "../node/main.ts";
 import { platformChecks } from "../node/platform.ts";
-import { DEFAULT_CONTEXT_BUDGET, importAgentBranch, runStream, WorkspaceManager, type CommandExecutor, type ModelAdapter, type ModelRequest } from "../src/index.ts";
+import { runSupervised } from "../src/executors/executor.ts";
+import { DELIVERY_DELTA_ARGS, hostGit } from "../src/repo/git.ts";
+import { DEFAULT_CONTEXT_BUDGET, importAgentBranch, runStream, WORKER_ARTIFACT_DIRECTORY_ENV, WorkspaceManager, type CommandExecutor, type ModelAdapter, type ModelRequest } from "../src/index.ts";
 
 const model = { baseUrl: "https://example.test/v1/", model: "local-test-model" };
 
@@ -59,6 +63,12 @@ describe("standalone host configuration", () => {
       { model, skills: "skills" },
       { model, unknown: true },
     ]) assert.throws(() => parseHostConfig(bad, "/home/agent"), TypeError);
+  });
+
+  it("configures the Reporter with its own model and credentials", () => {
+    const config = parseHostConfig({ model, reporterModel: { ...model, model: "reporter", apiKeyEnv: "REPORTER_KEY" } }, "/home/agent");
+    assert.equal(config.reporterModel?.model, "reporter");
+    assert.equal(modelCredentials(config, { REPORTER_KEY: "reporter-fixture" }, config.reporterModel).apiKey, "reporter-fixture");
   });
 
   it("preserves default sandbox and snapshot restrictions with partial overrides", () => {
@@ -184,6 +194,40 @@ describe("standalone runs", () => {
     }
   });
 
+  it("retains oversized Manager worker artifacts in the granted directory, not in the temporary workspace", async (testContext) => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "agent-loop-retained-"));
+    testContext.after(() => rm(root, { force: true, recursive: true }));
+    const artifactDirectory = path.join(root, "artifacts");
+    const content = "checked output\n".repeat(25_000) + "last line\n";
+    const config = parseHostConfig({ model, dataDir: "state" }, root);
+    let turns = 0;
+    const run = await startLocalRun(config, parseRunRequest({ input: "write evidence", managerTaskId: "T-0001" }), {
+      signal: AbortSignal.timeout(5_000), env: { [WORKER_ARTIFACT_DIRECTORY_ENV]: artifactDirectory },
+      model: {
+        async generate() {
+          return ++turns === 1
+            ? { content: "", toolCalls: [{ id: "command-1", name: "run_command", arguments: '{"command":"write fixture"}' }], finishReason: "tool_calls" }
+            : { content: "done", toolCalls: [], finishReason: "stop" };
+        },
+      },
+      executor: {
+        name: "fixture",
+        async run(workspace, request) {
+          assert.equal(request.env, undefined);
+          await workspace.writeText(await workspace.resolve("output/result.txt"), content);
+          return { exitCode: 0, stdout: "written", stderr: "", durationMs: 1, timedOut: false, outputTruncated: false };
+        },
+      },
+    });
+    const lines = [];
+    for await (const line of runStream(run, run.runId)) lines.push(line);
+    assert.ok(lines.some((line) => line.kind === "result" && line.status === "completed"));
+    const artifact = lines.find((line) => line.kind === "artifact");
+    assert.ok(artifact?.truncated && artifact.storedFile && artifact.content.length < content.length);
+    assert.equal(await readFile(path.join(artifactDirectory, artifact.storedFile), "utf8"), content);
+    await assert.rejects(stat(run.workspacePath), { code: "ENOENT" });
+  });
+
   it("releases a session lock after input preparation fails", async () => {
     const directory = await mkdtemp(path.join(os.tmpdir(), "agent-loop-local-fail-"));
     try {
@@ -260,6 +304,138 @@ describe("standalone runs", () => {
     });
   }
 
+  for (const scenario of ["linear", "merge", "mismatch"] as const) it({
+    linear: "imports a complete binary series larger than 2 MiB with more than 50 commits",
+    merge: "imports edits introduced in a merge commit without dropping them",
+    mismatch: "refuses to publish a valid series whose delta does not match the workspace",
+  }[scenario], async () => {
+    const directory = await mkdtemp(path.join(os.tmpdir(), "agent-loop-large-delivery-"));
+    try {
+      const repo = path.join(directory, "repo");
+      await mkdir(repo);
+      const git = (cwd: string, ...args: string[]) => {
+        const output = spawnSync("git", ["-c", `safe.directory=${cwd}`, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.test", "-c", "commit.gpgsign=false", ...args], { cwd, encoding: "utf8" });
+        assert.equal(output.status, 0, output.stderr);
+        return output.stdout.trim();
+      };
+      git(repo, "init", "-q", ...(scenario === "merge" ? ["--object-format=sha256"] : []));
+      await writeFile(path.join(repo, "readme.txt"), "baseline\n");
+      if (scenario === "merge") await writeFile(path.join(repo, ".env"), "excluded fixture\n");
+      git(repo, "add", ".");
+      git(repo, "commit", "-qm", "Initial");
+      const base = git(repo, "rev-parse", "HEAD");
+      const worktrees = git(repo, "worktree", "list", "--porcelain");
+      let sandboxTree = "";
+      let exportedBytes = 0;
+      const executor: CommandExecutor = {
+        name: "isolated fixture",
+        async run(workspace, request, signal) {
+          const sandbox = path.join(workspace.root, "repo");
+          const result = await runSupervised({
+            binary: request.argv[0]!,
+            args: ["-c", `export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0='${sandbox}'\n${request.argv[2]!.replaceAll("/workspace/repo", sandbox)}`],
+            timeoutMs: request.timeoutMs, maxOutputBytes: request.maxOutputBytes, stdoutFd: request.stdoutFd,
+            stop: async () => undefined, unavailableMessage: "fixture unavailable",
+          }, signal);
+          if (request.stdoutFd !== undefined) {
+            sandboxTree = git(sandbox, "rev-parse", "HEAD^{tree}");
+            exportedBytes = (await stat(`/proc/self/fd/${request.stdoutFd}`)).size;
+            if (scenario === "mismatch") return { ...result, stderr: result.stderr.replace(/Agent-Delta: [0-9a-f]+/, `Agent-Delta: ${"0".repeat(64)}`) };
+          }
+          return result;
+        },
+      };
+      const config = parseHostConfig({ model, dataDir: "state", repository: { path: repo } }, directory);
+      const fakeModel: ModelAdapter = {
+        async generate() {
+          const sandbox = path.join(run.workspacePath!, "repo");
+          if (scenario === "merge") {
+            git(sandbox, "branch", "fixture-base");
+            git(sandbox, "switch", "-qc", "side");
+            await writeFile(path.join(sandbox, "source.txt"), "side branch\n");
+            git(sandbox, "add", "source.txt");
+            git(sandbox, "commit", "-qm", "Side change");
+            git(sandbox, "switch", "-q", "fixture-base");
+            git(sandbox, "merge", "--no-ff", "--no-commit", "side");
+            await writeFile(path.join(sandbox, "merge-only.txt"), "added during the merge\n");
+            git(sandbox, "add", "merge-only.txt");
+            git(sandbox, "commit", "-qm", "Merge changes");
+          } else if (scenario === "linear") {
+            await writeFile(path.join(sandbox, "blob.bin"), randomBytes(3 * 1024 * 1024));
+            git(sandbox, "add", "blob.bin");
+            git(sandbox, "commit", "-qm", "Binary payload");
+            for (let index = 1; index <= 51; index += 1) {
+              await writeFile(path.join(sandbox, "readme.txt"), `change ${index}\n`);
+              git(sandbox, "commit", "-qam", `Change ${index}`);
+            }
+          } else {
+            await writeFile(path.join(sandbox, "readme.txt"), "valid patch\n");
+            git(sandbox, "commit", "-qam", "Change readme");
+          }
+          return { content: "large delivery complete", toolCalls: [], finishReason: "stop" };
+        },
+      };
+      const run = await startLocalRun(config, parseRunRequest({ agent: "developer", input: "test" }), { signal: new AbortController().signal, env: {}, model: fakeModel, executor });
+      const lines = [];
+      for await (const line of runStream(run, run.runId)) lines.push(line);
+      const patch = lines.find((line) => line.kind === "artifact" && line.name === "changes.patch");
+      assert.ok(patch?.kind === "artifact");
+      const branch = /^Local branch (agent\/\S+) /.exec(patch.summary)?.[1];
+      if (scenario === "mismatch") {
+        assert.equal(branch, undefined);
+        assert.match(patch.summary, /imported changes do not match/);
+        assert.equal(git(repo, "branch", "--list", "agent/*"), "");
+        const result = lines.at(-1);
+        assert.ok(result?.kind === "result");
+        assert.equal(result.status, "artifact_error");
+        assert.equal(result.finalText, "large delivery complete");
+      } else {
+        assert.ok(branch, patch.summary);
+        assert.equal(git(repo, "rev-list", "--count", `${base}..${branch}`), scenario === "merge" ? "1" : "52");
+        if (scenario === "merge") {
+          assert.equal(git(repo, "show", `${branch}:merge-only.txt`), "added during the merge");
+          assert.equal(git(repo, "show", `${branch}:.env`), "excluded fixture");
+        } else {
+          assert.ok(exportedBytes > 2 * 1024 * 1024);
+          assert.equal(git(repo, "rev-parse", `${branch}^{tree}`), sandboxTree);
+        }
+      }
+      assert.equal(git(repo, "rev-parse", "HEAD"), base);
+      assert.equal(git(repo, "worktree", "list", "--porcelain"), worktrees);
+      assert.equal(git(repo, "status", "--porcelain"), "");
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
+  it("leaves no patch spool after the exporting worker is killed", async () => {
+    const directory = await mkdtemp(path.join(os.tmpdir(), "agent-loop-killed-spool-"));
+    const module = new URL("../src/repo/snapshot.ts", import.meta.url).href;
+    const child = spawn(process.execPath, ["--experimental-strip-types", "--disable-warning=ExperimentalWarning", "--input-type=module", "-e", `
+      import { writeSync } from 'node:fs';
+      import { collectChanges } from ${JSON.stringify(module)};
+      await collectChanges({ workspace: { root: '.' }, baselineCommit: 'a'.repeat(40) }, { async run(_workspace, request) {
+        if (request.stdoutFd === undefined) return { exitCode: 0, stdout: 'stat\\n=====PATCH=====\\npatch', stderr: '', outputTruncated: false };
+        writeSync(request.stdoutFd, Buffer.alloc(3 * 1024 * 1024, 97));
+        console.log('exporting');
+        await new Promise(resolve => setTimeout(resolve, 10_000));
+      } }, new AbortController().signal);
+    `], { env: { ...process.env, TMPDIR: directory }, stdio: ["ignore", "pipe", "ignore"] });
+    const closed = once(child, "close");
+    const lines = createInterface({ input: child.stdout });
+    try {
+      assert.deepEqual(await once(lines, "line", { signal: AbortSignal.timeout(5_000) }), ["exporting"]);
+      assert.ok(child.kill("SIGKILL"));
+      assert.deepEqual(await closed, [null, "SIGKILL"]);
+      assert.deepEqual(await readdir(directory), []);
+    } finally {
+      if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+      await closed;
+      lines.close();
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
   for (const existing of [false, true]) {
     it(`cancels standalone developer Git delivery before ${existing ? "updating" : "creating"} a branch`, async (test) => {
       const directory = await mkdtemp(path.join(os.tmpdir(), "agent-loop-import-cancel-"));
@@ -279,6 +455,7 @@ describe("standalone runs", () => {
         git("add", "readme.txt");
         git("commit", "-qm", "Change readme");
         const series = git("format-patch", "--stdout", `${baseCommit}..HEAD`);
+        const deltaSha256 = createHash("sha256").update(await hostGit(repo, ["-c", "core.quotePath=true", ...DELIVERY_DELTA_ARGS, baseCommit, "HEAD"])).digest("hex");
         git("switch", "-q", "-");
         if (existing) assert.ok(await importAgentBranch({ projectRoot: repo, baseCommit, series, runId: "seed", sessionId: "continued" }));
         const refs = () => git("for-each-ref", "--format=%(refname) %(objectname)", "refs/heads/agent/");
@@ -297,10 +474,11 @@ describe("standalone runs", () => {
         let commands = 0;
         const executor: CommandExecutor = {
           name: "synthetic",
-          async run() {
-            const stdout = [baseCommit, "readme changed\n=====PATCH=====\nsynthetic patch\n", `1\n=====SERIES=====\n${series}\n`][commands++];
+          async run(_workspace, request) {
+            const stdout = [baseCommit, "readme changed\n=====PATCH=====\nsynthetic patch\n", ""][commands++];
             assert.notEqual(stdout, undefined);
-            return { exitCode: 0, stdout, stderr: "", timedOut: false, outputTruncated: false, durationMs: 1 };
+            if (request.stdoutFd !== undefined) writeFileSync(request.stdoutFd, series);
+            return { exitCode: 0, stdout, stderr: request.stdoutFd === undefined ? "" : `Agent-Delta: ${deltaSha256}\n1\n`, timedOut: false, outputTruncated: false, durationMs: 1 };
           },
         };
         const fakeModel: ModelAdapter = {

@@ -16,7 +16,6 @@ $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '../../../..')).Path
 $manager = Join-Path $repoRoot 'manager.ps1'
 $reportId = 'R-20990101-001'
 $reportPath = Join-Path $repoRoot "temp/manager-review/$reportId.md"
-$calendarReportPath = $null
 $calendarScratch = $null
 $calendarTask = $null
 if (Test-Path -LiteralPath $reportPath) { throw "Smoke report already exists: $reportPath" }
@@ -138,6 +137,10 @@ if (process.argv[5] === "True") {
     await calendarStore.migrateToSQLite();
     await writeFile(`${root}/calendar.json`, JSON.stringify({ ...config, dataDir: calendarDir,
         manager: { ...config.manager, calendarReports: true } }));
+    const workDir = `${root}/calendar-work-state`;
+    await new ManagerStore(`${workDir}/manager`).init();
+    await writeFile(`${root}/calendar-work.json`, JSON.stringify({ ...config, dataDir: workDir,
+        manager: { ...config.manager, calendarWork: true } }));
 }
 '@
     $calendarEnabled = [string] $WithCalendar.IsPresent
@@ -221,12 +224,9 @@ if (process.argv[5] === "True") {
             throw "Calendar replay did not recover the archived report: $($first.status), $($replay.status)."
         }
         if ($sourceHash -ne (Get-FileHash -LiteralPath $database).Hash) { throw 'The Windows source database was modified.' }
-        $candidate = Join-Path $repoRoot "temp/manager-review/$($first.reportId).md"
-        if (Test-Path -LiteralPath $candidate) { throw 'Calendar smoke report path is already occupied.' }
-        $calendarReportPath = $candidate
-        $export = & $manager report $first.reportId @calendarOptions
-        if ($LASTEXITCODE -ne 0 -or $export -ne $calendarReportPath) { throw 'Unable to export archived calendar report.' }
-        $body = [IO.File]::ReadAllText($calendarReportPath)
+        $entry = "$linuxRoot/runtime/src/ai_harness/manager/runtime/main.ts"
+        $body = (& $wsl @wslArgs $Node --experimental-strip-types --disable-warning=ExperimentalWarning $entry manager report --config $calendarConfig --report $first.reportId) -join "`n"
+        if ($LASTEXITCODE -ne 0) { throw 'Unable to read archived calendar report.' }
         if ($body -notmatch 'CAL-[a-f0-9]{16}' -or -not $body.Contains($deadline) -or $body.Contains($marker) -or $body.Contains('private-calendar-node')) {
             throw 'Calendar report did not preserve the anonymous node and exact deadline.'
         }
@@ -238,6 +238,22 @@ if (process.argv[5] === "True") {
         if ($located.status -ne 'resolved' -or $located.node.task_id -ne 'private-calendar-node' -or $located.node.title -ne $marker -or
             $located.next_actions[0].operation -ne 'plan-show' -or $sourceHash -ne (Get-FileHash -LiteralPath $database).Hash) {
             throw 'The anonymous locator did not resolve to the original node without writes.'
+        }
+        $workOptions = $managerOptions.Clone()
+        $workOptions.Config = "$linuxRoot/calendar-work.json"
+        $briefFile = Join-Path $calendarScratch 'review.json'
+        $brief = @{ node = $locator; deadline = $deadline; objective = 'Compare the authorized fixture dates';
+            acceptance = 'State the difference with sources'; expiresAt = [DateTime]::UtcNow.AddMinutes(10).ToString('yyyy-MM-ddTHH:mm:ss.fffZ') }
+        [IO.File]::WriteAllText($briefFile, (ConvertTo-Json -InputObject @($brief) -Compress))
+        $published = & $manager calendar-publish @workOptions @sourceOptions -CalendarBriefFile $briefFile | ConvertFrom-Json
+        if ($LASTEXITCODE -ne 0 -or $published.status -ne 'published' -or $published.nodes -ne 1) { throw 'Calendar work publication failed.' }
+        $publishedText = (& $wsl @wslArgs /usr/bin/cat "$linuxRoot/calendar-work-state/manager/calendar-work.json") -join "`n"
+        if ($LASTEXITCODE -ne 0 -or $publishedText.Contains($marker) -or $publishedText.Contains('private-calendar-node')) {
+            throw 'Calendar work publication leaked original plan content.'
+        }
+        $snapshot = $publishedText | ConvertFrom-Json
+        if ($snapshot.rows[0].review.acceptance -ne $brief.acceptance -or $sourceHash -ne (Get-FileHash -LiteralPath $database).Hash) {
+            throw 'Approved calendar brief was not published without modifying the source.'
         }
         $unknownText = & $manager calendar-resolve @sourceOptions -CalendarLocator 'CAL-0000000000000000' -CalendarAt $stamp
         if ($LASTEXITCODE -ne 2 -or ($unknownText | ConvertFrom-Json).status -ne 'not_found') { throw 'Unknown locator was not rejected.' }
@@ -253,7 +269,7 @@ if (process.argv[5] === "True") {
         if ($code -ne 2 -or $result.status -ne 'archive_unverified' -or $record.status -ne 'archive_unverified' -or @($record.PSObject.Properties).Count -ne 1) {
             throw 'Unverified archive must fail without persisting raw CLI errors.'
         }
-        Write-Output 'Windows calendar snapshot, anonymous WSL delivery, dedup and local node resolution passed.'
+        Write-Output 'Windows calendar snapshot, anonymous WSL archive and work publication, dedup and local node resolution passed.'
     }
 
     $exported = & $manager report $reportId @managerOptions
@@ -331,6 +347,5 @@ if (process.argv[5] === "True") {
         if ($LASTEXITCODE -ne 0) { Write-Warning "Unable to remove smoke directory: $linuxRoot" }
     }
     Remove-Item -LiteralPath $dotenvFixture, $reportPath -ErrorAction SilentlyContinue
-    if ($calendarReportPath) { Remove-Item -LiteralPath $calendarReportPath -ErrorAction SilentlyContinue }
     if ($calendarScratch) { Remove-Item -LiteralPath $calendarScratch -Recurse -Force -ErrorAction SilentlyContinue }
 }

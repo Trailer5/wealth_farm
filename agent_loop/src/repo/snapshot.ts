@@ -1,20 +1,18 @@
 import { spawn } from "node:child_process";
-import { chown, copyFile, lchown, lstat, mkdtemp, rm, symlink } from "node:fs/promises";
+import { chown, copyFile, lchown, lstat, mkdtemp, open, rm, symlink, type FileHandle } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { BubblewrapExecutor, type BubblewrapExecutorOptions, type ReadOnlyBind } from "../executors/bubblewrap.ts";
 import type { CommandExecutor } from "../executors/executor.ts";
 import type { SandboxEgress } from "../network/sandbox-network.ts";
 import type { FileOwner, ManagedWorkspace, PersistentWorkspace, Workspace, WorkspaceManager } from "../workspace/workspace.ts";
-import { HOST_GIT_ARGS, resolveBaseCommit, hostGit } from "./git.ts";
+import { DELIVERY_DELTA_ARGS, HOST_GIT_ARGS, resolveBaseCommit, hostGit } from "./git.ts";
 
 // A developer workspace holds repo/: a copy of one commit of a git repository, with its own baseline commit.
 // The agent works and commits there inside the sandbox; the host collects the commits as a patch series.
 
 export const REPO_DIRECTORY = "repo";
 export const MAX_PATCH_BYTES = 1024 * 1024;
-export const MAX_SERIES_BYTES = 2 * 1024 * 1024;
-export const MAX_SERIES_COMMITS = 50;
 
 export type GitIdentity = { readonly name: string; readonly email: string };
 export const DEFAULT_AGENT_IDENTITY: GitIdentity = Object.freeze({ name: "Developer agent", email: "developer-agent@agent-loop.local" });
@@ -140,6 +138,7 @@ async function copySnapshot(workspace: Workspace, source: string, files: readonl
 function sandboxGit(identity: GitIdentity): string {
   return [
     "git",
+    "--no-replace-objects",
     "-c core.hooksPath=/dev/null",
     "-c core.fsmonitor=false",
     "-c core.quotePath=true",
@@ -151,13 +150,13 @@ function sandboxGit(identity: GitIdentity): string {
   ].join(" ");
 }
 
-function baselineScript(options: RepoSnapshotOptions): string {
+function baselineScript(options: RepoSnapshotOptions, objectFormat: "sha1" | "sha256"): string {
   const identity = options.identity ?? DEFAULT_AGENT_IDENTITY;
   const git = sandboxGit(identity);
   return [
     "set -e",
     `cd /workspace/${REPO_DIRECTORY}`,
-    "git init -q",
+    `git init -q --object-format=${objectFormat}`,
     ...(options.dependencies ?? []).filter((item) => item.link).map((item) => `printf '/%s\\n' '${item.link!.replace(/'/g, "")}' >> .git/info/exclude`),
     `git config user.name '${identity.name.replace(/'/g, "")}'`,
     `git config user.email '${identity.email.replace(/'/g, "")}'`,
@@ -199,11 +198,11 @@ export async function prepareDeveloperRepo(
     // git runs inside the sandbox so nothing in the agent-writable repository is ever interpreted on the host.
     const result = await options.executor.run(
       workspace,
-      { argv: ["sh", "-c", baselineScript(options)], cwd: workspace.root, timeoutMs: 120_000, maxOutputBytes: 16 * 1024 },
+      { argv: ["sh", "-c", baselineScript(options, baseCommit.length === 64 ? "sha256" : "sha1")], cwd: workspace.root, timeoutMs: 120_000, maxOutputBytes: 16 * 1024 },
       options.signal,
     );
     const baselineCommit = result.stdout.trim().split("\n").at(-1) ?? "";
-    if (result.exitCode !== 0 || !/^[0-9a-f]{40}$/.test(baselineCommit)) {
+    if (result.exitCode !== 0 || baselineCommit.length !== baseCommit.length || !/^[0-9a-f]+$/.test(baselineCommit)) {
       throw new Error(`baseline commit failed: ${(result.stderr || result.stdout).slice(0, 500)}`);
     }
     return { snapshot, baseCommit, ...(options.baseRef ? { baseRef: options.baseRef } : {}), baselineCommit };
@@ -248,9 +247,11 @@ export async function resolveDeveloperSession(
 
 export type PatchResult = { readonly stat: string; readonly patch: string; readonly truncated: boolean };
 
+export type CommitSeries = string | { readonly inputFd: number; readonly bytes: number; readonly deltaSha256: string; dispose(): Promise<void> };
+
 export type ChangeSet = PatchResult & {
   // git format-patch series of the agent's commits, for importing as a branch; absent when it cannot be imported.
-  readonly series?: string;
+  readonly series?: CommitSeries;
   readonly commits: number;
   readonly seriesSkipped?: string;
 };
@@ -258,6 +259,7 @@ export type ChangeSet = PatchResult & {
 // Uncommitted work is committed first, so the diff and the series describe the same final state.
 function changesScript(baseline: string, git: string): string {
   return [
+    "set -e",
     `cd /workspace/${REPO_DIRECTORY}`,
     `${git} add -A >/dev/null 2>&1`,
     `${git} diff --cached --quiet || ${git} commit -q --no-verify -m 'Uncommitted changes at the end of the run' >/dev/null`,
@@ -269,10 +271,20 @@ function changesScript(baseline: string, git: string): string {
 
 function seriesScript(baseline: string, git: string): string {
   return [
+    "set -e",
     `cd /workspace/${REPO_DIRECTORY}`,
-    `${git} rev-list --count ${baseline}..HEAD`,
-    "printf '=====SERIES=====\\n'",
-    `${git} format-patch --stdout --no-signature --binary --no-color --no-textconv ${baseline}..HEAD`,
+    `tip=$(${git} rev-parse --verify HEAD)`,
+    `merges=$(${git} rev-list --max-count=1 --merges ${baseline}.."$tip")`,
+    `if test -n "$merges" || ! ${git} merge-base --is-ancestor ${baseline} "$tip"; then`,
+    `  tip=$(${git} commit-tree "$tip^{tree}" -p ${baseline} -m 'Developer workspace changes')`,
+    "fi",
+    "delta=$(mktemp)",
+    "trap 'rm -f \"$delta\"' EXIT",
+    `${git} ${DELIVERY_DELTA_ARGS.join(" ")} ${baseline} "$tip" > "$delta"`,
+    "digest=$(sha256sum < \"$delta\")",
+    "printf 'Agent-Delta: %s\\n' \"${digest%% *}\" >&2",
+    `${git} rev-list --count ${baseline}.."$tip" >&2`,
+    `${git} format-patch --stdout --no-cover-letter --no-signature --binary --no-color --no-ext-diff --no-textconv ${baseline}.."$tip"`,
   ].join("\n");
 }
 
@@ -290,21 +302,47 @@ export async function collectChanges(
     signal,
   );
   signal.throwIfAborted();
-  if (diff.exitCode !== 0 && !diff.outputTruncated) throw new Error(`git diff failed: ${diff.stderr.slice(0, 500)}`);
-  const [stat = "", patch = ""] = diff.stdout.split("\n=====PATCH=====\n");
-  const result = { stat: stat.trim(), patch, truncated: diff.outputTruncated };
-  if (!patch.trim()) return { ...result, commits: 0 };
+  if (diff.exitCode !== 0) throw new Error(`git diff failed: ${diff.stderr.slice(0, 500)}`);
+  const separator = "\n=====PATCH=====\n";
+  const split = diff.stdout.indexOf(separator);
+  const result = { stat: (split < 0 ? diff.stdout : diff.stdout.slice(0, split)).trim(), patch: split < 0 ? "" : diff.stdout.slice(split + separator.length), truncated: diff.outputTruncated };
+  if (!result.patch.trim() && !result.truncated) return { ...result, commits: 0 };
 
-  const exported = await executor.run(
-    workspace.workspace,
-    { argv: ["sh", "-c", seriesScript(workspace.baselineCommit, git)], cwd: workspace.workspace.root, timeoutMs: 60_000, maxOutputBytes: MAX_SERIES_BYTES },
-    signal,
-  );
-  signal.throwIfAborted();
-  const [count = "", series = ""] = exported.stdout.split("=====SERIES=====\n");
-  const commits = Number(count.trim());
-  if (exported.exitCode !== 0 || !Number.isInteger(commits)) return { ...result, commits: 0, seriesSkipped: `could not export commits: ${exported.stderr.trim().slice(0, 300)}` };
-  if (exported.outputTruncated) return { ...result, commits, seriesSkipped: `the commits exceed ${MAX_SERIES_BYTES} bytes` };
-  if (commits > MAX_SERIES_COMMITS) return { ...result, commits, seriesSkipped: `more than ${MAX_SERIES_COMMITS} commits` };
-  return { ...result, commits, series };
+  const directory = await mkdtemp(path.join(os.tmpdir(), "agent-loop-series-"));
+  const file = path.join(directory, "commits.mbox");
+  let writer: FileHandle | undefined;
+  let reader: FileHandle | undefined;
+  let keep = false;
+  try {
+    try {
+      writer = await open(file, "wx", 0o600);
+      reader = await open(file, "r");
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+    const exported = await executor.run(
+      workspace.workspace,
+      { argv: ["sh", "-c", seriesScript(workspace.baselineCommit, git)], cwd: workspace.workspace.root, timeoutMs: 60_000, maxOutputBytes: MAX_PATCH_BYTES, stdoutFd: writer.fd },
+      signal,
+    );
+    signal.throwIfAborted();
+    const commits = Number(/^(\d+)\r?$/m.exec(exported.stderr)?.[1]);
+    const deltaSha256 = /^Agent-Delta: ([0-9a-f]{64})\r?$/m.exec(exported.stderr)?.[1];
+    if (exported.exitCode !== 0 || !Number.isSafeInteger(commits) || commits === 0 || !deltaSha256) {
+      return { ...result, commits: Number.isSafeInteger(commits) ? commits : 0, seriesSkipped: `could not export commits (exit ${exported.exitCode}): ${exported.stderr.trim().slice(0, 300)}` };
+    }
+    let { size: bytes } = await writer.stat();
+    if (bytes === 0) {
+      if (exported.outputTruncated || !exported.stdout.trim()) return { ...result, commits, seriesSkipped: "the executor did not capture the complete commit series" };
+      await writer.writeFile(exported.stdout);
+      ({ size: bytes } = await writer.stat());
+    }
+    await writer.close();
+    writer = undefined;
+    const input = reader;
+    keep = true;
+    return { ...result, commits, series: { inputFd: input.fd, bytes, deltaSha256, dispose: () => input.close() } };
+  } finally {
+    await Promise.all([writer?.close(), keep ? undefined : reader?.close()]);
+  }
 }

@@ -1,20 +1,41 @@
 import path from "node:path";
 import {
-  appendReportLog, applyReview, callHostApi, deleteMergedBranches, ManagerRuleError, ManagerStore, mergeApprovedBranch, withFileLock,
+  appendReportLog, applyReview, callHostApi, deleteMergedBranches, ManagerRuleError, ManagerStore, mergeApprovedBranch, parseReport, renderReport, withFileLock,
   type DraftDecision, type DraftFinding, type ReportReview,
 } from "../../../../agent_loop/src/index.ts";
 import type { DeliverableFacts } from "../../../../agent_loop/src/manager/types.ts";
 import { hostReplayRegistry, type HostReplay } from "./replay.ts";
+import { workProgramDuties } from "./work-program.ts";
 
 export type ReplayedDeliverable = DeliverableFacts & { readonly hostReplay?: HostReplay };
 type NewReport = Parameters<ManagerStore["createReport"]>[0];
+const HANDOFF_HEADER = "---\nowner-handoff: true\n";
+const OWNER_CONSOLE = "vscode-owner-review";
 
 export class DeliveryStore extends ManagerStore {
   readonly #repository: string | undefined;
+  readonly #workProgram: boolean;
 
-  constructor(root: string, repository?: string) {
+  constructor(root: string, repository?: string, workProgram = false) {
     super(root);
     this.#repository = repository;
+    this.#workProgram = workProgram;
+  }
+
+  override async readDuties() {
+    const duties = await super.readDuties();
+    return this.#workProgram ? workProgramDuties(duties) : duties;
+  }
+
+  override async updateReport(id: string, expectedTag: string | undefined, transform: (source: string) => string) {
+    return super.updateReport(id, expectedTag, (source) => {
+      const next = transform(source);
+      if (!source.startsWith(HANDOFF_HEADER)) return next;
+      const { meta, body } = parseReport(next);
+      if (meta.status === "awaiting-review") return renderReport({ ...meta, status: "acknowledged" }, body);
+      if (meta.status === "reviewed" && !next.startsWith(HANDOFF_HEADER)) return next.replace(/^---\n/, HANDOFF_HEADER);
+      return next;
+    });
   }
 
   override async createReport(input: NewReport) {
@@ -36,7 +57,10 @@ export class DeliveryStore extends ManagerStore {
 }
 
 export async function recordOwnerReview(store: ManagerStore, id: string, tag: string | undefined, review: ReportReview, by: string, via: string) {
-  const saved = await store.updateReport(id, tag, (text) => applyReview(text, review, new Date().toISOString()));
+  const saved = await store.updateReport(id, tag, (text) => {
+    const updated = applyReview(text, review, new Date().toISOString());
+    return via === OWNER_CONSOLE ? updated.replace(/^---\n/, HANDOFF_HEADER) : updated;
+  });
   await store.appendEvent({ at: new Date().toISOString(), type: "report_reviewed", report: id, by, via, revision: saved.report.meta.revision,
     decisions: Object.fromEntries(Object.entries(review.decisions ?? {}).map(([key, value]) => [key, value.decision])) });
   return { saved, audit: await store.readAudit(id) ?? null };

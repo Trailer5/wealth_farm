@@ -8,7 +8,7 @@ import { DecisionPreview } from "./decision-preview.tsx";
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
-const statusLabels: Record<ReportStatus, string> = { "awaiting-review": "待审", "for-info": "知会", reviewed: "已记录审阅", acknowledged: "已处理", closed: "已关闭" };
+const statusLabels: Record<ReportStatus, string> = { "awaiting-review": "待审", "for-info": "知会", reviewed: "已记录审阅", acknowledged: "已处理", closed: "已关闭", discarded: "已弃用" };
 const reasons: Record<string, string> = { no_audit: "没有审计记录", no_deliverable: "没有代码交付", not_locked: "没有锁定已复核的提交" };
 const PAGE_SIZE = 20;
 

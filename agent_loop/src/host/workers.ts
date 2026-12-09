@@ -6,7 +6,8 @@ import { createWorkspaceTools, type WorkspaceContext, type WorkspaceToolsOptions
 import type { CommandExecutor } from "../executors/executor.ts";
 import { runAgent, type RunOptions, type RunResult } from "../core/loop.ts";
 import { developerArtifacts, type ImportedBranch } from "../repo/branches.ts";
-import { collectChanges, type ChangeSet, type DeveloperWorkspace } from "../repo/snapshot.ts";
+import { createRepositoryReadTools, type RepositoryReadScope } from "../repo/inspect.ts";
+import { collectChanges, type ChangeSet, type CommitSeries, type DeveloperWorkspace } from "../repo/snapshot.ts";
 import { skillInputs, skillsSection, type Skill } from "../skills/skills.ts";
 import { collectOutputArtifacts } from "../workspace/outputs.ts";
 import { materializeInputs, type InputReport, type WorkspaceInput } from "../workspace/inputs.ts";
@@ -28,6 +29,7 @@ export type WorkspaceWorkerOptions<Context extends WorkspaceContext> = {
   readonly toolOptions?: WorkspaceToolsOptions;
   readonly skills?: readonly Skill[];
   readonly skillsPath?: string;
+  readonly artifactDirectory?: string;
   readInputs?(): WorkerInputs | Promise<WorkerInputs>;
   onInputs?(report: InputReport): void;
   instructions?(skills: InstructionSection | undefined, inputs: readonly InstructionSection[]): readonly string[];
@@ -36,13 +38,15 @@ export type WorkspaceWorkerOptions<Context extends WorkspaceContext> = {
 };
 
 export type DeveloperWorkerOptions<Context extends WorkspaceContext> = WorkspaceWorkerOptions<Context> & {
+  readonly repositoryRead?: Omit<RepositoryReadScope, "commit">;
   prepareRepository(executor: CommandExecutor, signal: AbortSignal): DeveloperWorkspace | Promise<DeveloperWorkspace>;
   collectChanges?(workspace: DeveloperWorkspace, signal: AbortSignal): Promise<ChangeSet>;
-  importBranch(workspace: DeveloperWorkspace, series: string, runId: string, signal?: AbortSignal): Promise<ImportedBranch | null>;
+  importBranch(workspace: DeveloperWorkspace, series: CommitSeries, runId: string, signal?: AbortSignal): Promise<ImportedBranch | null>;
 };
 
 type WorkerDelivery = {
   readonly inputCommit?: string;
+  readonly toolNames?: readonly string[];
   artifacts(signal: AbortSignal): Promise<RunArtifact[]>;
 };
 
@@ -98,7 +102,7 @@ async function startWorker<Context extends WorkspaceContext>(
     const attached = inputs?.sections ?? [];
     const instructions = options.instructions?.(section, attached) ?? [...(section ? [section] : []), ...attached].map(renderSection);
     const base = options.agent ?? defaultAgent();
-    const agent = instructions.length ? extendAgent(base, { instructions }) : base;
+    const agent = instructions.length || delivery.toolNames?.length ? extendAgent(base, { instructions, toolNames: delivery.toolNames }) : base;
     return managedRun({ ...run, agent, tools, allowedTools, context }, {
       ...delivery,
       dispose: () => managed.dispose(),
@@ -111,23 +115,37 @@ async function startWorker<Context extends WorkspaceContext>(
 }
 
 export function startWorkspaceWorker<Context extends WorkspaceContext>(options: WorkspaceWorkerOptions<Context>): Promise<HostedRun> {
-  return startWorker(options, () => new WorkspaceAgent(), () => ({ artifacts: () => collectOutputArtifacts(options.managed.workspace) }));
+  return startWorker(options, () => new WorkspaceAgent(), () => ({
+    artifacts: (signal) => collectOutputArtifacts(options.managed.workspace, { persistDirectory: options.artifactDirectory, signal }),
+  }));
 }
 
 export async function startDeveloperWorker<Context extends WorkspaceContext>(options: DeveloperWorkerOptions<Context>): Promise<HostedRun> {
   const hosted = await startWorker(options, () => new DeveloperAgent(), async (executor, tools) => {
     const signal = options.run.signal ?? new AbortController().signal;
     const workspace = await options.prepareRepository(executor, signal);
+    const repoTools = options.repositoryRead ? createRepositoryReadTools<Context>({ ...options.repositoryRead, commit: workspace.inputCommit ?? workspace.baseCommit }) : [];
+    const toolNames = repoTools.map(({ name }) => name);
+    for (const tool of repoTools) tools.register(tool);
     tools.register(createDelegateTool<Context>({
-      agents: [new CodeExplorerAgent()], concurrencySafe: true, maxTurns: 40, defaultToolCalls: 100, timeoutMs: 30 * 60_000,
+      agents: [extendAgent(new CodeExplorerAgent(), { toolNames })], concurrencySafe: true, maxTurns: 40, defaultToolCalls: 100, timeoutMs: 30 * 60_000,
     }));
     return {
       inputCommit: workspace.inputCommit,
+      toolNames,
       async artifacts(finishSignal) {
         if (finishSignal.aborted) return [];
         const changes = options.collectChanges ? await options.collectChanges(workspace, finishSignal) : await collectChanges(workspace, executor, finishSignal);
+        let delivery: RunArtifact[];
+        try {
+          if (finishSignal.aborted) return [];
+          delivery = await developerArtifacts(changes, workspace.baseCommit, (series) => options.importBranch(workspace, series, options.run.runId ?? randomUUID(), finishSignal), finishSignal);
+        } finally {
+          if (typeof changes.series === "object") await changes.series.dispose();
+        }
         if (finishSignal.aborted) return [];
-        return developerArtifacts(changes, workspace.baseCommit, (series) => options.importBranch(workspace, series, options.run.runId ?? randomUUID(), finishSignal), finishSignal);
+        const evidence = await collectOutputArtifacts(options.managed.workspace, { persistDirectory: options.artifactDirectory, signal: finishSignal });
+        return [...delivery, ...evidence.map((artifact) => ({ ...artifact, name: `output/${artifact.name}` }))];
       },
     };
   });

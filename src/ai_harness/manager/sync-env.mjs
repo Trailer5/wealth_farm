@@ -5,8 +5,8 @@ import { parseEnv } from 'node:util';
 
 const allowed = [
   'llm_gateway_api_key', 'LLM_API_KEY', 'LLM_SUBSCRIPTION_KEY',
-  'llm_gateway_base_url', 'LLM_BASE_URL', 'LLM_API', 'LLM_MODEL', 'LLM_LIGHT_MODEL',
-  'LLM_REASONING_EFFORT', 'LLM_LIGHT_REASONING_EFFORT',
+  'llm_gateway_base_url', 'LLM_BASE_URL', 'LLM_API', 'LLM_MODEL', 'LLM_LIGHT_MODEL', 'LLM_REPORTER_MODEL',
+  'LLM_REASONING_EFFORT', 'LLM_LIGHT_REASONING_EFFORT', 'LLM_REPORTER_REASONING_EFFORT',
 ];
 
 function syncEnv(config, sources) {

@@ -122,6 +122,7 @@ export class DeveloperAgent extends BaseAgent {
             output: [
               "For questions: the answer with file paths and line numbers.",
               "For changes: a short summary, the commits and files touched, and the verification commands with their results.",
+              "Save text evidence such as test results in the workspace's output/ directory, outside repo/. These are returned separately from your code patch; large files may be exported as previews.",
               "When the run ends, anything left uncommitted is committed for you; the host then applies your commits as a local branch agent/<date>-<run> of the original repository and also returns the combined diff as a patch. Nothing is pushed, merged or deployed; a maintainer reviews it.",
             ],
             boundaries: [
@@ -164,7 +165,7 @@ export class WorkspaceAgent extends BaseAgent {
               "Verify results by running them before reporting.",
             ],
             output: [
-              "Write every file the user should receive under output/; only text files there are returned, at most 10 files of 256 KB each.",
+              "Write text evidence and deliverables under output/. Large files may be returned as previews; check the export notice before treating a preview as the complete file.",
               "In the reply, say what each output file contains and how it was checked.",
             ],
             boundaries: [
@@ -194,7 +195,7 @@ export class CodeExplorerAgent extends BaseAgent {
       instructions: composeInstructions(
         {
           role: "You are a sub-agent that explores source code for another agent and answers one focused question.",
-          scope: ["Listing, reading and searching files under repo/; nothing else."],
+          scope: ["Read-only source investigation with the supplied file and repository tools; no shell or modifications."],
           method: ["Search for names first, then read only the regions that answer the question."],
           output: ["The answer with file paths and line numbers, quoting only the lines that matter."],
           boundaries: ["Say clearly what you did not find or could not confirm."],

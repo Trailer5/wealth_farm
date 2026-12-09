@@ -58,5 +58,14 @@ describe("skills", () => {
     assert.equal((await tool.execute({ name: "csv-report", path: "scripts/summary.py" }, execution)).content, "print('x')");
     assert.match((await tool.execute({ name: "csv-report", path: "../log-triage/SKILL.md" }, execution)).content, /outside the skill/);
     assert.match((await tool.execute({ name: "csv-report", path: "escape.txt" }, execution)).content, /not a file of this skill/);
+    assert.equal((await tool.execute({ name: "csv-report", listOnly: true }, execution)).content, "SKILL.md\nscripts/summary.py");
+    const large = "reference\n".repeat(30_000) + "tail";
+    await writeFile(path.join(skills[0]!.directory, "reference.txt"), large);
+    const first = (await tool.execute({ name: "csv-report", path: "reference.txt" }, execution)).content;
+    const page = JSON.parse(first.slice(0, first.indexOf("\n")));
+    assert.equal(page.nextOffset, 30_000);
+    assert.ok(first.length < tool.maxResultChars!);
+    const tail = await tool.execute({ name: "csv-report", path: "reference.txt", offset: large.length - 4, expectedRevision: page.revision }, execution);
+    assert.match(tail.content, /\ntail$/);
   });
 });

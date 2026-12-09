@@ -1,6 +1,7 @@
 import { lstat, readdir, readFile, realpath } from "node:fs/promises";
 import path from "node:path";
 import type { InstructionSection } from "../agents/identity.ts";
+import { evidencePageProperties, EVIDENCE_RESULT_CHARS, pageEvidence, type EvidencePageInput } from "../tools/evidence.ts";
 import type { ToolDefinition } from "../tools/tool.ts";
 import type { WorkspaceInput } from "../workspace/inputs.ts";
 
@@ -17,7 +18,6 @@ export type Skill = {
 export const SKILL_FILE = "SKILL.md";
 export const SKILL_NAME_PATTERN = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 const MAX_DESCRIPTION_CHARS = 1024;
-const MAX_SKILL_FILE_BYTES = 256 * 1024;
 
 export class SkillFormatError extends Error {
   constructor(message: string) {
@@ -99,7 +99,7 @@ export const SKILL_TOOL_NAME = "read_skill";
 async function listFiles(root: string): Promise<string[]> {
   const files: string[] = [];
   const pending = [""];
-  while (pending.length > 0 && files.length < 200) {
+  while (pending.length > 0) {
     const relative = pending.shift() as string;
     for (const entry of await readdir(path.join(root, relative), { withFileTypes: true })) {
       const child = path.posix.join(relative, entry.name);
@@ -115,9 +115,10 @@ export function createSkillTool<TContext>(skills: readonly Skill[]): ToolDefinit
   const byName = new Map(skills.map((skill) => [skill.name, skill]));
   return {
     name: SKILL_TOOL_NAME,
-    description: "Read a skill's SKILL.md (default) or another file of the skill. Reading SKILL.md also lists the skill's files.",
+    description: "Read a skill's SKILL.md or another file. Set listOnly to list just its files. If a page header is returned, continue with nextOffset as offset and revision as expectedRevision.",
     effect: "read",
     concurrencySafe: true,
+    maxResultChars: EVIDENCE_RESULT_CHARS,
     inputSchema: {
       type: "object",
       additionalProperties: false,
@@ -125,13 +126,17 @@ export function createSkillTool<TContext>(skills: readonly Skill[]): ToolDefinit
       properties: {
         name: { type: "string", enum: [...byName.keys()] },
         path: { type: "string", minLength: 1, maxLength: 512, description: "File inside the skill folder, e.g. references/codes.md." },
+        listOnly: { type: "boolean" },
+        ...evidencePageProperties,
       },
     },
-    async execute(input) {
+    async execute(input, { signal }) {
       const skill = byName.get(input.name as string);
       if (!skill) return { content: "Error: unknown skill.", isError: true };
       const relative = (input.path as string | undefined) ?? SKILL_FILE;
       const root = await realpath(skill.directory);
+      const page = input as EvidencePageInput;
+      if (input.listOnly === true) return { content: pageEvidence((await listFiles(root)).join("\n"), page) };
       const target = path.resolve(root, relative);
       const inside = (candidate: string) => candidate === root || candidate.startsWith(`${root}${path.sep}`);
       if (!inside(target)) return { content: "Error: path is outside the skill.", isError: true };
@@ -143,10 +148,9 @@ export function createSkillTool<TContext>(skills: readonly Skill[]): ToolDefinit
       }
       const info = await lstat(real);
       if (!inside(real) || !info.isFile()) return { content: "Error: not a file of this skill.", isError: true };
-      if (info.size > MAX_SKILL_FILE_BYTES) return { content: `Error: ${relative} is larger than ${MAX_SKILL_FILE_BYTES} bytes.`, isError: true };
-      const content = await readFile(real, "utf8");
-      if (relative !== SKILL_FILE) return { content };
-      return { content: `${content}\n\n[files in ${skill.name}: ${(await listFiles(root)).join(", ")}]` };
+      const content = await readFile(real, { encoding: "utf8", signal });
+      if (relative !== SKILL_FILE) return { content: pageEvidence(content, page) };
+      return { content: pageEvidence(`${content}\n\n[files in ${skill.name}: ${(await listFiles(root)).join(", ")}]`, page) };
     },
   };
 }

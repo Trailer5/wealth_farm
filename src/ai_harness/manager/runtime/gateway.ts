@@ -11,7 +11,7 @@ function value(env: Env, name: string): string | undefined {
   return env[name]?.trim() || undefined;
 }
 
-export function createGatewayModel(config: HostConfig, env: Env, light: boolean): ModelAdapter {
+export function createGatewayModel(config: HostConfig, env: Env, role: "main" | "light" | "reporter"): ModelAdapter {
   const baseUrl = value(env, "llm_gateway_base_url") ?? value(env, "LLM_BASE_URL");
   if (!baseUrl) throw new TypeError("Wealth Farm gateway requires llm_gateway_base_url or LLM_BASE_URL");
   const url = URL.canParse(baseUrl) ? new URL(baseUrl) : undefined;
@@ -22,16 +22,20 @@ export function createGatewayModel(config: HostConfig, env: Env, light: boolean)
   if (!apiKey) throw new TypeError("Wealth Farm gateway key is not configured; set llm_gateway_api_key or LLM_API_KEY");
   const api = value(env, "LLM_API") ?? "responses";
   if (api !== "responses" && api !== "chat") throw new TypeError("LLM_API must be responses or chat");
-  const selected = light ? config.lightModel ?? config.model : config.model;
-  const model = (light ? value(env, "LLM_LIGHT_MODEL") ?? config.lightModel?.model : undefined)
+  const light = role === "light";
+  const reporter = role === "reporter";
+  const selected = (reporter ? config.reporterModel : light ? config.lightModel : undefined) ?? config.model;
+  const model = (reporter ? value(env, "LLM_REPORTER_MODEL") ?? config.reporterModel?.model :
+    light ? value(env, "LLM_LIGHT_MODEL") ?? config.lightModel?.model : undefined)
     ?? value(env, "LLM_MODEL") ?? config.model.model;
   if (!model || model === "REPLACE_WITH_YOUR_MODEL") throw new TypeError("Wealth Farm gateway requires LLM_MODEL or an explicit model in the host config");
-  const effort = value(env, light ? "LLM_LIGHT_REASONING_EFFORT" : "LLM_REASONING_EFFORT")
-    ?? (light ? config.lightModel?.reasoningEffort ?? "low" : config.model.reasoningEffort ?? "xhigh");
+  const effort = reporter ? value(env, "LLM_REPORTER_REASONING_EFFORT") ?? config.reporterModel?.reasoningEffort :
+    value(env, light ? "LLM_LIGHT_REASONING_EFFORT" : "LLM_REASONING_EFFORT")
+      ?? (light ? config.lightModel?.reasoningEffort ?? "low" : config.model.reasoningEffort ?? "xhigh");
   const options = {
     baseUrl, apiKey, model,
     headers: { "Ocp-Apim-Subscription-Key": value(env, "LLM_SUBSCRIPTION_KEY") ?? apiKey },
-    ...(effort !== "off" ? { reasoningEffort: effort } : {}),
+    ...(effort && effort !== "off" ? { reasoningEffort: effort } : {}),
     requestTimeoutMs: selected.requestTimeoutMs ?? 600_000,
     maxRetries: selected.maxRetries,
     maxOutputTokens: selected.maxOutputTokens,

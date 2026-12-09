@@ -92,7 +92,7 @@ describe("file tools", () => {
   it("writes, reads with line numbers, edits, lists, and searches", async () => {
     assert.match((await exec("write_file", { path: "src/app.py", content: "x = 1\nprint('hello')\nx = 1\n" })).content, /Wrote 27 characters/);
     const read = await exec("read_file", { path: "src/app.py", startLine: 2, maxLines: 1 });
-    assert.equal(read.content, "src/app.py (lines 2-2 of 4)\n2| print('hello')");
+    assert.equal(read.content, "src/app.py (lines 2-2)\n2| print('hello')\n[continue at startLine 3]");
 
     const ambiguous = await exec("edit_file", { path: "src/app.py", oldText: "x = 1", newText: "x = 2" });
     assert.equal(ambiguous.isError, true);
@@ -118,6 +118,20 @@ describe("file tools", () => {
     await writeFile(path.join(workspace.root, "blob.bin"), Buffer.from([1, 0, 2]));
     await assert.rejects(exec("read_file", { path: "blob.bin" }), /binary/);
   });
+
+  it("pages listings, large files and successive search hits", async () => {
+    await writeFile(path.join(workspace.root, "a.txt"), `${"padding\n".repeat(300_000)}needle first\nneedle second\n`);
+    await writeFile(path.join(workspace.root, "b.txt"), "word ".repeat(12_000) + "line end\n");
+    assert.match((await exec("list_files", { maxEntries: 1 })).content, /a\.txt[\s\S]*continue at offset 1/);
+    assert.match((await exec("list_files", { maxEntries: 1, offset: 1 })).content, /^file b\.txt/);
+    assert.match((await exec("read_file", { path: "a.txt", startLine: 300_001, maxLines: 1 })).content, /300001\| needle first[\s\S]*startLine 300002/);
+    const fragment = (await exec("read_file", { path: "b.txt" })).content;
+    const column = Number(/startColumn (\d+)/.exec(fragment)?.[1]);
+    assert.ok(column > 1 && fragment.length <= 20_000);
+    assert.match((await exec("read_file", { path: "b.txt", startLine: 1, startColumn: 59_999 })).content, /line end/);
+    assert.match((await exec("search_files", { query: "needle", maxResults: 1 })).content, /needle first[\s\S]*continue at offset 1/);
+    assert.equal((await exec("search_files", { query: "needle", maxResults: 1, offset: 1 })).content, "a.txt:300002: needle second");
+  });
 });
 
 describe("run_command tool", () => {
@@ -135,7 +149,11 @@ describe("run_command tool", () => {
 
     assert.deepEqual(requests[0], { argv: ["sh", "-c", "make test"], cwd: path.join(workspace.root, "src"), timeoutMs: 7000, maxOutputBytes: 100 });
     assert.equal(result.isError, true);
-    assert.equal(result.content, "exit code 3 (5ms)\n--- stdout ---\nout\n--- stderr ---\nerr\n[output truncated at 100 bytes per stream]");
+    assert.match(result.content, /exit code 3 \(5ms\)[\s\S]*stdout[\s\S]*stderr[\s\S]*preview truncated at 100 bytes[\s\S]*outputFile/);
+    const captured = await command.execute({ command: "make test", outputFile: "test result.txt" }, execution());
+    assert.deepEqual(requests[1]!.argv.slice(2), ['set -C\nexec sh -c "$1" > "$2" 2>&1', "capture-output", "make test", "/workspace/test result.txt"]);
+    assert.match(captured.content, /output file: test result\.txt; use read_file/);
+    await assert.rejects(async () => command.execute({ command: "ls", outputFile: "../outside/escape.txt" }, execution()), WorkspacePathError);
     await assert.rejects(async () => command.execute({ command: "ls", cwd: "escape-dir" }, execution()), WorkspacePathError);
   });
 });

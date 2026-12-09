@@ -1,4 +1,4 @@
-import { ArrowLeft, ArrowRight, ClipboardCopy, CodeXml, Eye, GitCompare, Plus, RefreshCw, Save, Search, createElement as icon } from "lucide";
+import { ArrowLeft, ArrowRight, ClipboardCopy, CodeXml, Eye, GitCompare, Plus, RefreshCw, Save, Search, Trash2, createElement as icon } from "lucide";
 import { appendNote, pasteCells, renderReport, updateCells, type Cell } from "./research-markdown.ts";
 
 declare function acquireVsCodeApi(): { postMessage(message: unknown): void };
@@ -17,11 +17,15 @@ let dirty = false;
 let status = "正在读取归档…";
 let error = false;
 const values = new Map<string, string>();
+const parked = new Map<string, { draft: string; note: string; noteOpen: boolean; mode: Mode; values: Map<string, string> }>();
+let discardOnLoad = false;
+let restoredDraft = false;
 let cells: Cell[] = [];
 const imageCache = new Map<string, string | undefined>();
 const pendingImages = new Set<string>();
 let saveButton: HTMLButtonElement | undefined;
 let compareButton: HTMLButtonElement | undefined;
+let reloadButton: HTMLButtonElement | undefined;
 let statusLine: HTMLElement | undefined;
 
 function node<Tag extends keyof HTMLElementTagNameMap>(tag: Tag, className = "", text?: string): HTMLElementTagNameMap[Tag] {
@@ -125,16 +129,29 @@ function maxSize(value: string): boolean { return new TextEncoder().encode(value
 function updateState(): void {
   const content = body();
   const hasChanges = !!report && content !== report.body;
-  if (hasChanges !== dirty) {
-    dirty = hasChanges;
+  const hasDraft = hasChanges || parked.size > 0;
+  if (hasDraft !== dirty) {
+    dirty = hasDraft;
     vscode.postMessage({ kind: "dirty", dirty });
+  }
+  if (reloadButton) {
+    const label = dirty ? "放弃草稿并重载" : "从归档重载";
+    if (reloadButton.title !== label) {
+      const glyph = icon(dirty ? Trash2 : RefreshCw);
+      glyph.setAttribute("aria-hidden", "true");
+      reloadButton.title = label;
+      reloadButton.setAttribute("aria-label", label);
+      reloadButton.classList.toggle("icon", !dirty);
+      reloadButton.replaceChildren(glyph, ...(dirty ? [label] : []));
+    }
   }
   const withinLimit = !hasChanges || maxSize(content);
   if (saveButton) saveButton.disabled = busy || !hasChanges || !withinLimit || !isLatest();
   if (compareButton) compareButton.disabled = busy || !withinLimit;
   if (statusLine) {
     statusLine.classList.toggle("error", error || !withinLimit);
-    statusLine.textContent = !withinLimit ? "正文超出 512 KiB" : status || (dirty ? "未保存" : isLatest() ? "" : "历史版本 · 只读");
+    statusLine.textContent = !withinLimit ? "正文超出 512 KiB" : status || (hasChanges ? (isLatest() ? "未保存" : "草稿基于历史版本，不能直接保存") :
+      parked.size ? "草稿保留在原版本" : isLatest() ? "" : "历史版本 · 只读");
   }
 }
 
@@ -151,7 +168,9 @@ function send(kind: string, data: Record<string, unknown> = {}): void {
 }
 
 function save(): void {
-  if (report && dirty && !busy && isLatest() && maxSize(body())) send("save", { sha256: report.report.sha256, body: body() });
+  if (!report || busy || !isLatest()) return;
+  const content = body();
+  if (content !== report.body && maxSize(content)) send("save", { sha256: report.report.sha256, body: content });
 }
 
 function setMode(next: Mode): void {
@@ -235,24 +254,27 @@ function render(): void {
   statusLine = node("div", "status");
   statusLine.setAttribute("role", "status");
   const controls = node("div", "controls");
+  const editable = isLatest() || restoredDraft;
   if (report) {
     const versions = node("select", "versions");
     versions.title = "归档历史版本（UTC）";
     versions.setAttribute("aria-label", versions.title);
     for (const [index, version] of report.versions.entries()) {
-      const option = node("option", "", `${index === 0 ? "最新版" : `历史 ${report.versions.length - index}`} · ${version.archived_at.slice(0, 16).replace("T", " ")}`);
+      const option = node("option", "", `${index === 0 ? "最新版" : `历史 ${report.versions.length - index}`} · ${version.archived_at.slice(0, 16).replace("T", " ")}${parked.has(version.sha256) ? " · 草稿" : ""}`);
       option.value = version.sha256;
       versions.append(option);
     }
     versions.value = report.report.sha256;
-    versions.addEventListener("change", () => send(dirty ? "discard" : "load", { sha256: versions.value }));
+    versions.addEventListener("change", () => {
+      send("load", { sha256: versions.value });
+    });
     controls.append(versions);
     const view = button("渲染", icon(Eye), () => setMode("preview"));
     view.setAttribute("aria-pressed", String(mode === "preview"));
     const source = button("源码", icon(CodeXml), () => setMode("source"));
     source.setAttribute("aria-pressed", String(mode === "source"));
     controls.append(view, source, button("复制已归档的版本给 Agent", icon(ClipboardCopy), () => send("copyForAgent"), true));
-    if (isLatest()) {
+    if (editable) {
       const addNote = button("补充说明", icon(Plus), () => {
         mode = "preview";
         noteOpen = true;
@@ -262,11 +284,18 @@ function render(): void {
       controls.append(addNote);
       compareButton = button("对照最新版", icon(GitCompare), () => send("compare", { body: body() }), true);
       controls.append(compareButton);
-      saveButton = button("保存新版", icon(Save), save);
-      saveButton.className = "primary";
+      if (isLatest()) {
+        saveButton = button("保存新版", icon(Save), save);
+        saveButton.className = "primary";
+      }
     }
   }
-  controls.append(button("从归档重载", icon(RefreshCw), () => send(dirty ? "discard" : "load"), true));
+  reloadButton = button("从归档重载", icon(RefreshCw), () => {
+    if (busy) return;
+    discardOnLoad = dirty;
+    send("load");
+  }, true);
+  controls.append(reloadButton);
   if (saveButton) controls.append(saveButton);
   toolbar.append(controls, statusLine, browser.view);
   const content = node("article", "content");
@@ -275,14 +304,14 @@ function render(): void {
     const source = node("textarea", "source");
     source.spellcheck = false;
     source.value = draft;
-    source.readOnly = !isLatest();
+    source.readOnly = !editable;
     source.setAttribute("aria-label", "Markdown 源码");
     const newline = draft.match(/\r\n|\n|\r/)?.[0] ?? "\n";
     source.addEventListener("input", () => { draft = source.value.replace(/\n/g, newline); status = ""; error = false; updateState(); });
     content.append(source);
   } else if (report) {
     const rendered = renderReport(draft);
-    cells = isLatest() ? rendered.cells : [];
+    cells = editable ? rendered.cells : [];
     const markdown = node("div", "markdown");
     markdown.innerHTML = rendered.html;
     for (const table of markdown.querySelectorAll("table")) {
@@ -290,9 +319,9 @@ function render(): void {
       table.replaceWith(scroll);
       scroll.append(table);
     }
-    if (isLatest()) editableTable(markdown);
+    if (editable) editableTable(markdown);
     content.append(markdown);
-    if (noteOpen && isLatest()) {
+    if (noteOpen && editable) {
       const section = node("section", "note");
       const label = node("label", "", "补充说明");
       label.htmlFor = "note";
@@ -323,18 +352,27 @@ window.addEventListener("message", (event) => {
   }
   busy = false;
   if (message.kind === "report" || message.kind === "saved") {
+    if (discardOnLoad) parked.clear();
+    else if (message.kind === "report" && report && body() !== report.body) {
+      parked.set(report.report.sha256, { draft, note, noteOpen, mode, values: new Map(values) });
+    }
     report = message;
-    draft = message.body;
-    note = "";
-    noteOpen = false;
+    const resume = parked.get(message.report.sha256);
+    parked.delete(message.report.sha256);
+    restoredDraft = !!resume;
+    draft = resume?.draft ?? message.body;
+    note = resume?.note ?? "";
+    noteOpen = resume?.noteOpen ?? false;
     values.clear();
+    if (resume) for (const [id, value] of resume.values) values.set(id, value);
     cells = [];
-    if (message.kind === "report") { mode = "preview"; imageCache.clear(); }
+    if (message.kind === "report") { mode = resume?.mode ?? "preview"; imageCache.clear(); }
     status = message.kind === "saved" ? "新版已归档" : "";
     error = false;
   } else if (message.kind === "error") { status = message.message; error = true; }
   else if (message.kind === "copied") { status = dirty ? "已复制归档版，未包含未保存的编辑" : "已复制归档引用与版本"; error = false; }
-  else if (message.kind === "cancelled") { status = ""; error = false; }
+  else if (message.kind === "compared") { status = ""; error = false; }
+  discardOnLoad = false;
   render();
 });
 

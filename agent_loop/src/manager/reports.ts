@@ -297,18 +297,22 @@ export function applyReview(source: string, review: ReportReview, now: string): 
 
 // The manager's confirmation that it acted on a reviewed report; the owner's decisions and comments stay untouched.
 // A report with decisions still pending goes back to the owner instead of being put away.
-export function acknowledgeReview(source: string, note: string, now: string): string {
+export function acknowledgeReview(source: string, note: string, now: string, discard = false): string {
   const { meta, body, decisions } = parseReport(source);
   if (meta.status !== "reviewed") throw new ReportFormatError(`report ${meta.id} is ${meta.status}, not reviewed`);
+  const pending = pendingDecisionCount(decisions) > 0;
+  if (discard && (pending || decisions.some(({ decision }) => decision === "revise"))) {
+    throw new ReportFormatError(`report ${meta.id} has unresolved decisions and cannot be discarded`);
+  }
   const entry = `- ${now} ${indentContinuation(demoteHeadings(note))}`;
-  const status = pendingDecisionCount(decisions) > 0 ? "awaiting-review" : "acknowledged";
+  const status = discard ? "discarded" : pending ? "awaiting-review" : "acknowledged";
   return renderReport({ ...meta, status, revision: meta.revision + 1, updated: now }, appendToSection(body, SECTIONS.log, entry));
 }
 
 // Puts away a report that a newer one replaces; its pending decisions live on in the newer report.
 export function closeReport(source: string, note: string, now: string): string {
   const { meta, body } = parseReport(source);
-  if (meta.status === "closed") throw new ReportFormatError(`report ${meta.id} is already closed`);
+  if (meta.status === "closed" || meta.status === "discarded") throw new ReportFormatError(`report ${meta.id} is already ${meta.status}`);
   const entry = `- ${now} ${indentContinuation(demoteHeadings(note))}`;
   return renderReport({ ...meta, status: "closed", revision: meta.revision + 1, updated: now }, appendToSection(body, SECTIONS.log, entry));
 }

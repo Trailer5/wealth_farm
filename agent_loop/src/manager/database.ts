@@ -273,7 +273,7 @@ export class ManagerDatabase {
     const put = this.statistic(db, summary.id);
     for (const decision of parseReport(text).decisions) {
       put("decisions", decision.decision, summary.created, 1);
-      if (["reviewed", "acknowledged", "closed"].includes(summary.status)) put("reviewed", decision.decision, summary.created, 1);
+      if (["reviewed", "acknowledged", "closed", "discarded"].includes(summary.status)) put("reviewed", decision.decision, summary.created, 1);
     }
   }
 
@@ -403,6 +403,11 @@ export class ManagerDatabase {
     });
   }
 
+  toolTaskPage(status: TaskStatus | undefined, before: number | undefined, limit: number): TaskSummary[] {
+    return this.open(true, (db) => db.prepare("SELECT summary FROM tasks WHERE (? IS NULL OR status = ?) AND (? IS NULL OR number < ?) ORDER BY number DESC LIMIT ?")
+      .all(status ?? null, status ?? null, before ?? null, before ?? null, limit).map((row) => decode<TaskSummary>(row.summary)));
+  }
+
   findIncidentTask(incident: string): Task | undefined {
     return this.open(true, (db) => {
       const row = db.prepare("SELECT body FROM tasks WHERE incident = ? ORDER BY number LIMIT 1").get(incident);
@@ -474,10 +479,11 @@ export class ManagerDatabase {
     });
   }
 
-  listReports(statuses?: readonly ReportStatus[], limit?: number): ReportSummary[] {
+  listReports(statuses?: readonly ReportStatus[], limit?: number, before?: string): ReportSummary[] {
     if (statuses?.length === 0) return [];
-    const where = statuses ? `WHERE status IN (${placeholders(statuses)})` : "";
-    const values = [...statuses ?? [], ...(limit === undefined ? [] : [limit])];
+    const filters = [...(statuses ? [`status IN (${placeholders(statuses)})`] : []), ...(before === undefined ? [] : ["id < ?"])];
+    const where = filters.length ? `WHERE ${filters.join(" AND ")}` : "";
+    const values = [...statuses ?? [], ...(before === undefined ? [] : [before]), ...(limit === undefined ? [] : [limit])];
     return this.open(true, (db) => db.prepare(`SELECT summary FROM reports ${where} ORDER BY id DESC${limit === undefined ? "" : " LIMIT ?"}`).all(...values).map((row) => decode<ReportSummary>(row.summary)));
   }
 

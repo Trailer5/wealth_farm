@@ -4,23 +4,25 @@ import path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import {
-  agentBranchesSource, callHostApi, createManagerTools, createModelCycle, describeBranch, effectPolicy, landTestBranch,
+  agentBranchesSource, callHostApi, createManagerTools, createModelCycle, describeBranch, effectPolicy, failedRunsSource, HealthMonitor, landTestBranch,
   ManagerAgent, ManagerHost, ManagerRuleError, MANAGER_RUN_LIMITS, openCycleTrace, ProcessWorkerLauncher, runToCompletion,
-  serveHostApi, type CycleRunner, type DecisionChange, type ManagerToolContext, type ModelCycleOptions,
+  serveHostApi, SETTING_LIMITS, type CycleRunner, type DecisionChange, type ManagerToolContext, type ModelCycleOptions, type SettingsSource,
 } from "../../../../agent_loop/src/index.ts";
 import {
-  configSettingsSource, localWorkerAgents, managerEnvironment, managerMain as agentManagerMain,
+  localWorkerAgents, managerEnvironment, managerMain as agentManagerMain,
   parseManagerArguments, systemdUnit as agentSystemdUnit,
 } from "../../../../agent_loop/node/manager.ts";
 import { diagnoseHost } from "../../../../agent_loop/node/platform.ts";
 import { localRunBehavior } from "../../../../agent_loop/node/run.ts";
-import { calendarReport } from "./calendar.ts";
+import { calendarReport, publishCalendarWork, withCalendarWork } from "./calendar.ts";
 import { WealthFarmManagerStore } from "./calendar-store.ts";
 import { PILOT_CONFIG, readHostConfig, requireManager, updateManagerConfig, type HostConfig } from "./config.ts";
 import { DeliveryStore, reviewDelivery } from "./delivery.ts";
 import { usesGateway } from "./gateway.ts";
+import { localNotifier, readLocalNotices } from "./local-notices.ts";
 import { hostReplayRegistry } from "./replay.ts";
-import { createLocalModel } from "./run.ts";
+import { createLocalModel, createReporterModel } from "./run.ts";
+import { withWorkProgram, workProgramPython } from "./work-program.ts";
 
 export const ENTRY = fileURLToPath(new URL("./main.ts", import.meta.url));
 const AGENT_ENTRY = fileURLToPath(new URL("../../../../agent_loop/node/main.ts", import.meta.url));
@@ -28,7 +30,9 @@ const NODE_FLAGS = ["--experimental-strip-types", "--disable-warning=Experimenta
 type Env = Readonly<Record<string, string | undefined>>;
 type Log = (level: "info" | "warn" | "error", message: string) => void;
 
-export function createReportOnlyCycle(options: Omit<ModelCycleOptions, "limits">): CycleRunner {
+const TRIAL_WORKER_CAP = 5;
+
+function createLimitedCycle(options: ModelCycleOptions, allowedTools: readonly string[], external = false): CycleRunner {
   return async ({ cycleId, situation, ops, signal }) => {
     const capabilities = ops.capabilities();
     const tools = createManagerTools(ops.agents(), { capabilities, environment: options.environment });
@@ -36,23 +40,85 @@ export function createReportOnlyCycle(options: Omit<ModelCycleOptions, "limits">
     try {
       const result = await runToCompletion({
         agent: new ManagerAgent(capabilities, options.environment), model: options.model, lightModel: options.lightModel,
-        tools, allowedTools: ["write_report"], policy: effectPolicy<ManagerToolContext>(["write"]), context: { ops },
+        tools, allowedTools, policy: effectPolicy<ManagerToolContext>(external ? ["read", "write", "external"] : ["read", "write"]), context: { ops },
         input: situation, contextBudget: options.contextBudget, signal, runId: cycleId, answerOnLimit: true,
-        limits: { ...MANAGER_RUN_LIMITS, maxTurns: 4, maxToolCalls: 2, maxDurationMs: 210_000 }, trace: trace?.sink,
+        limits: { ...MANAGER_RUN_LIMITS, maxTurns: 4, maxToolCalls: 2, maxDurationMs: 210_000, ...options.limits }, trace: trace?.sink,
       });
       return { status: result.status, summary: result.finalText, ...(result.error ? { error: result.error } : {}), usage: result.usage };
     } finally { trace?.close(); }
   };
 }
 
+export function createReportOnlyCycle(options: Omit<ModelCycleOptions, "limits">): CycleRunner {
+  return createLimitedCycle(options, ["write_report"]);
+}
+
+export function createFullManagerCycle(options: Omit<ModelCycleOptions, "reporterModel">, config: HostConfig, env: Env): CycleRunner {
+  return createModelCycle({ ...options, reporterModel: createReporterModel(config, env, options.lightModel ?? options.model) });
+}
+
+export function createTrialWorkerCycle(options: Omit<ModelCycleOptions, "limits">): CycleRunner {
+  const extensions = options.environment?.tools ?? [];
+  return createLimitedCycle({ ...options, limits: { maxTurns: 8, maxToolCalls: 16 } }, ["list_tasks", "get_task", "create_task", "update_task", "cancel_task", "review_task",
+    "read_artifact", "list_reports", "read_report", "write_report", "acknowledge_report", "update_notes", "update_ideas", "update_lessons",
+    ...extensions.map(({ name }) => name)], extensions.some(({ effect }) => effect === "external"));
+}
+
+function restrictedConfig(config: HostConfig): boolean {
+  const manager = requireManager(config);
+  return !config.repository && !config.network && !manager.discovery && !manager.monitors.length;
+}
+
+export function trialWorkerSettings(file: string): SettingsSource {
+  return {
+    async read() {
+      const config = await readHostConfig(file);
+      const manager = requireManager(config);
+      return {
+        run: manager.run && restrictedConfig(config), discovery: false,
+        concurrency: Math.min(manager.concurrency, TRIAL_WORKER_CAP), wakeIntervalMin: manager.wakeIntervalMin,
+        pauseAbovePendingReports: manager.pauseAbovePendingReports, maxNotificationsPerDay: manager.maxNotificationsPerDay,
+        explorationShare: manager.explorationShare,
+      };
+    },
+    async update() { throw new ManagerRuleError("Trial Worker scheduling is controlled by the owner"); },
+  };
+}
+
+export function fullManagerSettings(file: string): SettingsSource {
+  const pick = (config: HostConfig) => {
+    const manager = requireManager(config);
+    return {
+      run: manager.run, discovery: manager.discovery, concurrency: Math.min(manager.concurrency, SETTING_LIMITS.concurrency.max),
+      wakeIntervalMin: manager.wakeIntervalMin, pauseAbovePendingReports: manager.pauseAbovePendingReports,
+      maxNotificationsPerDay: manager.maxNotificationsPerDay, explorationShare: manager.explorationShare,
+    };
+  };
+  return {
+    read: async () => pick(await readHostConfig(file)),
+    update: async (patch) => pick(await updateManagerConfig(file, patch)),
+  };
+}
+
+function healthSources(manager: ReturnType<typeof requireManager>) {
+  return manager.monitors.map(({ url, ...settings }) => ({ ...settings, async check(signal: AbortSignal) {
+    const response = await fetch(url, { signal, redirect: "manual" });
+    void response.body?.cancel().catch(() => undefined);
+    return response.ok ? "healthy" as const : "unhealthy" as const;
+  } }));
+}
+
 async function createHost(config: HostConfig, configFile: string, env: Env, log: Log, onRunDisabled: () => void) {
   const manager = requireManager(config);
   const repository = config.repository;
   const reportOnly = env.WEALTH_FARM_REPORT_ONLY === "1";
-  if (reportOnly && (repository || config.network || manager.discovery || manager.monitors.length)) {
-    throw new ManagerRuleError("Report-only mode requires network, discovery, repository and monitors to be disabled");
+  const trialWorkers = env.WEALTH_FARM_TRIAL_WORKERS === "1";
+  if (reportOnly && trialWorkers) throw new ManagerRuleError("Choose either report-only or trial Worker mode");
+  if ((reportOnly || trialWorkers) && !restrictedConfig(config)) {
+    throw new ManagerRuleError("Restricted Manager modes require network, discovery, repository and monitors to be disabled");
   }
-  const store = new DeliveryStore(path.join(config.dataDir, "manager"), repository?.path);
+  const workProgram = Boolean(manager.workProgram && !reportOnly && !trialWorkers);
+  const store = new DeliveryStore(path.join(config.dataDir, "manager"), repository?.path, workProgram);
   await store.init();
   if (reportOnly && (await store.listTasks(["queued", "running"], 1)).length) {
     throw new ManagerRuleError("Report-only mode cannot start with queued or running tasks");
@@ -60,19 +126,48 @@ async function createHost(config: HostConfig, configFile: string, env: Env, log:
   const model = await createLocalModel(config, env);
   const lightModel = (config.lightModel || usesGateway(env)) ? await createLocalModel(config, env, true) : undefined;
   const environment = managerEnvironment(config, configFile);
+  const gitHub = manager.publicGitHub && !reportOnly && !trialWorkers;
+  const { CREDENTIALS_DIRECTORY: credentialsDirectory, WEALTH_FARM_WORKER_GITHUB_CREDENTIALS: _workerCredentials, ...workerEnv } = env;
   const cycleOptions = {
     model, lightModel, traceDirectory: store.paths.cycles, contextBudget: localRunBehavior(config).contextBudget,
-    environment: { ...environment, sections: [...environment.sections.map((section) => ({ ...section,
-      lines: section.lines.map((line) => line.replace(AGENT_ENTRY, ENTRY)),
-    })), { title: "Wealth Farm delivery policy", lines: ["A code deliverable needs accepted independent review and trusted host replay for the exact commit before report delivery, landing, or merging."] }] },
+    environment: { ...environment, sections: [
+      ...environment.sections.map((section) => ({ ...section, lines: section.lines.map((line) => line.replace(AGENT_ENTRY, ENTRY)) })),
+      { title: "Wealth Farm work inputs", lines: [
+        manager.calendarWork && !reportOnly ? "The active host supports approved read-only review requirements attached by the Windows owner with calendar-publish -CalendarBriefFile. Use the live projection, not the delivery checkout, to check freshness and approval. If there are no approved requirements, retain the exact blocker in notes and move on. Ask for a brief once only if it meets the Owner reporting threshold; do not dispatch a Worker solely to rediscover the live input mechanism."
+          : "Calendar work input is disabled. A missing calendar is not an empty calendar; continue with other authorized duties.",
+        gitHub ? "Public GitHub investigation does not depend on calendar or owner handoffs. Delegate scoped work to Workers: search_public_github and inspect_public_github for discovery, read_public_github for source and license text pinned to one commit. Never instruct a Worker to use anonymous curl, git, or a different route to GitHub. The Manager scopes, dispatches and reviews results; it does not fetch sources. Honor a rate limit on the credential that was used. A prior anonymous failure is not evidence that the authenticated tool is limited."
+          : "Public GitHub search is disabled. Do not claim that public repositories were searched or no candidates were found.",
+        manager.localNotices && !reportOnly && !trialWorkers ? "Owner notices go to the local status inbox, not an external push channel. Risk notices do not grant any new authority."
+          : "No local owner notice delivery is enabled in this mode.",
+      ] },
+      { title: "Wealth Farm Owner reporting threshold", lines: [
+        "Default to no Owner report. Before drafting or publishing any report, including for-info, monitoring, and replacements, verify at least one: (1) the Owner has a material decision to make; (2) the Owner needs to take a concrete action; (3) not telling the Owner would create a specific material risk, missed deadline, or consequential misunderstanding. If none applies, do not draft or publish.",
+        "Lead with the exact decision and your recommendation, the exact action and when it is needed, or what would go wrong if the Owner did not know. State the evidence and any real deadline. Do not invent decisions, actions, or urgency to justify publishing.",
+        "Keep progress updates, Worker acceptances, and technical findings that do not meet this threshold in task artifacts, duty records, or internal notes. Report a blocker only when there is a concrete Owner action or a material consequence that has not already been communicated; do not repeat unchanged blockers. Continue useful work without an Owner report; do not send a notice as a workaround. An elapsed information-report interval allows timing, not publication by itself.",
+      ] },
+      { title: "Wealth Farm delivery policy", lines: [
+        ...(workProgram ? [
+          "Wealth Farm code improvement is standing work, independent of calendar and portfolio inputs. Turn a reproducible research defect with a concrete impact into one bounded Developer task in the isolated delivery repository. Specify the affected behavior, a failing check, the smallest permissible change, and a focused regression check. A static audit is a lead, not a code deliverable.",
+          "Develop only Wealth Farm-owned code. Do not modify agent_loop/ or propose delivery of changes to it; record upstream findings as suggestions for the owner. Do not automatically merge, publish externally, deploy, or expand permissions. If the test environment cannot run the failing check, retain the exact prerequisite and defer that task rather than revisiting the same static evidence.",
+        ] : []),
+        "A code deliverable needs accepted independent review and trusted host replay for the exact commit before report delivery, landing, or merging.",
+        "Use accept_partial to retain useful evidence without accepting a failed, interrupted or capped run as a finished deliverable. Retry a narrowed verifiable attempt or abandon with a precise blocker when warranted; accepting a finished run does not mean an experiment passed. Do not reassign the same unaltered static check merely to show activity.",
+      ] },
+    ] },
   };
+  const cycle = reportOnly ? createReportOnlyCycle(cycleOptions) : trialWorkers ? createTrialWorkerCycle(cycleOptions) :
+    createFullManagerCycle({ ...cycleOptions, limits: manager.cycleLimits }, config, env);
+  const minInfoReportGapMs = (manager.minInfoReportGapMinutes ?? 360) * 60_000;
+  const programmedCycle = workProgram ? withWorkProgram(cycle, store, { python: Boolean(workProgramPython(config)), network: config.network }) : cycle;
+  const workCycle = manager.calendarWork && !reportOnly ? withCalendarWork(programmedCycle, store.root) : programmedCycle;
   const host = new ManagerHost({
-    store, settings: configSettingsSource(configFile),
+    store, settings: trialWorkers ? trialWorkerSettings(configFile) : fullManagerSettings(configFile),
     launcher: reportOnly ? {
       agents: localWorkerAgents(config),
       start() { throw new ManagerRuleError("Report-only mode cannot start a worker"); },
     } : new ProcessWorkerLauncher({
-      command: process.execPath, args: [...NODE_FLAGS, ENTRY, "run", "--config", configFile], cwd: path.dirname(ENTRY), env,
+      command: process.execPath, args: [...NODE_FLAGS, ENTRY, "run", "--config", configFile], cwd: path.dirname(ENTRY),
+      env: { ...workerEnv, ...(gitHub && credentialsDirectory ? { WEALTH_FARM_WORKER_GITHUB_CREDENTIALS: credentialsDirectory } : {}) },
       agents: localWorkerAgents(config),
       buildRequest: ({ task, runId, input }) => ({
         agent: task.agent, input, sessionId: task.sessionId, managerTaskId: task.id, managerRunId: runId,
@@ -85,16 +180,14 @@ async function createHost(config: HostConfig, configFile: string, env: Env, log:
         return path.join(directory, "stderr.log");
       },
     }),
-    cycle: reportOnly ? createReportOnlyCycle(cycleOptions) : createModelCycle({ ...cycleOptions, limits: manager.cycleLimits }),
-    discovery: repository ? [agentBranchesSource(repository.path)] : [],
-    monitors: manager.monitors.map(({ url, ...settings }) => ({ ...settings, async check(signal) {
-      const response = await fetch(url, { signal, redirect: "manual" });
-      void response.body?.cancel().catch(() => undefined);
-      return response.ok ? "healthy" : "unhealthy";
-    } })),
+    cycle: workCycle, minInfoReportGapMs,
+    discovery: reportOnly || trialWorkers ? [] : [failedRunsSource({ directory: path.join(config.dataDir, "runs") }),
+      ...(repository ? [agentBranchesSource(repository.path)] : [])],
+    monitors: healthSources(manager),
+    ...(manager.localNotices && !reportOnly && !trialWorkers ? { notifier: localNotifier(store.root) } : {}),
     log, onRunDisabled, stopGraceMs: manager.stopGraceSec * 1000, workerTimeoutMs: (manager.workerMaxMinutes + 10) * 60_000,
     ...(repository ? { describeDeliverable: (name: string) => describeBranch(repository.path, name) } : {}),
-    ...(repository && manager.landTests.length && !reportOnly ? { landChanges: async (branch: string, head: string) => {
+    ...(repository && manager.landTests.length && !reportOnly && !workProgram ? { landChanges: async (branch: string, head: string) => {
       if (!await hostReplayRegistry(store, repository.path).verifyHead(branch, head)) throw new ManagerRuleError("Trusted host replay missing for this commit and review");
       return landTestBranch(repository.path, branch, manager.landTests, head);
     } } : {}),
@@ -152,11 +245,17 @@ function projectOptions(args: readonly string[], fields: readonly string[]) {
 export async function managerMain(args: readonly string[], io: { env: Env; out: (text: string) => void; log: Log }): Promise<number> {
   const command = args[0];
   if (command === "owner-review") return (await import("./owner-review.ts")).ownerReviewMain(args.slice(1));
-  if (command === "calendar-report" || command === "record-replay") {
-    const options = projectOptions(args.slice(1), command === "calendar-report" ? ["--config"] : ["--config", "--branch", "--commit", "--check", "--log"]);
+  if (command === "calendar-report" || command === "calendar-publish" || command === "record-replay") {
+    const options = projectOptions(args.slice(1), command === "record-replay" ? ["--config", "--branch", "--commit", "--check", "--log"] : ["--config"]);
     const file = await realpath(options("--config"));
     const config = await readHostConfig(file);
     const manager = requireManager(config);
+    if (command === "calendar-publish") {
+      if (!manager.calendarWork || file === PILOT_CONFIG || io.env.WEALTH_FARM_REPORT_ONLY === "1") {
+        throw new Error("calendar work publication is disabled in this configuration");
+      }
+      return publishCalendarWork(path.join(config.dataDir, "manager"), io.out);
+    }
     const store = new WealthFarmManagerStore(path.join(config.dataDir, "manager"));
     if (command === "calendar-report") {
       if (!manager.calendarReports || file === PILOT_CONFIG) throw new Error("calendar reports are disabled in this configuration");
@@ -170,7 +269,7 @@ export async function managerMain(args: readonly string[], io: { env: Env; out: 
   }
   const options = parseManagerArguments(args);
   if (options === "help") {
-    io.out("Wealth Farm commands: manager owner-review --help; manager calendar-report --config FILE;\n  manager record-replay --config FILE --branch REF --commit SHA --check TEXT --log FILE\n");
+    io.out("Wealth Farm commands: manager owner-review --help; manager calendar-report --config FILE;\n  manager calendar-publish --config FILE; manager record-replay --config FILE --branch REF --commit SHA --check TEXT --log FILE\n");
     return agentManagerMain(args, io);
   }
   const configFile = await realpath(options.config);
@@ -207,19 +306,50 @@ export async function managerMain(args: readonly string[], io: { env: Env; out: 
       ...outcome.merges.map((merge) => `${merge.decision} ${merge.branch}: ${merge.ok ? "" : "not merged: "}${merge.message}`), ""].join("\n"));
     return outcome.merges.every(({ ok }) => ok) ? 0 : 1;
   }
-  if (manager.calendarReports) {
-    if (options.command === "report") {
-      const report = await store.readReport(options.report!);
-      if (!report) throw new Error("report not found");
-      io.out(report.text);
-    } else if (options.command === "status") {
-      io.out(`run: false; host: not configured; state: ${store.root}\n`);
-    } else if (options.command === "migrate") {
-      if (await callHostApi(store.paths.socket, "GET", "/status", undefined, 2_000).catch(() => undefined)) throw new Error("stop the Manager host first");
-      const counts = await store.migrateToSQLite();
-      io.out(`Imported ${counts.tasks} tasks, ${counts.reports} reports and ${counts.events} events into SQLite. Original files were left untouched.\n`);
-    } else throw new Error("command is not available in a calendar-only configuration");
+  if (options.command === "report") {
+    const report = await store.readReport(options.report!);
+    if (!report) throw new Error("report not found");
+    io.out(report.text);
     return 0;
   }
-  return agentManagerMain(args, io);
+  if (options.command === "migrate") {
+    if (manager.run || await callHostApi(store.paths.socket, "GET", "/status", undefined, 2_000).catch(() => undefined)) {
+      throw new Error("stop the Manager host and all other writers before migrating");
+    }
+    const counts = await store.migrateToSQLite(config.repository?.path);
+    io.out(`Imported ${counts.tasks} tasks, ${counts.reports} reports and ${counts.events} events into SQLite. Original files were left untouched.\n`);
+    return 0;
+  }
+  if (options.command === "reconcile-branches") {
+    if (!config.repository || manager.calendarReports) throw new Error("configure a delivery repository before reconciling branches");
+    await store.reconcileBranches(config.repository.path);
+    io.out("Updated Manager branch statistics. No Git refs were changed.\n");
+    return 0;
+  }
+  if (options.command === "wake") {
+    const response = await callHostApi(store.paths.socket, "POST", "/wake", { reason: `requested by ${manager.owner}` }, 2_000).catch(() => undefined);
+    io.out(response?.status === 202 ? "woken\n" : "the manager is not running\n");
+    return response?.status === 202 ? 0 : 1;
+  }
+  if (options.command === "status") {
+    if (manager.calendarReports) {
+      io.out(`run: false; host: not configured; state: ${store.root}\n`);
+      return 0;
+    }
+    const [host, { reports }, monitors, notices] = await Promise.all([
+      callHostApi(store.paths.socket, "GET", "/status", undefined, 2_000).catch(() => undefined),
+      store.listReports(["awaiting-review", "reviewed"]),
+      Promise.all(healthSources(manager).map(async (source) => {
+        const status = await new HealthMonitor(store.root, source).status().catch(() => undefined);
+        return `monitor ${source.id}: ${status ? `${status.status}${status.stale ? " (stale)" : ""}` : "unknown (state unavailable)"}`;
+      })),
+      manager.localNotices ? readLocalNotices(store.root) : [],
+    ]);
+    io.out([`run: ${manager.run}; host: ${host?.status === 200 ? "running" : "not running"}; state: ${store.root}`,
+      ...(reports.length ? reports.map((report) => `${report.id} ${report.status} ${report.pendingDecisions}/${report.decisions} pending: ${report.title}`) :
+        ["no reports awaiting review"]), ...monitors,
+      ...notices.slice(-5).map((notice) => `owner ${notice.kind} ${notice.id} ${notice.at}: ${JSON.stringify(notice.message)}`), ""].join("\n"));
+    return 0;
+  }
+  throw new Error("unsupported Manager command");
 }

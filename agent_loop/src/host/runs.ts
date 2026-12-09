@@ -7,6 +7,8 @@ export type RunArtifact = {
   readonly summary: string;
   readonly content: string;
   readonly truncated: boolean;
+  readonly storedFile?: string;
+  readonly exportError?: string;
 };
 
 export type HostedRun = {
@@ -73,11 +75,18 @@ export async function* runStream(run: HostedRun, runId: string, options: RunStre
       yield { kind: "result", status: "model_error", finalText: "", error: "run failed" };
       return;
     }
+    let exportFailed = false;
     const artifacts = await finish().catch((error: unknown) => {
-      if (!run.finishSignal?.aborted) options.onError?.(error, "export artifacts");
+      if (!run.finishSignal?.aborted && result.status !== "cancelled") {
+        exportFailed = true;
+        options.onError?.(error, "export artifacts");
+      }
       return [] as RunArtifact[];
     });
-    const status = run.finishSignal?.aborted ? "cancelled" : result.status;
+    const exportErrors = artifacts.flatMap((artifact) => artifact.exportError ? [artifact.exportError] : []);
+    if (exportFailed) exportErrors.push("artifact export failed");
+    const status = run.finishSignal?.aborted ? "cancelled" : exportErrors.length && result.status === "completed" ? "artifact_error" : result.status;
+    const error = status === "cancelled" || !exportErrors.length ? result.error : [result.error, ...exportErrors].filter(Boolean).join("; ");
     for (const artifact of artifacts) yield { kind: "artifact", ...artifact };
     yield {
       kind: "result",
@@ -88,7 +97,7 @@ export async function* runStream(run: HostedRun, runId: string, options: RunStre
       ...(result.observations ? { observations: result.observations } : {}),
       turns: result.turns,
       toolCalls: result.toolCalls,
-      ...(result.error ? { error: result.error } : {}),
+      ...(error ? { error } : {}),
     };
   } finally {
     if (!finished) await finish().catch((error: unknown) => options.onError?.(error, "release run"));

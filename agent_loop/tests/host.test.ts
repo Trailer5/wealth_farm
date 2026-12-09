@@ -470,6 +470,22 @@ describe("run registry and stream", () => {
     assert.deepEqual(finished, ["r1"]);
   });
 
+  it("keeps the answer but reports a failed artifact export without internal details", async () => {
+    const run = hosted(new ScriptedModel([answer("applicable findings")]), new AbortController().signal, "export", []);
+    const failures: string[] = [];
+    const lines = await collect(runStream({
+      ...run,
+      async finish() { throw new Error("private path"); },
+    }, "export", { onError: (_error, context) => failures.push(context) }));
+    const result = lines.at(-1);
+    assert.ok(result?.kind === "result");
+    assert.equal(result.status, "artifact_error");
+    assert.equal(result.finalText, "applicable findings");
+    assert.equal(result.error, "artifact export failed");
+    assert.ok(!JSON.stringify(lines).includes("private path"));
+    assert.deepEqual(failures, ["export artifacts"]);
+  });
+
   it("releases the run when the consumer stops early and hides internal errors", async () => {
     const finished: string[] = [];
     const stream = runStream(hosted(slowModel(), AbortSignal.timeout(50), "r2", finished), "r2");

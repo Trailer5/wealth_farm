@@ -57,6 +57,8 @@ export { renderTranscript, SUMMARY_PREFIX, summaryBoundary } from "./context/sum
 export { ToolRegistry, TOOL_NAME_PATTERN } from "./tools/registry.ts";
 export { assertSupportedSchema, SchemaDefinitionError, validateJson, type JsonSchema, type JsonSchemaType } from "./tools/schema.ts";
 export type { RunScope, ToolDefinition, ToolEffect, ToolExecution, ToolOutput } from "./tools/tool.ts";
+export { evidencePageProperties, EVIDENCE_RESULT_CHARS, pageEvidence, type EvidencePageInput } from "./tools/evidence.ts";
+export { parseRunLimits } from "./core/run-limits.ts";
 export {
   allow,
   classifierPolicy,
@@ -150,6 +152,7 @@ export { ManagerNotFoundError, ManagerStore, ReportConflictError, TASK_ID_PATTER
 export {
   killProcessTree,
   ProcessWorkerLauncher,
+  WORKER_ARTIFACT_DIRECTORY_ENV,
   type ProcessWorkerOptions,
   type WorkerAgentInfo,
   type WorkerArtifact,
@@ -167,6 +170,7 @@ export {
   type CycleOutcome,
   type CycleRunner,
   type DiscoverySource,
+  type InfoReportEligibility,
   type ManagerCapabilities,
   type ManagerHostOptions,
   type ManagerOps,
@@ -195,7 +199,7 @@ export { ACTIVE_TASK_STATUSES, saveOwnerReview, type DecisionMerge, type ReviewO
 export { handleManagerOverview, handleManagerStatistics, handleGetReport, handleSaveReview, handleSaveReviewRequest, handleGetTask, handleManagerControl, type OverviewOptions, type ManagerOverviewOptions } from "./manager/http.ts";
 export { handleManagerCode, type ManagerCodeOptions } from "./manager/code.ts";
 export { AGENT_BRANCH_PREFIX, BASE_REF_PATTERN, gitSucceeds, HOST_GIT_ARGS, hostGit, isValidBaseRef, resolveBaseCommit, type HostGitOptions } from "./repo/git.ts";
-export { readRepositoryChanges, type RepositoryChange, type RepositoryChanges } from "./repo/inspect.ts";
+export { createRepositoryReadTools, readRepositoryChanges, type RepositoryChange, type RepositoryChanges, type RepositoryReadScope } from "./repo/inspect.ts";
 export {
   collectChanges,
   createDeveloperExecutor,
@@ -204,14 +208,13 @@ export {
   exportCommittedFiles,
   listCommittedFiles,
   MAX_PATCH_BYTES,
-  MAX_SERIES_BYTES,
-  MAX_SERIES_COMMITS,
   prepareDeveloperRepo,
   prepareDeveloperWorkspace,
   resolveDeveloperSession,
   REPO_DIRECTORY,
   selectSnapshotFiles,
   type ChangeSet,
+  type CommitSeries,
   type DeveloperRepo,
   type DeveloperWorkspace,
   type GitIdentity,

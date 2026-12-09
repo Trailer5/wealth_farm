@@ -26,7 +26,7 @@ async function openWorkspaceFile(scope: Scope, file: string): Promise<void> {
 
 export function createInspectors(context: vscode.ExtensionContext, html: InspectorHtml) {
   const snapshots = new Map<string, string>();
-  const tasks = new Map<string, { panel: vscode.WebviewPanel; group: string }>();
+  const tasks = new Map<string, vscode.WebviewPanel>();
   context.subscriptions.push(vscode.workspace.registerTextDocumentContentProvider(SNAPSHOT_SCHEME, {
     provideTextDocumentContent: (uri) => snapshots.get(uri.toString()),
   }), vscode.workspace.onDidCloseTextDocument((document) => snapshots.delete(document.uri.toString())));
@@ -53,28 +53,20 @@ export function createInspectors(context: vscode.ExtensionContext, html: Inspect
     catch (error) { snapshots.delete(before.toString()); snapshots.delete(after.toString()); throw error; }
   }
 
-  async function openTask(request: GetTask, direction: "right" | "down", scope: Scope, focusReport: () => void): Promise<void> {
-    const group = JSON.stringify([scope.folder.uri.toString(), request.id, direction]);
-    const key = JSON.stringify([group, request.task, request.run ?? null]);
+  async function openTask(request: GetTask, scope: Scope, column: vscode.ViewColumn): Promise<void> {
+    const key = JSON.stringify([scope.folder.uri.toString(), scope.target, request.id, request.task, request.run ?? null]);
     const existing = tasks.get(key);
-    if (existing) { existing.panel.reveal(); return; }
+    if (existing) { existing.reveal(); return; }
     const result = await requestWsl(scope.target, request, scope.signal);
     if (!scope.valid()) return;
     if (!result.ok) return warn(result.error.message);
     const active = tasks.get(key);
-    if (active) { active.panel.reveal(); return; }
-    let column = [...tasks.values()].find((item) => item.group === group && item.panel.viewColumn !== undefined)?.panel.viewColumn;
-    if (column === undefined) {
-      focusReport();
-      await vscode.commands.executeCommand(direction === "down" ? "workbench.action.newGroupBelow" : "workbench.action.newGroupRight");
-      column = vscode.ViewColumn.Active;
-    }
-    if (!scope.valid()) return;
+    if (active) { active.reveal(); return; }
     const panel = vscode.window.createWebviewPanel("wealthFarm.manager.worker", `${request.task} · ${result.data.title}`, column,
       { enableScripts: true, retainContextWhenHidden: true, localResourceRoots: [
         vscode.Uri.joinPath(context.extensionUri, "dist"), vscode.Uri.joinPath(context.extensionUri, "media"),
       ] });
-    tasks.set(key, { panel, group });
+    tasks.set(key, panel);
     let resultForPanel = result;
     let useInitial = true;
     let busy = false;

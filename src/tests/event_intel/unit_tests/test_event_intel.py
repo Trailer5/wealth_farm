@@ -61,6 +61,19 @@ class EventIntelTest(unittest.TestCase):
         self.assertEqual(result["count"], 1)
         self.assertTrue(any("本地已存" in note for note in result["notes"]))
 
+    def test_sec_legacy_cache_timestamp_is_not_publication_evidence(self):
+        url = "https://www.sec.gov/Archives/edgar/data/1045810/filing.htm"
+        received = "2026-11-12T18:24:00Z"
+        self.service.fetch = lambda task, payload: [NewsItem(source="sec_filings", kind="filing", title="8-K",
+            url=url, published_on="2026-11-12", published_at=received, raw={"accession": "0001045810-26-000082"})]
+
+        result = self.service.search("sec-filings", ticker="NVDA", since="2026-11-12", until="2026-11-15")
+        stored = self.service.items([intel_item_id(url)])[0]
+        for item in (result["items"][0], stored):
+            self.assertNotIn("published_at", item)
+            self.assertEqual(item["extra"]["accepted_at"], received)
+            self.assertEqual(item["extra"]["accession"], "0001045810-26-000082")
+
     def test_source_arguments_are_checked(self):
         for source, kwargs in (("news", {}), ("sec-filings", {"query": "x"}), ("federal-register", {}), ("rss", {"query": "x"})):
             with self.subTest(source):

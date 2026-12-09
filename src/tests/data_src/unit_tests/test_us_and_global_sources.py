@@ -131,6 +131,7 @@ class SecEdgarTest(unittest.TestCase):
                 "recent": {
                     "form": ["8-K", "4", "10-Q"],
                     "filingDate": ["2026-11-12", "2026-11-06", "2026-08-26"],
+                    "acceptanceDateTime": ["2026-11-12T18:24:00Z", None, None],
                     "accessionNumber": ["0001045810-26-000082", "0001-26-1", "0001045810-26-000075"],
                     "primaryDocument": ["nvda-20261111.htm", "x.xml", "nvda-20260726.htm"],
                     "primaryDocDescription": ["8-K", "4", "10-Q"],
@@ -148,6 +149,8 @@ class SecEdgarTest(unittest.TestCase):
             "https://www.sec.gov/Archives/edgar/data/1045810/000104581026000082/nvda-20261111.htm",
         )
         self.assertIn("5.02", items[0].title)
+        self.assertEqual(items[0].raw["accepted_at"], "2026-11-12T18:24:00Z")
+        self.assertIsNone(items[0].published_at)
 
     def test_full_text_hits_link_to_the_matching_document(self):
         payload = {

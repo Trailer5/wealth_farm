@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { mkdtemp, readFile, rm, utimes, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, it } from "node:test";
 import { isProcessAlive } from "../src/core/ownership.ts";
 import { createManagerTools, createModelCycle, ManagerAgent, type ManagerEnvironment, type ManagerToolContext } from "../src/manager/agent.ts";
+import { rewriteReport } from "../src/manager/reporter.ts";
 import { callHostApi, serveHostApi } from "../src/manager/api.ts";
 import { ManagerDatabase } from "../src/manager/database.ts";
 import { ManagerHost, type CycleInput, type CycleRunner, type ManagerHostOptions, type ManagerOps } from "../src/manager/host.ts";
@@ -13,7 +14,8 @@ import type { HealthResult, MonitorStatus } from "../src/manager/monitor.ts";
 import { acknowledgeReview, applyReview, closeReport, composeReportBody, parseReport, renderDeliverables, renderReport } from "../src/manager/reports.ts";
 import { ManagerStore, ReportConflictError } from "../src/manager/store.ts";
 import type { ManagerSettings, Task, TunableSettings } from "../src/manager/types.ts";
-import { ProcessWorkerLauncher, type WorkerHandle, type WorkerLauncher, type WorkerOutcome, type WorkerRequest } from "../src/manager/worker.ts";
+import { ProcessWorkerLauncher, WORKER_ARTIFACT_DIRECTORY_ENV, type WorkerHandle, type WorkerLauncher, type WorkerOutcome, type WorkerRequest } from "../src/manager/worker.ts";
+import { WorkspaceManager } from "../src/workspace/workspace.ts";
 import { answer, call, callTools, ScriptedModel } from "./helpers.ts";
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -316,6 +318,37 @@ describe("manager host", () => {
     }
   });
 
+  it("records configured duties independently of cycle completion", async () => {
+    await host.stop();
+    await writeFile(store.paths.duties, JSON.stringify([
+      { id: "search", instructions: "Search for targets" },
+      { id: "verify", instructions: "Verify the reported evidence" },
+      { id: "other", instructions: "Check the second source" },
+    ]));
+    const tools = createManagerTools(launcher.agents);
+    host = makeHost(async ({ ops, situation, signal }) => {
+      assert.match(situation, /search: Search for targets/);
+      const context = { ops };
+      const result = await tools.get("record_duty_check")!.execute({ id: "search", status: "checked", note: "Searched the index; no matches" }, { runId: "fixture", toolCallId: "search", signal, context });
+      assert.equal(result.content, "search: checked");
+      await ops.recordDutyCheck!("verify", "blocked", "Evidence was unavailable");
+      return { status: "completed", summary: "done" };
+    });
+    await host.start();
+    await until(async () => !!(await store.readState()).lastCycle?.duties);
+    await host.idle();
+    const { lastCycle } = await store.readState();
+    assert.equal(lastCycle?.status, "completed");
+    assert.deepEqual(lastCycle?.duties, [
+      { id: "search", status: "checked", note: "Searched the index; no matches" },
+      { id: "verify", status: "blocked", note: "Evidence was unavailable" },
+      { id: "other", status: "not-recorded" },
+    ]);
+    const event = (await store.recentEvents(20)).find((item) => item.type === "cycle_finished" && item.cycle === lastCycle?.id);
+    assert.deepEqual(event?.duties, lastCycle?.duties);
+    await assert.rejects(host.recordDutyCheck("other", "checked", "Outside any cycle"), /current cycle/);
+  });
+
   it("persists shadow observations without triggering or entering a model cycle", async () => {
     await host.stop();
     settings.value = { ...settings.value, discovery: false };
@@ -345,6 +378,33 @@ describe("manager host", () => {
     assert.doesNotMatch(cycles[1]!.situation, /Health monitors|fixture/);
     assert.deepEqual(await store.listTasks(), []);
     assert.equal((await store.readState()).monitorHandled, undefined);
+  });
+
+  it("keeps scheduled read-only discovery and recurring duties available during a review backlog", async () => {
+    await host.stop();
+    await store.createReport({ title: "waiting", draft: { summary: "s", decisions: [{ title: "q", proposal: "p" }] }, tasks: [], now: new Date() });
+    settings.value = { ...settings.value, pauseAbovePendingReports: 0 };
+    let time = Date.now();
+    cycles = [];
+    host = makeHost(undefined, false, { now: () => new Date(time) });
+    await host.start();
+    await until(() => cycles.length === 1);
+    await host.idle();
+    time = Date.parse((await store.readState()).nextWakeAt!);
+    await host.tick();
+    await until(() => cycles.length === 2);
+    await host.idle();
+    assert.match(cycles[1]!.situation, /Discovery signals[\s\S]*2 failing cases/);
+    assert.equal((await host.status()).paused, true);
+    await assert.rejects(host.createTask({ title: "New development work", agent: "developer", instructions: "Make a change", origin: { kind: "discovery" } }), /paused/);
+
+    settings.value = { ...settings.value, discovery: false };
+    await writeFile(store.paths.duties, JSON.stringify([{ id: "verify", instructions: "Read the latest evidence" }]));
+    time = Date.parse((await store.readState()).nextWakeAt!);
+    await host.tick();
+    await until(() => cycles.length === 3);
+    assert.match(cycles[2]!.situation, /verify: Read the latest evidence/);
+    assert.doesNotMatch(cycles[2]!.situation, /Discovery signals/);
   });
 
   it("samples during a review backlog and retries a pending change after a model failure", async () => {
@@ -417,6 +477,27 @@ describe("manager host", () => {
     assert.equal((await host.createTask(input)).id, pair[0].id);
     assert.equal((await store.listTasks()).length, 1);
     assert.equal(launcher.runs.length, 1);
+  });
+
+  it("distinguishes discarded reports from acknowledgements and preserves undecided work", async () => {
+    const draft = { summary: "s" };
+    const report = await host.writeReport({ title: "Stale report", draft });
+    await store.updateReport(report.id, undefined, (text) => applyReview(text, { comment: "Discard this report" }, "now"));
+    await host.readReport(report.id);
+    const acknowledge = createManagerTools(launcher.agents).get("acknowledge_report")!;
+    const result = await acknowledge.execute({ id: report.id, note: "Discarded at the owner's request", discard: true }, { runId: "fixture", toolCallId: "discard", signal: new AbortController().signal, context: { ops: host } });
+    assert.equal(result.content, `${report.id} is discarded`);
+    assert.deepEqual((await host.listReports(["discarded"])).map(({ id }) => id), [report.id]);
+    assert.match((await host.readReport(report.id)), /Discard this report/);
+    assert.ok((await store.recentEvents(20)).some((event) => event.type === "report_discarded" && event.report === report.id));
+    await assert.rejects(host.writeReport({ title: "Replacement", draft, replaces: [report.id] }), /already discarded/);
+
+    const open = await host.writeReport({ title: "Open decision", draft: { ...draft, decisions: [{ title: "Proposal", proposal: "p" }] } });
+    await store.updateReport(open.id, undefined, (text) => applyReview(text, { decisions: { D1: { decision: "revise", comment: "Still needed" } } }, "now"));
+    await host.readReport(open.id);
+    await assert.rejects(host.acknowledgeReport(open.id, "Discard", true), /unresolved decisions/);
+    assert.equal((await store.readReport(open.id))?.report.meta.status, "reviewed");
+    assert.equal((await host.acknowledgeReport(open.id, "Will revise")).status, "acknowledged");
   });
 
   it("keeps monitoring reports and investigations independent of the development backlog", async () => {
@@ -541,6 +622,21 @@ describe("manager host", () => {
     await assert.rejects(host.reviewTask(other.id, { verdict: "retry", note: "again" }), /already had 3 attempts/);
   });
 
+  it("allows partial evidence without accepting a task whose worker hit its tool limit", async () => {
+    const created = await host.createTask({ title: "Inspect targets", agent: "developer", instructions: "Inspect both targets", origin: { kind: "discovery" } });
+    await until(() => launcher.forTask(created.id).length === 1);
+    launcher.forTask(created.id)[0]!.resolve({ status: "max_tool_calls", answer: "Inspected the first target only" });
+    await until(async () => (await task(created.id)).status === "finished");
+    await assert.rejects(host.reviewTask(created.id, { verdict: "accept", note: "Done" }), /no completed current run/);
+    const review = { verdict: "accept_partial", note: "The first target was checked; the second was not" } as const;
+    await host.reviewTask(created.id, review);
+    const saved = await task(created.id);
+    assert.equal(saved.status, "partially-accepted");
+    assert.equal(saved.runs.at(-1)?.outcome, "failed");
+    assert.equal(saved.runs.at(-1)?.status, "max_tool_calls");
+    assert.equal(saved.review?.verdict, review.verdict);
+  });
+
   it("pauses discovery tasks while too many reports await review, but not decision tasks", async () => {
     for (let index = 0; index < 6; index += 1) await host.writeReport({ title: `R${index}`, draft: { summary: "s", decisions: [{ title: "q", proposal: "p" }] }, tasks: [] });
     await assert.rejects(host.createTask({ title: "x", agent: "developer", instructions: "x", origin: { kind: "discovery" } }), /paused/);
@@ -595,12 +691,22 @@ describe("manager host", () => {
 
   it("folds information-only reports into the next one unless enough time has passed", async () => {
     await host.stop();
-    host = makeHost(undefined, true, { minInfoReportGapMs: 3_600_000 });
+    let time = Date.now();
+    host = makeHost(undefined, true, { minInfoReportGapMs: 3_600_000, now: () => new Date(time) });
     await host.start();
-    await host.writeReport({ title: "first", draft: { summary: "s" }, tasks: [] });
-    await assert.rejects(host.writeReport({ title: "second", draft: { summary: "s" }, tasks: [] }), /put it into the next report/);
+    assert.deepEqual(await host.getInfoReportEligibility(), { eligible: true, lastReportAt: null, nextEligibleAt: null });
+    const first = await host.writeReport({ title: "first", draft: { summary: "s" }, tasks: [] });
+    const nextEligibleAt = new Date(time + 3_600_000).toISOString();
+    const read = createManagerTools(launcher.agents).get("get_info_report_eligibility")!;
+    const result = await read.execute({}, { runId: "fixture", toolCallId: "report", signal: new AbortController().signal, context: { ops: host } });
+    assert.deepEqual(JSON.parse(String(result.content)), { eligible: false, lastReportAt: first.created, nextEligibleAt });
+    const second = { title: "second", draft: { summary: "s" }, tasks: [] };
+    await assert.rejects(host.writeReport(second), (error: Error) => error.message.includes(nextEligibleAt));
     const urgent = await host.writeReport({ title: "needs you", draft: { summary: "s", decisions: [{ title: "q", proposal: "p" }] }, tasks: [] });
     assert.equal(urgent.status, "awaiting-review");
+    time += 3_600_000;
+    assert.equal((await host.getInfoReportEligibility()).eligible, true);
+    assert.equal((await host.writeReport(second)).status, "for-info");
   });
 
   it("adds the deliverables' changed files to the item and keeps tasks and branches in the audit record", async () => {
@@ -794,7 +900,89 @@ describe("manager host", () => {
     assert.match(all, /2 older closed tasks omitted/);
     assert.doesNotMatch(all, /T-0001 /);
     const accepted = String((await list.execute({ status: "accepted" }, { context } as never)).content);
-    assert.equal(accepted.split("\n").length, 22);
+    assert.equal(accepted.split("\n").filter((line) => line.startsWith("T-")).length, 20);
+    assert.match(accepted, /continue with before: T-0003/);
+    const older = (await list.execute({ status: "accepted", before: "T-0003" }, { context } as never)).content;
+    assert.match(older, /^T-0002 [\s\S]*\nT-0001 /);
+    assert.doesNotMatch(older, /continue/);
+  });
+
+  it("pages through reports by ID across an insertion", async () => {
+    const create = (index: number) => store.createReport({ title: `report ${index}`, draft: { summary: "s" }, tasks: [], now: new Date("2026-12-01T10:00:00Z") });
+    const reports = [];
+    for (let index = 1; index <= 21; index += 1) reports.push(await create(index));
+    const list = createManagerTools(launcher.agents).get("list_reports")!;
+    const execution = { runId: "fixture", toolCallId: "reports", signal: new AbortController().signal, context: { ops: host } };
+    const first = (await list.execute({ status: "for-info" }, execution)).content;
+    assert.equal(first.split("\n").filter((line) => line.startsWith("R-")).length, 20);
+    assert.ok(first.includes(`continue with before: ${reports[1]!.id}`));
+    await create(22);
+    const older = (await list.execute({ status: "for-info", before: reports[1]!.id }, execution)).content;
+    assert.equal(older.split("\n").length, 1);
+    assert.ok(older.startsWith(`${reports[0]!.id} `));
+    assert.equal((await list.execute({ before: "invalid" }, execution)).isError, true);
+  });
+
+  it("pages Manager cycle metadata without disclosing raw trace contents", async () => {
+    const cycleId = "C-20261204T000000Z-bbbb";
+    const records = Array.from({ length: 51 }, (_, turn) => ({
+      type: "tool_call", runId: "fixture", turn, toolCallId: `call-${turn}`, name: "read_file", status: "ok", durationMs: 1,
+      truncated: turn === 50, arguments: "fixture private argument", output: "fixture private output",
+    }));
+    await writeFile(path.join(store.paths.cycles, `${cycleId}.jsonl`), records.map((record) => JSON.stringify(record)).join("\n") + "\n");
+    const tool = createManagerTools(launcher.agents).get("read_cycle_trace")!;
+    const execution = { runId: "fixture", toolCallId: "trace", signal: new AbortController().signal, context: { ops: host } };
+    assert.ok(JSON.parse((await tool.execute({}, execution)).content).cycles.includes(cycleId));
+    const first = await tool.execute({ cycleId }, execution);
+    assert.doesNotMatch(first.content, /fixture private|arguments|output/);
+    const page = JSON.parse(first.content);
+    assert.equal(page.records.length, 50);
+    const second = JSON.parse((await tool.execute({ cycleId, offset: page.nextOffset }, execution)).content);
+    assert.equal(second.records[0].truncated, true);
+    assert.equal(second.nextOffset, null);
+    await assert.rejects(async () => tool.execute({ cycleId: "../../events" }, execution), /cycleId/);
+  });
+
+  it("offers a sandbox command tool, reuses its workspace within a cycle and deletes it afterwards", async () => {
+    const manager = new WorkspaceManager({ root: path.join(root, "sandboxes") });
+    const workspaces: string[] = [];
+    const model = new ScriptedModel([
+      callTools(call("write", "write_file", { path: "fixture.txt", content: "cycle-only fixture" })),
+      callTools(call("edit", "edit_file", { path: "fixture.txt", oldText: "fixture", newText: "evidence" })),
+      callTools(call("read", "run_command", { command: "read fixture", timeoutSeconds: 30 })),
+      callTools(call("paged", "read_file", { path: "fixture.txt" })),
+      callTools(call("escape", "write_file", { path: "../escaped.txt", content: "unreachable" })),
+      answer("checked"),
+    ]);
+    const sandbox: NonNullable<Parameters<typeof createModelCycle>[0]["sandbox"]> = {
+      async createWorkspace() {
+        const managed = await manager.create("manager");
+        workspaces.push(managed.workspace.root);
+        return managed;
+      },
+      executor: {
+        name: "fixture",
+        async run(workspace, command, signal) {
+          assert.ok(!signal.aborted);
+          assert.deepEqual(command.argv.slice(0, 2), ["sh", "-c"]);
+          assert.equal(workspace.root, workspaces[0]);
+          const file = path.join(workspace.root, "fixture.txt");
+          assert.equal(command.timeoutMs, 30_000);
+          return { exitCode: 0, stdout: await readFile(file, "utf8"), stderr: "", durationMs: 1, timedOut: false, outputTruncated: false };
+        },
+      },
+    };
+    const input = { cycleId: "fixture", ops: host, situation: "Use the sandbox", signal: new AbortController().signal };
+    const result = await createModelCycle({ model, sandbox })(input);
+    assert.equal(result.status, "completed");
+    for (const tool of ["run_command", "read_file", "write_file", "edit_file"]) assert.ok(model.requests[0]!.tools.some(({ name }) => name === tool));
+    assert.ok(model.requests[3]!.messages.some(({ content }) => content.includes("cycle-only evidence")));
+    assert.ok(model.requests[4]!.messages.some(({ content }) => content.includes("1| cycle-only evidence")));
+    assert.ok(model.requests[5]!.messages.some(({ content }) => /outside|escapes/.test(content)));
+    assert.equal(workspaces.length, 1);
+    await assert.rejects(readFile(path.join(workspaces[0]!, "fixture.txt")), { code: "ENOENT" });
+    await createModelCycle({ model: new ScriptedModel([answer("no shell needed")]), sandbox })(input);
+    assert.equal(workspaces.length, 1);
   });
 
   it("shows only the current task attempt unless history is requested", async () => {
@@ -823,6 +1011,40 @@ describe("manager host", () => {
     const pending = String((await getTask.execute({ id: task.id }, { context } as never)).content);
     assert.match(pending, /Current attempt:\n\(none yet\)/);
     assert.doesNotMatch(pending, /verified answer/);
+  });
+
+  it("continues long task answers and reports without mixing changed evidence", async () => {
+    const at = new Date().toISOString();
+    const answer = "evidence 😀\n".repeat(7_000);
+    await store.writeTask({
+      id: "T-0042", title: "verify the full answer", agent: "developer", instructions: "read evidence", status: "finished",
+      revision: 1, attempt: 2, sessionId: "s", origin: { kind: "discovery" }, createdAt: at, updatedAt: at, notes: [],
+      runs: [{ runId: "previous", revision: 1, attempt: 1, startedAt: at, finishedAt: at, answer }],
+    });
+    const report = await store.createReport({ title: "long report", draft: { summary: answer }, tasks: [], now: new Date() });
+    const tools = createManagerTools(launcher.agents);
+    const execution = { runId: "fixture", toolCallId: "evidence", signal: new AbortController().signal, context: { ops: host } };
+    for (const [name, id, runId, expected] of [
+      ["get_task", "T-0042", "previous", answer],
+      ["read_report", report.id, undefined, await host.readReport(report.id)],
+    ] as const) {
+      const tool = tools.get(name)!;
+      let offset: number | null = 0;
+      let revision: string | undefined;
+      let evidence = "";
+      do {
+        const result = await tool.execute({ id, offset, ...(runId ? { runId } : {}), ...(revision ? { expectedRevision: revision } : {}) }, execution);
+        assert.ok(result.content.length <= tool.maxResultChars!);
+        const end = result.content.indexOf("\n");
+        const page = JSON.parse(result.content.slice(0, end));
+        evidence += result.content.slice(end + 1);
+        offset = page.nextOffset;
+        revision = page.revision;
+      } while (offset !== null);
+      if (runId) assert.ok(evidence.endsWith(answer));
+      else assert.equal(evidence, expected);
+      await assert.rejects(async () => tool.execute({ id, offset: 1, expectedRevision: "0".repeat(64), ...(runId ? { runId } : {}) }, execution), /evidence changed/);
+    }
   });
 
   it("accepts attachments only for workers that take them", async () => {
@@ -878,17 +1100,36 @@ describe("manager host", () => {
     const created = await host.createTask({ title: "A", agent: "workspace", instructions: "x", origin: { kind: "discovery" } });
     await until(() => launcher.runs.length === 1);
     const content = `${"a".repeat(30_000)}${"b".repeat(10_000)}`;
+    const original = `${"x".repeat(29_999)}😀${"y".repeat(2_100_000)}\nlast evidence\n`;
+    const originalFile = "12345678-9abc-4def-8abc-123456789abc.txt";
+    const artifactDirectory = launcher.runs[0]!.request.artifactDirectory;
+    assert.ok(artifactDirectory);
+    await mkdir(artifactDirectory, { recursive: true, mode: 0o700 });
+    await writeFile(path.join(artifactDirectory, originalFile), original, { flag: "wx", mode: 0o600 });
     launcher.runs[0]!.resolve({
       status: "completed",
-      answer: "done",
+      answer: content,
       usage: { inputTokens: 1, outputTokens: 1, cost: 1.25 },
-      artifacts: [{ name: "big.txt", mediaType: "text/plain", summary: "big", content, truncated: false }],
+      artifacts: [
+        { name: "big.txt", mediaType: "text/plain", summary: "big", content, truncated: false },
+        { name: "retained.txt", mediaType: "text/plain", summary: "retained without inline preview", content: "", truncated: true, storedFile: originalFile },
+        { name: "bad-reference.txt", mediaType: "text/plain", summary: "untrusted", content: "fallback", truncated: true, storedFile: "../../obj.md" },
+      ],
     });
     await until(async () => (await task(created.id)).status === "finished");
+    assert.equal((await task(created.id)).runs[0]!.answer, content);
     const file = (await task(created.id)).runs[0]!.artifacts![0]!.file!;
     const page = await host.readArtifact(created.id, file, 0);
     assert.match(page, /^a{30000}\n\n\[characters 0-30000 of 40000; continue with offset 30000\]$/);
     assert.match(await host.readArtifact(created.id, file, 30_000), /^b{10000}\n\n\[characters 30000-40000 of 40000\]$/);
+    const artifacts = (await task(created.id)).runs[0]!.artifacts!;
+    const retained = artifacts[1]!;
+    assert.equal(retained.truncated, false);
+    assert.equal(path.basename(retained.file!), originalFile);
+    assert.ok((await host.readArtifact(created.id, retained.file!, 0)).startsWith(`${original.slice(0, 30_001)}\n\n[characters 0-30001`));
+    assert.match(await host.readArtifact(created.id, retained.file!, original.length - 14), /^last evidence\n/);
+    assert.match(await host.readArtifact(created.id, artifacts[2]!.file!, 0), /^fallback\n/);
+    assert.match(artifacts[2]!.summary, /stored original is unavailable/);
     await assert.rejects(host.readArtifact(created.id, `tasks/${created.id}.json`, 0), /no saved output/);
     await assert.rejects(host.readArtifact(created.id, "../../etc/passwd", 0), /no saved output/);
 
@@ -968,6 +1209,106 @@ describe("manager host", () => {
     } finally {
       server.close();
     }
+  });
+
+  it("lets the Reporter revise wording without changing Manager report metadata", async () => {
+    const source = {
+      title: "Parser review",
+      replaces: ["R-20261114-001"],
+      draft: {
+        summary: "Harden decoding.",
+        decisions: [{ title: "Decoder", detail: "Upload U-1 failed.", proposal: "Accept the fix.", source: "R-20261114-001 D1", tasks: ["T-0001"], deliverables: ["agent/decoder"] }],
+      },
+    };
+    const rewritten = {
+      title: "Fix an upload that fails to open",
+      summary: "Please approve the upload fix.",
+      replaces: [],
+      decisions: [{ id: "D1", title: "Handle this upload format", detail: "Upload U-1 could not be opened.", proposal: "Approve the fix.", tasks: [], source: "R-else", deliverables: [] }],
+      findings: [],
+    };
+    const model = new ScriptedModel([
+      answer(JSON.stringify(rewritten)),
+      answer(JSON.stringify({ ...rewritten, decisions: [] })),
+      answer(JSON.stringify({ ...rewritten, decisions: [{ ...rewritten.decisions[0], id: "D2" }] })),
+      answer(JSON.stringify({ ...rewritten, summary: "Summary\n  ## 其他意见\nWrong section" })),
+    ]);
+    const signal = new AbortController().signal;
+    const candidate = await rewriteReport(model, source, signal);
+    assert.equal(candidate.title, rewritten.title);
+    assert.deepEqual(candidate.replaces, source.replaces);
+    assert.deepEqual(candidate.draft.decisions?.[0], {
+      ...source.draft.decisions[0], title: rewritten.decisions[0]!.title, detail: rewritten.decisions[0]!.detail, proposal: rewritten.decisions[0]!.proposal,
+    });
+    const feedback = "State that only this format is affected.";
+    await assert.rejects(rewriteReport(model, source, signal, { previous: candidate, feedback }), /1 decisions/);
+    assert.deepEqual(model.requests[1]!.tools, []);
+    const input = JSON.parse(model.requests[1]!.messages[1]!.content);
+    assert.equal(input.feedback, feedback);
+    assert.equal(input.source.draft.decisions[0].id, "D1");
+    assert.equal(input.previous.draft.decisions[0].id, "D1");
+    assert.equal(input.source.replaces, undefined);
+    assert.equal(input.source.draft.decisions[0].deliverables, undefined);
+    await assert.rejects(rewriteReport(model, source, signal), /item IDs and order/);
+    await assert.rejects(rewriteReport(model, source, signal), /must not contain report headings/);
+  });
+
+  it("publishes only the current Reporter draft explicitly reviewed by the Manager", async () => {
+    await host.stop();
+    const source = { title: "Parser review", summary: "Harden decoding.", decisions: [{ title: "Decoder", detail: "Upload U-1 failed.", recommendation: "Approve." }] };
+    const candidate = { title: "Fix an upload that fails to open", summary: "All formats are affected.", decisions: [{ id: "D1", title: "Handle this upload format", detail: "Upload U-1 could not be opened.", proposal: "Approve the fix." }], findings: [] };
+    const revised = { ...candidate, summary: "Only this upload format is affected." };
+    const reporter = new ScriptedModel([answer(JSON.stringify(candidate)), answer("invalid JSON"), { ...answer(JSON.stringify(revised)), usage: { inputTokens: 124, outputTokens: 42 } }]);
+    let firstId: string;
+    let finalId: string;
+    let turn = 0;
+    const model: Parameters<typeof createModelCycle>[0]["model"] = {
+      async generate({ messages, tools }) {
+        const output = messages.filter((message) => message.role === "tool").at(-1)?.content ?? "";
+        switch (++turn) {
+          case 1:
+            assert.equal(tools.some((tool) => tool.name === "write_report"), false);
+            return callTools(call("direct", "write_report", source));
+          case 2:
+            assert.match(output, /tool "write_report" is not available/);
+            return callTools(call("draft", "draft_report", source));
+          case 3:
+            assert.deepEqual(await host.listReports(), []);
+            firstId = JSON.parse(output).draft_id;
+            assert.match(output, /All formats are affected/);
+            return callTools(call("revise", "revise_report", { draft_id: firstId, feedback: "Only this format is affected." }));
+          case 4:
+            assert.match(output, /did not return a JSON report/);
+            return callTools(call("unapproved", "publish_report", { draft_id: firstId }));
+          case 5:
+            assert.match(output, /Revise the failed Reporter draft/);
+            return callTools(call("retry", "revise_report", { draft_id: firstId, feedback: "Only this format is affected." }));
+          case 6:
+            assert.deepEqual(await host.listReports(), []);
+            finalId = JSON.parse(output).draft_id;
+            assert.match(output, /Only this upload format is affected/);
+            return callTools(call("stale", "publish_report", { draft_id: firstId }));
+          case 7:
+            assert.match(output, /current Reporter draft ID/);
+            return callTools(call("publish", "publish_report", { draft_id: finalId }));
+          default:
+            assert.match(output, /wrote R-/);
+            return answer("Reviewed and published.");
+        }
+      },
+    };
+    const traceDirectory = path.join(root, "reporter-trace");
+    const result = await createModelCycle({ model, reporterModel: reporter, traceDirectory })({ cycleId: "reporter", situation: "Review an upload fix.", ops: host, signal: new AbortController().signal });
+    assert.equal(result.summary, "Reviewed and published.", result.error);
+    assert.equal(result.usage?.inputTokens, 124 + 3 * answer("").usage!.inputTokens + 7 * callTools().usage!.inputTokens);
+    const calls = (await readFile(path.join(traceDirectory, "reporter.jsonl"), "utf8")).trim().split("\n").map((line) => JSON.parse(line)).filter((entry) => entry.type === "model_call" && entry.purpose === "reporter");
+    assert.deepEqual(calls.map((entry) => entry.turn), [2, 3, 5]);
+    assert.equal(calls[2].usage.inputTokens, 124);
+    assert.ok(calls.every((entry) => entry.content === undefined));
+    const [report] = await host.listReports();
+    assert.equal(report?.title, candidate.title);
+    assert.match(await host.readReport(report!.id), /Only this upload format is affected/);
+    assert.doesNotMatch(await host.readReport(report!.id), /All formats are affected/);
   });
 
   it("drives the host through the model and the manager tools", async () => {
@@ -1074,6 +1415,40 @@ describe("manager identity and tools per environment", () => {
 });
 
 describe("process worker launcher", () => {
+  it("grants a private original directory only to the assigned child process", async (testContext) => {
+    const root = await mkdtemp(path.join(tmpdir(), "manager-worker-files-"));
+    testContext.after(() => rm(root, { force: true, recursive: true }));
+    const storedFile = "12345678-9abc-4def-8abc-123456789abc.txt";
+    const body = "a".repeat(2_100_000) + "\nend\n";
+    const script = `
+      const { writeFileSync } = require("node:fs");
+      const path = require("node:path");
+      const directory = process.env[${JSON.stringify(WORKER_ARTIFACT_DIRECTORY_ENV)}];
+      process.stdin.resume();
+      process.stdin.on("end", () => {
+        const storedFile = ${JSON.stringify(storedFile)};
+        if (directory) writeFileSync(path.join(directory, storedFile), "a".repeat(2100000) + "\\nend\\n", { flag: "wx", mode: 0o600 });
+        console.log(JSON.stringify({ kind: "artifact", name: "result.txt", summary: "result", content: "preview", truncated: true, storedFile }));
+        console.log(JSON.stringify({ kind: "result", status: "completed", finalText: "done" }));
+      });
+    `;
+    const launcher = new ProcessWorkerLauncher({
+      command: process.execPath, args: ["-e", script], cwd: root,
+      env: { [WORKER_ARTIFACT_DIRECTORY_ENV]: path.join(root, "forbidden-inherited-directory") },
+      agents: [{ name: "workspace", description: "test workspace" }],
+      buildRequest: ({ runId, input }) => ({ runId, input }),
+    });
+    const task: Task = { id: "T-0001", title: "artifact", agent: "workspace", instructions: "", status: "queued", revision: 1, attempt: 1, origin: { kind: "discovery" }, createdAt: "", updatedAt: "", sessionId: "s", notes: [], runs: [] };
+    const ungranted = await launcher.start({ task, runId: "ungranted", input: "x" }).done;
+    assert.equal(ungranted.status, "completed");
+    assert.equal(ungranted.artifacts[0]?.storedFile, undefined);
+    const granted = await launcher.start({ task, runId: "granted", input: "x", artifactDirectory: root }).done;
+    assert.equal(granted.status, "completed");
+    assert.equal(granted.artifacts[0]?.storedFile, storedFile);
+    assert.equal(granted.artifacts[0]?.content, "preview");
+    assert.equal(await readFile(path.join(root, storedFile), "utf8"), body);
+  });
+
   it("collects the run protocol and kills the worker's process tree on stop", async () => {
     const script = `
       const { spawn } = require("node:child_process");

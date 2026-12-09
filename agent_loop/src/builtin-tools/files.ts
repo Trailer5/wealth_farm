@@ -7,12 +7,14 @@ import type { Workspace } from "../workspace/workspace.ts";
 export const FILE_TOOL_NAMES = ["list_files", "read_file", "search_files", "write_file", "edit_file"] as const;
 
 const MAX_READ_BYTES = 2 * 1024 * 1024;
-const MAX_SEARCH_FILE_BYTES = 1024 * 1024;
+const FILE_PAGE_CHARS = 20_000;
+const FILE_PAGE_CONTENT_CHARS = FILE_PAGE_CHARS - 512;
 const SKIPPED_DIRECTORIES = new Set([".git", "node_modules"]);
+const offsetProperty = { type: "integer", minimum: 0 } as const;
 
 export type FileToolsOptions<TContext> = {
   // Maps trusted run context to the workspace the tools may touch.
-  workspaceOf(context: TContext): Workspace;
+  workspaceOf(context: TContext): Workspace | Promise<Workspace>;
 };
 
 type Entry = { readonly relative: string; readonly kind: "dir" | "file" | "link" | "other"; readonly size: number };
@@ -49,9 +51,10 @@ export function createFileTools<TContext>(options: FileToolsOptions<TContext>): 
 
   const listFiles: ToolDefinition<TContext> = {
     name: "list_files",
-    description: "List files and directories in the workspace. Symbolic links are reported but not followed.",
+    description: "List files and directories in the workspace. Symbolic links are not followed. Continue with the returned offset and keep the path and recursive setting.",
     effect: "read",
     concurrencySafe: true,
+    maxResultChars: FILE_PAGE_CHARS,
     inputSchema: {
       type: "object",
       additionalProperties: false,
@@ -59,31 +62,34 @@ export function createFileTools<TContext>(options: FileToolsOptions<TContext>): 
         path: pathProperty,
         recursive: { type: "boolean", description: "Include subdirectories (skips .git and node_modules)." },
         maxEntries: { type: "integer", minimum: 1, maximum: 1000 },
+        offset: offsetProperty,
       },
     },
     async execute(input, execution) {
-      const workspace = workspaceFor(execution);
+      const workspace = await workspaceFor(execution);
       const start = await workspace.resolve((input.path as string | undefined) ?? ".");
       const limit = (input.maxEntries as number | undefined) ?? 200;
+      const offset = (input.offset as number | undefined) ?? 0;
       const lines: string[] = [];
-      let truncated = false;
+      let seen = 0;
+      let chars = 0;
       for await (const entry of walk(workspace, start, input.recursive === true, execution.signal)) {
-        if (lines.length >= limit) {
-          truncated = true;
-          break;
-        }
-        lines.push(entry.kind === "file" ? `file ${entry.relative} (${entry.size} bytes)` : `${entry.kind} ${entry.relative}`);
+        if (seen++ < offset) continue;
+        const line = entry.kind === "file" ? `file ${entry.relative} (${entry.size} bytes)` : `${entry.kind} ${entry.relative}`;
+        if (lines.length >= limit || chars + line.length + 1 > FILE_PAGE_CONTENT_CHARS) return { content: `${lines.join("\n")}\n[continue at offset ${offset + lines.length}]` };
+        lines.push(line);
+        chars += line.length + 1;
       }
-      if (lines.length === 0) return { content: "(empty)" };
-      return { content: `${lines.join("\n")}${truncated ? `\n[listing truncated at ${limit} entries]` : ""}` };
+      return { content: lines.length ? lines.join("\n") : "(empty)" };
     },
   };
 
   const readFile: ToolDefinition<TContext> = {
     name: "read_file",
-    description: "Read a UTF-8 text file. Output lines are prefixed with their line numbers, which are not part of the file.",
+    description: "Read a UTF-8 text file, including large files. Line numbers are not part of the file. Continue with the returned startLine and optional startColumn (one-based).",
     effect: "read",
     concurrencySafe: true,
+    maxResultChars: FILE_PAGE_CHARS,
     inputSchema: {
       type: "object",
       additionalProperties: false,
@@ -91,28 +97,61 @@ export function createFileTools<TContext>(options: FileToolsOptions<TContext>): 
       properties: {
         path: pathProperty,
         startLine: { type: "integer", minimum: 1 },
+        startColumn: { type: "integer", minimum: 1 },
         maxLines: { type: "integer", minimum: 1, maximum: 2000 },
       },
     },
     async execute(input, execution) {
-      const workspace = workspaceFor(execution);
+      const workspace = await workspaceFor(execution);
       const absolute = await workspace.resolve(input.path as string);
-      const lines = (await workspace.readText(absolute, MAX_READ_BYTES)).split("\n");
       const start = (input.startLine as number | undefined) ?? 1;
+      const column = (input.startColumn as number | undefined) ?? 1;
       const count = (input.maxLines as number | undefined) ?? 400;
-      const selected = lines.slice(start - 1, start - 1 + count);
-      const end = start + selected.length - 1;
-      const header = `${workspace.toRelative(absolute)} (lines ${selected.length ? `${start}-${end}` : "none"} of ${lines.length})`;
-      const width = String(Math.max(end, 1)).length;
-      return { content: [header, ...selected.map((line, index) => `${String(start + index).padStart(width)}| ${line}`)].join("\n") };
+      const filename = workspace.toRelative(absolute);
+      const selected: string[] = [];
+      let lineNumber = 0;
+      let last = start - 1;
+      let chars = filename.length;
+      let next = "";
+      reading: for await (const lines of workspace.readTextLineChunks(absolute, execution.signal)) {
+        if (lineNumber + lines.length < start) {
+          lineNumber += lines.length;
+          continue;
+        }
+        for (const line of lines) {
+          lineNumber += 1;
+          if (lineNumber < start) continue;
+          const from = lineNumber === start ? column - 1 : 0;
+          if (from > line.length) return { content: "Error: startColumn is past the end of the line.", isError: true };
+          const prefix = `${lineNumber}| `;
+          const room = FILE_PAGE_CONTENT_CHARS - chars - prefix.length - 1;
+          if (selected.length >= count || (selected.length > 0 && line.length - from > room)) {
+            next = `\n[continue at startLine ${lineNumber}]`;
+            break reading;
+          }
+          let end = Math.min(line.length, from + room);
+          if (/[\uD800-\uDBFF]/.test(line.charAt(end - 1)) && /[\uDC00-\uDFFF]/.test(line.charAt(end))) end += 1;
+          const part = `${prefix}${line.slice(from, end)}`;
+          selected.push(part);
+          chars += part.length + 1;
+          last = lineNumber;
+          if (end < line.length) {
+            next = `\n[continue at startLine ${lineNumber}, startColumn ${end + 1}]`;
+            break reading;
+          }
+        }
+      }
+      const header = `${filename} (lines ${selected.length ? `${start}-${last}` : "none"}${next ? "" : ` of ${lineNumber}`})`;
+      return { content: [header, ...selected].join("\n") + next };
     },
   };
 
   const searchFiles: ToolDefinition<TContext> = {
     name: "search_files",
-    description: "Search text files for a literal string (not a regular expression). Skips binary and large files.",
+    description: "Search UTF-8 files for a literal string. Skips binary files and does not follow symbolic links. Continue with the returned offset using the same query and path.",
     effect: "read",
     concurrencySafe: true,
+    maxResultChars: FILE_PAGE_CHARS,
     inputSchema: {
       type: "object",
       additionalProperties: false,
@@ -125,28 +164,40 @@ export function createFileTools<TContext>(options: FileToolsOptions<TContext>): 
         },
         caseSensitive: { type: "boolean" },
         maxResults: { type: "integer", minimum: 1, maximum: 500 },
+        offset: offsetProperty,
       },
     },
     async execute(input, execution) {
-      const workspace = workspaceFor(execution);
+      const workspace = await workspaceFor(execution);
       const start = await workspace.resolve((input.path as string | undefined) ?? ".");
       const caseSensitive = input.caseSensitive === true;
       const query = caseSensitive ? (input.query as string) : (input.query as string).toLowerCase();
       const limit = (input.maxResults as number | undefined) ?? 100;
+      const offset = (input.offset as number | undefined) ?? 0;
       const matches: string[] = [];
+      let chars = 0;
+      let seen = 0;
       for await (const entry of walk(workspace, start, true, execution.signal)) {
-        if (entry.kind !== "file" || entry.size > MAX_SEARCH_FILE_BYTES) continue;
-        let text: string;
+        if (entry.kind !== "file") continue;
         try {
-          text = await workspace.readText(path.join(workspace.root, entry.relative), MAX_SEARCH_FILE_BYTES);
+          let lineNumber = 0;
+          for await (const lines of workspace.readTextLineChunks(path.join(workspace.root, entry.relative), execution.signal)) {
+            for (const line of lines) {
+              lineNumber += 1;
+              const hit = (caseSensitive ? line : line.toLowerCase()).indexOf(query);
+              if (hit < 0 || seen++ < offset) continue;
+              const from = Math.max(0, hit - 100);
+              const match = `${entry.relative}:${lineNumber}: ${line.slice(from, from + 300)}${line.length > from + 300 ? "…" : ""}`;
+              if (matches.length >= limit || chars + match.length + 1 > FILE_PAGE_CONTENT_CHARS) {
+                return { content: `${matches.join("\n")}\n[continue at offset ${offset + matches.length}]` };
+              }
+              matches.push(match);
+              chars += match.length + 1;
+            }
+          }
         } catch {
+          execution.signal.throwIfAborted();
           continue;
-        }
-        const lines = text.split("\n");
-        for (const [index, line] of lines.entries()) {
-          if (!(caseSensitive ? line : line.toLowerCase()).includes(query)) continue;
-          matches.push(`${entry.relative}:${index + 1}: ${line.length > 300 ? `${line.slice(0, 300)}…` : line}`);
-          if (matches.length >= limit) return { content: `${matches.join("\n")}\n[results truncated at ${limit} matches]` };
         }
       }
       return { content: matches.length ? matches.join("\n") : "No matches." };
@@ -164,7 +215,7 @@ export function createFileTools<TContext>(options: FileToolsOptions<TContext>): 
       properties: { path: pathProperty, content: { type: "string", maxLength: 1_000_000 } },
     },
     async execute(input, execution) {
-      const workspace = workspaceFor(execution);
+      const workspace = await workspaceFor(execution);
       const absolute = await workspace.resolve(input.path as string);
       if (absolute === workspace.root) return { content: "Error: path must name a file.", isError: true };
       await workspace.writeText(absolute, input.content as string);
@@ -188,7 +239,7 @@ export function createFileTools<TContext>(options: FileToolsOptions<TContext>): 
       },
     },
     async execute(input: JsonObject, execution) {
-      const workspace = workspaceFor(execution);
+      const workspace = await workspaceFor(execution);
       const absolute = await workspace.resolve(input.path as string);
       const original = await workspace.readText(absolute, MAX_READ_BYTES);
       const oldText = input.oldText as string;

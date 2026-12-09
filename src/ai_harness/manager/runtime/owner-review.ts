@@ -130,7 +130,7 @@ export async function executeOwnerReview(configFile: string, input: unknown): Pr
 
 export async function ownerReviewMain(args: readonly string[]): Promise<number> {
   if (args.length === 1 && args[0] === "--help") {
-    stdout.write("Usage: manager owner-review --config FILE\nRead one bounded UTF-8 JSON request from stdin (version 1).\nRead: listReports [group: active|completed], getReport, getOverview, getTask (report id, task, optional audited run), getDiff (report id, decision, commit, reference, file).\nWrite: saveReview (requires read tag, does not wake or merge; pilot/calendar are read-only); controlManager (wake a running non-pilot host, stop a bound unit, or start the bound formal unit after host preflight).\nResponds with one versioned JSON envelope.\n");
+    stdout.write("Usage: manager owner-review --config FILE\nRead one bounded UTF-8 JSON request from stdin (version 1).\nRead: listReports [group: active|completed], getReport, getOverview, getTask (report id, task, optional run), getDiff (report id, decision, commit, reference, file).\nWrite: saveReview (requires read tag; empty reviews hand off without approving, waking or merging; pilot/calendar are read-only); controlManager (wake a running non-pilot host, stop a bound unit, or start the bound formal unit after host preflight).\nResponds with one versioned JSON envelope.\n");
     return 0;
   }
   let response: ReviewResponse;

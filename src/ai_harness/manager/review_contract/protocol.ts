@@ -2,7 +2,7 @@ export const REVIEW_VERSION = 1;
 export const REQUEST_BYTES = 64 * 1024;
 export const RESPONSE_BYTES = 2 * 1024 * 1024;
 export const SEARCH_WINDOW = 200;
-export const REPORT_STATUSES = ["awaiting-review", "for-info", "reviewed", "acknowledged", "closed"] as const;
+export const REPORT_STATUSES = ["awaiting-review", "for-info", "reviewed", "acknowledged", "closed", "discarded"] as const;
 export const REVIEW_CHOICES = ["approve", "revise", "reject"] as const;
 export const ERROR_CODES = ["invalid_request", "not_found", "conflict", "config_unavailable", "unavailable", "timeout"] as const;
 
@@ -35,6 +35,7 @@ export type GetDiff = { version: 1; op: "getDiff"; id: string; decision: string;
 export const MANAGER_STATES = ["running", "waiting", "paused", "starting", "stopping", "stopped", "failed", "unavailable"] as const;
 export type ManagerOverview = {
   consoleRevision?: 1;
+  reviewHandoff?: true;
   runtime?: { sha256: string; sourceHead: string; sourceState: "clean" | "modified" };
   state: typeof MANAGER_STATES[number]; canWake: boolean; canStart: boolean; canStop: boolean;
   lastCycle: string | null; nextWake: string | null; running: string[]; queued: number; concurrency: number;
@@ -53,7 +54,8 @@ export type ReviewDiff = { before: string | null; after: string | null };
 export type ReadRequest = ListReports | GetReport;
 export type ReviewRequest = ReadRequest | SaveReview | GetOverview | GetTask | GetDiff | ControlManager;
 export type ResultData = { listReports: ReportList; getReport: ReportDetail; saveReview: SavedReview;
-  getOverview: ManagerOverview; getTask: WorkerDetail; getDiff: ReviewDiff; controlManager: { accepted: true } };
+  getOverview: ManagerOverview; getTask: WorkerDetail;
+  getDiff: ReviewDiff; controlManager: { accepted: true } };
 export type ReviewResponse<Op extends ReviewRequest["op"] = ReviewRequest["op"]> =
   | { version: 1; ok: true; op: Op; data: ResultData[Op] }
   | { version: 1; ok: false; error: { code: ReviewErrorCode; message: string } };
@@ -148,8 +150,9 @@ export function parseReviewRequest(value: unknown): ReviewRequest {
       return { id, decision, comment };
     }, 40);
     const comment = input.comment === undefined ? undefined : text(input.comment, 4_000);
-    if ((!decisions.length && !comment?.trim()) || new Set(decisions.map(({ id }) => id)).size !== decisions.length) return invalid();
-    return { version: REVIEW_VERSION, op: input.op, id: text(input.id, 14, REPORT_ID), tag: text(input.tag, 64, TAG), decisions, comment };
+    if (new Set(decisions.map(({ id }) => id)).size !== decisions.length) return invalid();
+    return { version: REVIEW_VERSION, op: input.op, id: text(input.id, 14, REPORT_ID), tag: text(input.tag, 64, TAG), decisions,
+      comment: comment?.trim() ? comment : undefined };
   }
   return invalid();
 }
@@ -196,6 +199,7 @@ function overview(data: Record<string, unknown>): ManagerOverview {
   const runtime = data.runtime === undefined ? undefined : object(data.runtime);
   return { state: choice(data.state, MANAGER_STATES), canWake: bool(data.canWake), canStart: bool(data.canStart), canStop: bool(data.canStop),
     ...(data.consoleRevision === 1 ? { consoleRevision: 1 as const } : {}),
+    ...(data.reviewHandoff === true ? { reviewHandoff: true as const } : {}),
     ...(runtime ? { runtime: { sha256: text(runtime.sha256, 64, /^[a-f0-9]{64}$/), sourceHead: text(runtime.sourceHead, 64, COMMIT),
       sourceState: choice(runtime.sourceState, ["clean", "modified"] as const) } } : {}),
     lastCycle: nullableText(data.lastCycle), nextWake: nullableText(data.nextWake), running: array(data.running, (item) => text(item, 22, WORKER_TASK_ID), 50),

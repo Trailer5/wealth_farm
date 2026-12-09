@@ -92,6 +92,7 @@ before(async () => {
     "../src/manager/host.ts", "../src/manager/store.ts", "../src/manager/types.ts",
     "../src/manager/worker.ts", "../src/manager/reports.ts", "../src/manager/files.ts", "../src/manager/monitor.ts", "../src/core/ownership.ts",
     "../src/manager/database.ts", "../src/repo/git.ts",
+    "../src/manager/trace-reader.ts", "../src/tools/evidence.ts",
   ].map((file) => new URL(file, import.meta.url).href));
   const allowedBuiltins = new Set(["node:crypto", "node:fs", "node:fs/promises", "node:path", "node:child_process", "node:readline", "node:os", "node:timers/promises", "node:util"]);
   // registerHooks is available on the test runtime (Node 24), but not in older @types/node.

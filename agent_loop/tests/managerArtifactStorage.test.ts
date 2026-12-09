@@ -66,6 +66,7 @@ function fixture(label: string, uuid: () => string = realRandomUUID) {
     store: { root, paths: { tasks: path.join(root, "tasks") } },
     path: Object.freeze({ join: path.join, relative: path.relative }),
     randomUUID: () => { uuidCalls += 1; return uuid(); },
+    lstat: (file: string) => lstat(guard(file)),
     mkdir: (file: string, options: { recursive: true; mode: number }) => {
       const checked = guard(file);
       directories.push({ file: checked, options: { ...options } });

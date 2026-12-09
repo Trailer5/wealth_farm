@@ -7,9 +7,11 @@ import type { Task, ToolFailure } from "./types.ts";
 // attachments: what attachment ids this worker accepts and what it receives for them; base: what starting points it accepts. Absent means none.
 export type WorkerAgentInfo = { readonly name: string; readonly description: string; readonly attachments?: string; readonly base?: string };
 
-export type WorkerRequest = { readonly task: Task; readonly runId: string; readonly input: string; readonly title?: string };
+export type WorkerRequest = { readonly task: Task; readonly runId: string; readonly input: string; readonly title?: string; readonly artifactDirectory?: string };
 
-export type WorkerArtifact = { readonly name: string; readonly mediaType: string; readonly summary: string; readonly content: string; readonly truncated: boolean };
+export type WorkerArtifact = { readonly name: string; readonly mediaType: string; readonly summary: string; readonly content: string; readonly truncated: boolean; readonly storedFile?: string };
+
+export const WORKER_ARTIFACT_DIRECTORY_ENV = "AGENT_LOOP_WORKER_ARTIFACT_DIRECTORY";
 
 export type WorkerOutcome = {
   // The worker's final status (completed, max_tool_calls, model_error, ...); undefined when it produced no result.
@@ -89,13 +91,16 @@ export class ProcessWorkerLauncher implements WorkerLauncher {
 
   start(request: WorkerRequest): WorkerHandle {
     const options = this.#options;
+    const env: Record<string, string | undefined> = { ...options.env };
+    if (request.artifactDirectory) env[WORKER_ARTIFACT_DIRECTORY_ENV] = request.artifactDirectory;
+    else delete env[WORKER_ARTIFACT_DIRECTORY_ENV];
     const stderrPath = options.stderrFile?.(request);
     const stderrFd = stderrPath ? openSync(stderrPath, "a", 0o600) : undefined;
     let child: ChildProcess;
     try {
       child = spawn(options.command, [...options.args], {
         cwd: options.cwd,
-        env: options.env as NodeJS.ProcessEnv,
+        env: env as NodeJS.ProcessEnv,
         // Own process group, so the whole tree can be killed.
         detached: process.platform !== "win32",
         stdio: ["pipe", "pipe", stderrFd ?? "ignore"],
@@ -138,6 +143,7 @@ export class ProcessWorkerLauncher implements WorkerLauncher {
             summary: String(line.summary ?? ""),
             content: content.slice(0, MAX_ARTIFACT_CHARS),
             truncated: Boolean(line.truncated) || content.length > MAX_ARTIFACT_CHARS,
+            ...(request.artifactDirectory && typeof line.storedFile === "string" ? { storedFile: line.storedFile } : {}),
           });
         } else if (line.kind === "result") {
           status = String(line.status);

@@ -1,12 +1,12 @@
 import { randomUUID } from "node:crypto";
-import { existsSync } from "node:fs";
+import { constants, existsSync } from "node:fs";
 import { appendFile, link, mkdir, mkdtemp, open, readdir, readFile, rm, stat, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { isProcessAlive } from "../core/ownership.ts";
 import { ManagerDatabase, type ManagerOverviewQuery } from "./database.ts";
 import { readJsonFile, withFileLock, writeFileAtomic } from "./files.ts";
 import { composeReportAudit, composeReportBody, parseReport, renderReport, REPORT_ID_PATTERN, reportTag, summarizeReport, type ParsedReport, type ReportDraft } from "./reports.ts";
-import type { ManagerEvent, ManagerState, ReportAudit, ReportMeta, ReportStatus, ReportSummary, Task, TaskStatus } from "./types.ts";
+import type { ManagerDuty, ManagerEvent, ManagerState, ReportAudit, ReportMeta, ReportStatus, ReportSummary, Task, TaskStatus } from "./types.ts";
 
 export const TASK_ID_PATTERN = /^T-\d{4,}$/;
 const OBJECTIVES_TEMPLATE = "# 目标\n\n由项目负责人维护。manager 每一轮都会读取本文件，但不会修改它。\n";
@@ -39,6 +39,7 @@ export class ManagerStore {
     readonly run: string;
     readonly logs: string;
     readonly objectives: string;
+    readonly duties: string;
     readonly notes: string;
     readonly ideas: string;
     readonly lessons: string;
@@ -58,6 +59,7 @@ export class ManagerStore {
       run,
       logs: path.join(this.root, "logs"),
       objectives: path.join(this.root, "objectives.md"),
+      duties: path.join(this.root, "duties.json"),
       notes: path.join(this.root, "notes.md"),
       ideas: path.join(this.root, "ideas.md"),
       lessons: path.join(this.root, "lessons.md"),
@@ -94,6 +96,10 @@ export class ManagerStore {
 
   toolTasks(status?: TaskStatus) {
     return this.database?.toolTasks(status);
+  }
+
+  toolTaskPage(status: TaskStatus | undefined, before: number | undefined, limit: number) {
+    return this.database?.toolTaskPage(status, before, limit);
   }
 
   async init(): Promise<void> {
@@ -232,10 +238,10 @@ export class ManagerStore {
     return `T-${String(highest + 1).padStart(4, "0")}`;
   }
 
-  async listReports(statuses?: readonly ReportStatus[], limit?: number): Promise<{ reports: ReportSummary[]; errors: { file: string; error: string }[] }> {
+  async listReports(statuses?: readonly ReportStatus[], limit?: number, before?: string): Promise<{ reports: ReportSummary[]; errors: { file: string; error: string }[] }> {
     const db = this.database;
-    if (db) return { reports: db.listReports(statuses, limit), errors: [] };
-    const names = (await this.legacyNames(this.paths.reports)).filter((name) => REPORT_FILE.test(name)).sort().reverse();
+    if (db) return { reports: db.listReports(statuses, limit, before), errors: [] };
+    const names = (await this.legacyNames(this.paths.reports)).filter((name) => REPORT_FILE.test(name) && (before === undefined || name.slice(0, -3) < before)).sort().reverse();
     const reports: ReportSummary[] = [];
     const errors: { file: string; error: string }[] = [];
     for (const name of names) {
@@ -380,6 +386,24 @@ export class ManagerStore {
     return this.readText(this.paths.objectives);
   }
 
+  async readDuties(): Promise<ManagerDuty[]> {
+    const text = (await this.readText(this.paths.duties)).trim();
+    if (!text) return [];
+    const input: unknown = JSON.parse(text);
+    if (!Array.isArray(input)) throw new Error("duties.json must be an array of { id, instructions }");
+    const seen = new Set<string>();
+    return input.map((item: unknown) => {
+      if (!item || typeof item !== "object" || !("id" in item) || !("instructions" in item) ||
+          typeof item.id !== "string" || !/^[a-zA-Z0-9][a-zA-Z0-9_-]*$/.test(item.id) ||
+          typeof item.instructions !== "string" || !item.instructions.trim()) {
+        throw new Error("duties.json entries need an id and non-empty instructions");
+      }
+      if (seen.has(item.id)) throw new Error(`duplicate duty id in duties.json: ${item.id}`);
+      seen.add(item.id);
+      return { id: item.id, instructions: item.instructions.trim() };
+    });
+  }
+
   readNotes(): Promise<string> {
     return this.readText(this.paths.notes);
   }
@@ -397,9 +421,25 @@ export class ManagerStore {
     const taskDirectory = path.resolve(this.paths.tasks, path.basename(this.taskFile(taskId), ".json"));
     const file = path.resolve(this.root, relativeFile);
     if (!file.startsWith(`${taskDirectory}${path.sep}`)) return undefined;
-    const text = await readFile(file, "utf8").catch(() => undefined);
-    if (text === undefined) return undefined;
-    return { text: text.slice(offset, offset + length), total: text.length };
+    const handle = await open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK).catch(() => undefined);
+    if (!handle) return undefined;
+    try {
+      if (!(await handle.stat()).isFile()) return undefined;
+      const stream = handle.createReadStream({ autoClose: false, encoding: "utf8" });
+      let total = 0;
+      let text = "";
+      for await (const chunk of stream as AsyncIterable<string>) {
+        const start = Math.max(0, offset - total);
+        let end = Math.min(chunk.length, offset + length - total);
+        const boundary = chunk.charCodeAt(end - 1);
+        if (boundary >= 0xd800 && boundary <= 0xdbff) end += 1;
+        if (start < end) text += chunk.slice(start, end);
+        total += chunk.length;
+      }
+      return { text, total };
+    } finally {
+      await handle.close();
+    }
   }
 
   async readState(): Promise<ManagerState> {

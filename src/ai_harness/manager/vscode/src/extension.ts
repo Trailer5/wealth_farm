@@ -19,7 +19,7 @@ type Profile = keyof typeof profiles;
 const PAGE_SIZE = 20;
 const AVAILABLE = "wealthFarm.manager.available";
 const MARKERS = ["manager.ps1", "src/ai_harness/manager/config.example.json", "agent_loop/package.json"] as const;
-const statusLabels: Record<ReportStatus, string> = { "awaiting-review": "待审", "for-info": "知会", reviewed: "已记录审阅", acknowledged: "已处理", closed: "已关闭" };
+const statusLabels: Record<ReportStatus, string> = { "awaiting-review": "待审", "for-info": "知会", reviewed: "已记录审阅", acknowledged: "已处理", closed: "已关闭", discarded: "已弃用" };
 const groupLabels: Record<ReportGroup, string> = { active: "进行中", completed: "已完成" };
 
 async function isProject(folder: vscode.WorkspaceFolder): Promise<boolean> {
@@ -70,7 +70,9 @@ export function activate(context: vscode.ExtensionContext): void {
   const inspectors = createInspectors(context, (webview, report, task, run) => html(webview, context.extensionUri, report, task, run));
   let status: ReportStatus | undefined;
   let query = "";
-  const closePanels = () => { for (const { panel } of panels.values()) panel.dispose(); };
+  const closePanels = () => {
+    for (const { panel } of panels.values()) panel.dispose();
+  };
   let generation = 0;
   const changed = new vscode.EventEmitter<InboxItem | undefined>();
   const supported = () => vscode.workspace.isTrusted && process.platform === "win32";
@@ -131,7 +133,7 @@ export function activate(context: vscode.ExtensionContext): void {
         if (profile !== "calendar" || !locator) return;
         try {
           await vscode.env.clipboard.writeText(`请仅在 Windows 本地通过 manager.ps1 calendar-resolve 定位原执行计划节点。使用生成知会时的本地数据库、用户及密钥文件，不把定位结果发给 Manager；只读，不修改计划。\n-CalendarLocator ${locator.id} -CalendarAt ${locator.at}`);
-          void vscode.window.showInformationMessage("已复制本地日历定位参数。");
+          vscode.window.setStatusBarMessage("已复制本地日历定位参数。", 3000);
         } catch { void vscode.window.showWarningMessage("未能复制日历定位参数。"); }
         return;
       }
@@ -145,9 +147,8 @@ export function activate(context: vscode.ExtensionContext): void {
           if (!target || targetKey(target) !== state.binding) return;
           const scope = { folder, target, report: state.report, signal: state.abort.signal, valid: isOpen };
           if (data.kind === "openTask") {
-            if (data.direction !== "right" && data.direction !== "down") return;
             const task = parseReviewRequest({ version: REVIEW_VERSION, op: "getTask", id: state.report, task: data.task, run: data.run });
-            if (task.op === "getTask") await inspectors.openTask(task, data.direction, scope, () => panel.reveal());
+            if (task.op === "getTask") await inspectors.openTask(task, scope, panel.viewColumn ?? vscode.ViewColumn.Active);
           } else await inspectors.fileAction(data, scope, evidence);
         } catch { void vscode.window.showWarningMessage("无法打开工作区文件或任务详情。"); }
         finally { inFlight -= 1; }
@@ -181,6 +182,9 @@ export function activate(context: vscode.ExtensionContext): void {
           const current = await requestWsl(target, { version: REVIEW_VERSION, op: "getOverview" }, state.abort.signal);
           if (!isOpen()) return;
           if (!current.ok || current.data.consoleRevision !== 1) return reply(reviewFailure("unavailable", "旧运行时只读。同步运行时后再提交审阅。"));
+          if (!current.data.reviewHandoff && !request.decisions.length && !request.comment) {
+            return reply(reviewFailure("unavailable", "当前运行时不支持空审阅。请在 Manager 停机后同步运行时。"));
+          }
         }
         const response = await requestWsl(target, request, state.abort.signal);
         if (response.ok && response.op === "getReport" && "title" in response.data && isOpen()) {
@@ -270,7 +274,7 @@ export function activate(context: vscode.ExtensionContext): void {
       const { report } = item;
       const node = new vscode.TreeItem(report.title);
       node.id = JSON.stringify([item.root, item.binding, report.id]);
-      node.description = report.pendingDecisions ? `${report.pendingDecisions} 项待决定` : statusLabels[report.status];
+      node.description = reportGroup(report.status) === "active" && report.pendingDecisions ? `${report.pendingDecisions} 项待决定` : statusLabels[report.status];
       node.tooltip = `${report.title}\n${report.id} · ${report.updated.slice(0, 10)}`;
       node.iconPath = new vscode.ThemeIcon("file-text");
       node.command = { command: OPEN_REPORT, title: "打开报告", arguments: [item.root, report.id, item.binding] };

@@ -95,6 +95,29 @@ def snapshot(database: Path, user_id: str, key: bytes, scratch: Path) -> dict:
     return _project(_read_calendar(database, user_id, stamp, scratch), user_id, stamp, key)
 
 
+def attach_review_briefs(payload: dict, file: Path) -> dict:
+    """Attach only owner-approved text bound to a unique projected node and deadline."""
+    with file.open("rb") as source:
+        raw = source.read(12_001)
+    if len(raw) > 12_000:
+        raise ValueError("calendar brief file is too large")
+    briefs = json.loads(raw)
+    if not isinstance(briefs, list) or len(briefs) > 8:
+        raise ValueError("expected at most eight calendar review briefs")
+    seen = set()
+    for brief in briefs:
+        if not isinstance(brief, dict) or set(brief) != {"node", "deadline", "objective", "acceptance", "expiresAt"} or not all(isinstance(value, str) for value in brief.values()):
+            raise ValueError("invalid calendar review brief")
+        locator = brief["node"]
+        if locator in seen or not re.fullmatch(r"CAL-[a-f0-9]{16}", locator):
+            raise ValueError("invalid or duplicate calendar review locator")
+        seen.add(locator)
+        matches = [row for row in payload["rows"] if f"CAL-{row['node'][:16]}" == locator]
+        if len(matches) == 1 and matches[0]["deadline"] == brief["deadline"] and matches[0]["status"] in {"due", "overdue"}:
+            matches[0]["review"] = {key: brief[key] for key in ("objective", "acceptance", "expiresAt")}
+    return payload
+
+
 def resolve_node(database: Path, user_id: str, key: bytes, scratch: Path, locator: str, stamp: datetime) -> dict:
     """Resolve one anonymous reference locally; never emit the result to WSL."""
     if len(key) != 32 or not re.fullmatch(r"CAL-[a-f0-9]{16}", locator):
@@ -123,16 +146,21 @@ def main() -> int:
     parser.add_argument("--key-file", type=Path, required=True, help="owner-only local file with a stable 64-digit hex key")
     parser.add_argument("--resolve", metavar="CAL-ID", help="locate the original occurrence locally; never send this output to WSL")
     parser.add_argument("--at", help="optional report snapshot timestamp for local lookup")
+    parser.add_argument("--brief-file", type=Path, help="owner-approved review requirements for calendar-publish only")
     args = parser.parse_args()
     try:
         key = bytes.fromhex(args.key_file.read_text(encoding="ascii").strip())
         if args.resolve:
+            if args.brief_file:
+                raise ValueError("--brief-file cannot be used with --resolve")
             stamp = datetime.fromisoformat(args.at.replace("Z", "+00:00")) if args.at else datetime.now(timezone.utc)
             payload = resolve_node(args.database, args.user_id, key, ROOT / "temp", args.resolve, stamp)
         elif args.at:
             raise ValueError("--at requires --resolve")
         else:
             payload = snapshot(args.database, args.user_id, key, ROOT / "temp")
+            if args.brief_file:
+                payload = attach_review_briefs(payload, args.brief_file)
     except Exception as error:
         print(json.dumps({"status": "read_failed", "errorType": type(error).__name__}))
         return 2

@@ -1,7 +1,7 @@
 #Requires -Version 7.3
 param(
     [Parameter(Position = 0)]
-    [ValidateSet('help', 'upgrade-check', 'sync-runtime', 'sync-env', 'doctor', 'start', 'stop', 'status', 'report', 'review', 'calendar-run', 'calendar-resolve')]
+    [ValidateSet('help', 'upgrade-check', 'sync-runtime', 'sync-env', 'doctor', 'start', 'stop', 'status', 'report', 'review', 'calendar-run', 'calendar-publish', 'calendar-resolve')]
     [string] $Action = 'help',
     [Parameter(Position = 1)]
     [ValidatePattern('^R-[0-9]{8}-[0-9]{3}\z')]
@@ -27,6 +27,7 @@ param(
     [string] $CalendarUser,
     [string] $CalendarKeyFile,
     [string] $CalendarResult,
+    [string] $CalendarBriefFile,
     [ValidatePattern('^CAL-[a-f0-9]{16}\z')]
     [string] $CalendarLocator,
     [string] $CalendarAt,
@@ -45,6 +46,7 @@ Usage: manager.ps1 doctor|start|stop|status
     manager.ps1 report R-YYYYMMDD-NNN
     manager.ps1 review R-YYYYMMDD-NNN [-Decide D1=approve] [-CommentOn D1=TEXT] [-Comment TEXT]
     manager.ps1 calendar-run -Config LinuxPath -CalendarPython Exe -CalendarDatabase WindowsPath -CalendarUser UserId -CalendarKeyFile WindowsPath [-CalendarResult WindowsPath]
+    manager.ps1 calendar-publish -Config LinuxPath -CalendarPython Exe -CalendarDatabase WindowsPath -CalendarUser UserId -CalendarKeyFile WindowsPath [-CalendarResult WindowsPath] [-CalendarBriefFile WindowsPath]
     manager.ps1 calendar-resolve -CalendarLocator CAL-ID -CalendarPython Exe -CalendarDatabase WindowsPath -CalendarUser UserId -CalendarKeyFile WindowsPath [-CalendarAt ISO-TIMESTAMP]
 
 Options: -Distribution, -LinuxUser, -RuntimeRoot, -Node, -Config, -Unit.
@@ -65,6 +67,8 @@ calendar-run reads the source via a Windows-only backup, sends only anonymous
 JSON, and archives at most one reminder per UTC day. Use a dedicated disabled
 Manager config with manager.calendarReports: true and initialized SQLite.
 No model, background service, scheduler registration or plan writes.
+calendar-publish sends the same read-only projection to an explicit Manager
+config with manager.calendarWork: true. It does not wake the host or write a report.
 '@
     exit 0
 }
@@ -152,12 +156,13 @@ if ($Action -eq 'sync-env') {
 
 if ($EnvFile) { throw '-EnvFile requires sync-env.' }
 
-if ($Action -in @('calendar-run', 'calendar-resolve')) {
+if ($Action -in @('calendar-run', 'calendar-publish', 'calendar-resolve')) {
+    if ($CalendarBriefFile -and $Action -ne 'calendar-publish') { throw '-CalendarBriefFile requires calendar-publish.' }
     if (-not ($CalendarPython -and $CalendarDatabase -and $CalendarUser -and $CalendarKeyFile)) {
         throw 'Calendar actions require -CalendarPython, -CalendarDatabase, -CalendarUser and -CalendarKeyFile.'
     }
-    if ($Action -eq 'calendar-run' -and (-not $PSBoundParameters.ContainsKey('Config') -or $Config -eq '/etc/wealth-farm/manager.json' -or $CalendarLocator -or $CalendarAt)) {
-        throw 'calendar-run requires an explicit dedicated -Config and does not resolve a locator.'
+    if ($Action -ne 'calendar-resolve' -and (-not $PSBoundParameters.ContainsKey('Config') -or $Config -eq '/etc/wealth-farm/manager.json' -or $CalendarLocator -or $CalendarAt)) {
+        throw 'Calendar publication requires an explicit non-pilot -Config and does not resolve a locator.'
     }
     if ($Action -eq 'calendar-resolve' -and (-not $CalendarLocator -or $CalendarResult -or $PSBoundParameters.ContainsKey('Config'))) {
         throw 'calendar-resolve requires -CalendarLocator and never accepts a WSL config or result file.'
@@ -165,7 +170,8 @@ if ($Action -in @('calendar-run', 'calendar-resolve')) {
     $databasePath = [IO.Path]::GetFullPath($CalendarDatabase, $PWD.ProviderPath)
     $keyPath = [IO.Path]::GetFullPath($CalendarKeyFile, $PWD.ProviderPath)
     $destination = if ($CalendarResult) { [IO.Path]::GetFullPath($CalendarResult, $PWD.ProviderPath) }
-    if ($destination -and $destination -in @($databasePath, $keyPath)) { throw 'The calendar result must not overwrite an input file.' }
+    $briefPath = if ($CalendarBriefFile) { [IO.Path]::GetFullPath($CalendarBriefFile, $PWD.ProviderPath) }
+    if ($destination -and $destination -in @($databasePath, $keyPath, $briefPath)) { throw 'The calendar result must not overwrite an input file.' }
     $startInfo = [System.Diagnostics.ProcessStartInfo]::new()
     $startInfo.FileName = (Resolve-Path -LiteralPath $CalendarPython).ProviderPath
     $startInfo.WorkingDirectory = $PSScriptRoot
@@ -174,6 +180,7 @@ if ($Action -in @('calendar-run', 'calendar-resolve')) {
     $startInfo.StandardOutputEncoding = [System.Text.Encoding]::UTF8
     $startInfo.Environment['PYTHONDONTWRITEBYTECODE'] = '1'
     $calendarArgs = @('-m', 'src.ai_harness.manager.calendar_snapshot', '--database', $databasePath, '--user-id', $CalendarUser, '--key-file', $keyPath)
+    if ($briefPath) { $calendarArgs += @('--brief-file', $briefPath) }
     if ($Action -eq 'calendar-resolve') {
         $calendarArgs += @('--resolve', $CalendarLocator)
         if ($CalendarAt) { $calendarArgs += @('--at', $CalendarAt) }
@@ -197,16 +204,26 @@ if ($Action -in @('calendar-run', 'calendar-resolve')) {
         $outcome = '{"status":"read_failed"}'
     } else {
         $code = 2
-        $outcome = '{"status":"archive_unverified"}'
+        $publish = $Action -eq 'calendar-publish'
+        $command = if ($publish) { 'calendar-publish' } else { 'calendar-report' }
+        $unverified = if ($publish) { '{"status":"publication_unverified"}' } else { '{"status":"archive_unverified"}' }
+        $outcome = $unverified
         try {
             if (-not $snapshot) { throw 'Calendar snapshot is empty.' }
             $result = Invoke-WslCommand @($Node, '--experimental-strip-types', '--disable-warning=ExperimentalWarning', $managerEntry,
-                'manager', 'calendar-report', '--config', $Config) $snapshot
+                'manager', $command, '--config', $Config) $snapshot
             $delivery = ConvertFrom-Json -AsHashtable -InputObject $result.Text
             if ($delivery -is [System.Collections.IDictionary]) {
                 $status = $delivery['status']
                 $id = $delivery['reportId']
-                if ($result.ExitCode -eq 0 -and $status -cin @('delivered', 'already_delivered') -and $id -is [string] -and $id -cmatch '^R-[0-9]{8}-[0-9]{3}\z') {
+                if ($publish) {
+                    if ($result.ExitCode -eq 0 -and $status -ceq 'published' -and $delivery['nodes'] -is [long] -and $delivery['nodes'] -in (0..500)) {
+                        $code = 0
+                        $outcome = @{ status = $status; nodes = $delivery['nodes']; createdAt = $delivery['createdAt'] } | ConvertTo-Json -Compress
+                    } elseif ($result.ExitCode -eq 2 -and $status -cin @('stale_snapshot', 'partial_snapshot', 'older_snapshot')) {
+                        $outcome = @{ status = $status } | ConvertTo-Json -Compress
+                    }
+                } elseif ($result.ExitCode -eq 0 -and $status -cin @('delivered', 'already_delivered') -and $id -is [string] -and $id -cmatch '^R-[0-9]{8}-[0-9]{3}\z') {
                     $code = 0
                     $outcome = @{ status = $status; reportId = $id } | ConvertTo-Json -Compress
                 } elseif ($result.ExitCode -eq 0 -and $status -cin @('daily_limit', 'no_due_nodes')) {
@@ -216,7 +233,7 @@ if ($Action -in @('calendar-run', 'calendar-resolve')) {
                     $outcome = @{ status = $status } | ConvertTo-Json -Compress
                 }
             }
-        } catch { $outcome = '{"status":"archive_unverified"}' }
+        } catch { $outcome = $unverified }
     }
     if ($destination) {
         $partial = "$destination.$([guid]::NewGuid().ToString('N')).tmp"
@@ -228,8 +245,8 @@ if ($Action -in @('calendar-run', 'calendar-resolve')) {
     Write-Output $outcome
     exit $code
 }
-if ($CalendarPython -or $CalendarDatabase -or $CalendarUser -or $CalendarKeyFile -or $CalendarResult -or $CalendarLocator -or $CalendarAt) {
-    throw 'Calendar options require calendar-run or calendar-resolve.'
+if ($CalendarPython -or $CalendarDatabase -or $CalendarUser -or $CalendarKeyFile -or $CalendarResult -or $CalendarLocator -or $CalendarAt -or $CalendarBriefFile) {
+    throw 'Calendar options require calendar-run, calendar-publish or calendar-resolve.'
 }
 
 if ($Action -in @('sync-runtime', 'upgrade-check')) {

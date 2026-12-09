@@ -125,12 +125,12 @@ def parse_submissions(
                 title=f"{company} {form}" + (f"（{label}）" if label and label != form else ""),
                 url=ARCHIVE_URL.format(cik=cik, accession=accession.replace("-", ""), document=document),
                 published_on=day,
-                published_at=str((recent.get("acceptanceDateTime") or [None] * (index + 1))[index] or "") or None,
                 publisher="SEC EDGAR",
                 language="en",
                 raw={
                     "form": form,
                     "accession": accession,
+                    "accepted_at": (recent.get("acceptanceDateTime") or [None] * (index + 1))[index],
                     "report_date": (recent.get("reportDate") or [None] * (index + 1))[index],
                     "items": filing_items,
                 },

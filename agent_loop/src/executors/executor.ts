@@ -8,6 +8,7 @@ export type CommandRequest = {
   readonly cwd: string;
   readonly timeoutMs: number;
   readonly maxOutputBytes: number;
+  readonly stdoutFd?: number;
   readonly env?: Readonly<Record<string, string>>;
 };
 
@@ -107,6 +108,7 @@ export type SupervisedProcess = {
   readonly args: readonly string[];
   readonly timeoutMs: number;
   readonly maxOutputBytes: number;
+  readonly stdoutFd?: number;
   // Terminates the whole sandbox, not just the client process.
   stop(): Promise<unknown>;
   readonly unavailableMessage: string;
@@ -121,7 +123,7 @@ export function runSupervised(spec: SupervisedProcess, signal: AbortSignal): Pro
     }
     const stdout = new BoundedOutput(spec.maxOutputBytes);
     const stderr = new BoundedOutput(spec.maxOutputBytes);
-    const child = spawn(spec.binary, spec.args, { stdio: ["ignore", "pipe", "pipe"] });
+    const child = spawn(spec.binary, spec.args, { stdio: ["ignore", spec.stdoutFd ?? "pipe", "pipe"] });
     let timedOut = false;
     let stopping: Promise<unknown> | undefined;
     let graceTimer: NodeJS.Timeout | undefined;
@@ -142,8 +144,8 @@ export function runSupervised(spec: SupervisedProcess, signal: AbortSignal): Pro
     const onAbort = () => void stop();
     signal.addEventListener("abort", onAbort, { once: true });
 
-    child.stdout.on("data", (chunk: Buffer) => stdout.push(chunk));
-    child.stderr.on("data", (chunk: Buffer) => stderr.push(chunk));
+    child.stdout?.on("data", (chunk: Buffer) => stdout.push(chunk));
+    child.stderr?.on("data", (chunk: Buffer) => stderr.push(chunk));
     child.on("error", (error) => {
       clearTimeout(timer);
       signal.removeEventListener("abort", onAbort);

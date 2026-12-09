@@ -5,9 +5,11 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import {
   agentBranchesSource,
+  BubblewrapExecutor,
   failedRunsSource,
   callHostApi,
   createModelCycle,
+  createRepositoryReadTools,
   DECISION_VALUES,
   describeBranch,
   HealthMonitor,
@@ -26,9 +28,9 @@ import {
   type SettingsSource,
   type WorkerAgentInfo,
 } from "../src/index.ts";
-import { parseHostConfig, readHostConfig, type HostConfig, type ManagerConfig } from "./config.ts";
+import { parseHostConfig, readHostConfig, sandboxOptions, type HostConfig, type ManagerConfig } from "./config.ts";
 import { diagnoseHost } from "./platform.ts";
-import { createLocalModel, localRunBehavior } from "./run.ts";
+import { createLocalModel, localRunBehavior, localWorkspaceManager } from "./run.ts";
 
 // The standalone manager: one long-running host process with its state under dataDir/manager, workers started through
 // `main.ts run` with the same config, and commands for the owner (status, review, wake, start, stop, systemd unit).
@@ -73,6 +75,7 @@ export function managerEnvironment(config: HostConfig, configFile: string): Mana
   return {
     name: "local",
     developmentPolicy: manager.developmentPolicy,
+    ...(repository ? { tools: createRepositoryReadTools({ projectRoot: repository.path, exclude: repository.exclude, includeRepositoryRefs: true }) } : {}),
     sections: [
       {
         title: "Environment",
@@ -149,6 +152,7 @@ function createHost(config: HostConfig, configFile: string, store: ManagerStore,
   const repository = config.repository;
   const model = createLocalModel(config, env);
   const lightModel = config.lightModel && createLocalModel(config, env, config.lightModel);
+  const reporterModel = config.reporterModel ? createLocalModel(config, env, config.reporterModel) : lightModel ?? model;
   return new ManagerHost({
     store,
     settings: configSettingsSource(configFile),
@@ -172,7 +176,14 @@ function createHost(config: HostConfig, configFile: string, store: ManagerStore,
         return path.join(directory, "stderr.log");
       },
     }),
-    cycle: createModelCycle({ model, lightModel, limits: manager.cycleLimits, contextBudget: localRunBehavior(config).contextBudget, traceDirectory: store.paths.cycles, environment: managerEnvironment(config, configFile) }),
+    cycle: createModelCycle({
+      model, lightModel, reporterModel, limits: manager.cycleLimits, contextBudget: localRunBehavior(config).contextBudget,
+      traceDirectory: store.paths.cycles, environment: managerEnvironment(config, configFile),
+      sandbox: {
+        executor: new BubblewrapExecutor({ ...sandboxOptions(config), homeInWorkspace: true }),
+        createWorkspace: async () => (await localWorkspaceManager(config)).manager.create("manager"),
+      },
+    }),
     discovery: [failedRunsSource({ directory: path.join(config.dataDir, "runs") }), ...(repository ? [agentBranchesSource(repository.path)] : [])],
     monitors: httpHealthSources(manager),
     log,

@@ -1,18 +1,89 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
-import { mkdir, mkdtemp, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import { execFileSync, spawnSync } from "node:child_process";
+import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
-import { pathToFileURL } from "node:url";
-import { ManagerStore, type ManagerOps } from "../../../../agent_loop/src/index.ts";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { ManagerStore, runStream, WORKER_ARTIFACT_DIRECTORY_ENV, type ManagerOps } from "../../../../agent_loop/src/index.ts";
+import type { Task } from "../../../../agent_loop/src/manager/types.ts";
+import { acknowledgeReview } from "../../../../agent_loop/src/manager/reports.ts";
+import { parseReviewResponse } from "../../../ai_harness/manager/review_contract/protocol.ts";
 import { openCalendarDatabase, WealthFarmManagerStore } from "../../../ai_harness/manager/runtime/calendar-store.ts";
-import { inspectUpgradeLayout, parseHostConfig } from "../../../ai_harness/manager/runtime/config.ts";
+import { withCalendarWork } from "../../../ai_harness/manager/runtime/calendar.ts";
+import { inspectUpgradeLayout, parseHostConfig, readHostConfig } from "../../../ai_harness/manager/runtime/config.ts";
 import { DeliveryStore, recordOwnerReview, reviewDelivery } from "../../../ai_harness/manager/runtime/delivery.ts";
-import { createReportOnlyCycle } from "../../../ai_harness/manager/runtime/manager.ts";
+import { localNotifier, readLocalNotices } from "../../../ai_harness/manager/runtime/local-notices.ts";
+import { createFullManagerCycle, createReportOnlyCycle, createTrialWorkerCycle, fullManagerSettings, managerMain, trialWorkerSettings } from "../../../ai_harness/manager/runtime/manager.ts";
+import { executeOwnerReview } from "../../../ai_harness/manager/runtime/owner-review.ts";
+import { AuthenticatedGitHubEgress, publicGitHubTools, readPublicGitHubToken } from "../../../ai_harness/manager/runtime/public-github.ts";
 import { hostReplayRegistry } from "../../../ai_harness/manager/runtime/replay.ts";
-import { createLocalModel } from "../../../ai_harness/manager/runtime/run.ts";
+import { createLocalModel, createReporterModel, managerWorkerContext, parseRunRequest, startLocalRun } from "../../../ai_harness/manager/runtime/run.ts";
+import { withWorkProgram } from "../../../ai_harness/manager/runtime/work-program.ts";
+
+test("formal work keeps private coverage separate and advances based on actual tasks", async (context) => {
+  const root = await mkdtemp(path.join(tmpdir(), "wf-work-program-"));
+  context.after(() => rm(root, { recursive: true, force: true }));
+  const store = new DeliveryStore(root, undefined, true);
+  await store.init();
+  await store.writeText(store.paths.duties, JSON.stringify([{ id: "candidate-discovery", instructions: "Respect approved personal coverage." }]));
+  const duties = await store.readDuties();
+  assert.equal(duties.filter(({ id }) => id === "candidate-discovery").length, 1);
+  assert.match(duties.find(({ id }) => id === "candidate-discovery")!.instructions, /Respect approved personal coverage[\s\S]*PUBLIC shortlist/);
+  assert.ok(duties.some(({ id }) => id === "code-improvement") && duties.some(({ id }) => id === "recent-news"));
+  assert.equal((await new DeliveryStore(root).readDuties()).length, 1);
+  const timestamp = "2026-12-09T02:00:00.000Z";
+  const task: Task = { id: "T-0001", title: "[WF-NEWS 2026-12-09] Fixture", instructions: "Review a dated public source.", agent: "developer",
+    status: "finished", origin: { kind: "discovery" }, revision: 1, attempt: 1, createdAt: timestamp, updatedAt: timestamp, sessionId: "fixture", runs: [], notes: [] };
+  await store.writeTask(task);
+  const cycle = withWorkProgram(async ({ situation }) => ({ status: "completed", summary: situation }), store,
+    { python: true, network: true }, () => Date.parse(timestamp));
+  const result = await cycle({ cycleId: "C-fixture", situation: "Calendar projection blocked.", ops: {} as ManagerOps, signal: new AbortController().signal });
+  assert.match(result.summary, /2026-12-07T02:00:00.000Z through 2026-12-09T02:00:00.000Z/);
+  assert.match(result.summary, /Recent news: T-0001 \(finished\); handle this task before opening another/);
+  assert.match(result.summary, /Calendar and private coverage approvals apply only to personal work/);
+  assert.match(result.summary, /using a source-based comparison first if the discovery cache is cold/);
+  assert.match(duties.find(({ id }) => id === "candidate-discovery")!.instructions, /a source-based comparison, not a screen pass/);
+});
+
+test("Owner task review requires a related report and has no direct artifact endpoint", async (context) => {
+  const root = await mkdtemp(path.join(tmpdir(), "wf-task-read-"));
+  context.after(() => rm(root, { recursive: true, force: true }));
+  const timestamp = "2026-12-09T02:00:00.000Z";
+  const configFile = path.join(root, "manager.json");
+  await writeFile(configFile, JSON.stringify({ dataDir: root, model: { model: "fixture", baseUrl: "http://127.0.0.1:1/v1" }, manager: { run: false } }));
+  const store = new ManagerStore(path.join(root, "manager"));
+  await store.init();
+  const task = "T-0001";
+  const run = "00000000-0000-0000-0000-000000000001";
+  const file = path.join("tasks", task, run, `${run}-notes.txt`);
+  await mkdir(path.dirname(path.join(store.root, file)), { recursive: true });
+  await writeFile(path.join(store.root, file), "Unreported task evidence");
+  await store.writeTask({ id: task, title: "[WF-NEWS 2026-12-09] Public review", instructions: "Fixture", agent: "developer", status: "accepted",
+    revision: 1, attempt: 1, origin: { kind: "discovery" }, createdAt: timestamp, updatedAt: timestamp, sessionId: "fixture", notes: [],
+    runs: [{ runId: run, revision: 1, attempt: 1, startedAt: timestamp, answer: "Dated result", outcome: "completed",
+      artifacts: [{ name: "output/notes.txt", summary: "Saved public evidence", file, truncated: false }] }] });
+  const overview = parseReviewResponse(await executeOwnerReview(configFile, { version: 1, op: "getOverview" }), "getOverview");
+  assert.ok(overview.ok);
+  assert.equal("recentTasks" in overview.data, false);
+  assert.equal("duties" in overview.data, false);
+  const request = { version: 1, op: "getTask", task, run };
+  const artifact = { version: 1, op: "getTaskArtifact", task, run, name: "output/notes.txt" };
+  for (const invalid of [request, artifact]) {
+    const result = await executeOwnerReview(configFile, invalid);
+    assert.ok(!result.ok && result.error.code === "invalid_request");
+  }
+  const reportInput = { now: new Date(timestamp), title: "Fixture report", draft: { summary: "Review evidence", decisions: [] } };
+  const unrelated = await store.createReport({ ...reportInput, tasks: [] });
+  const rejected = await executeOwnerReview(configFile, { version: 1, op: "getTask", id: unrelated.id, task });
+  assert.ok(!rejected.ok && rejected.error.code === "not_found");
+  const related = await store.createReport({ ...reportInput, tasks: [task] });
+  const detail = parseReviewResponse(await executeOwnerReview(configFile, { version: 1, op: "getTask", id: related.id, task }), "getTask");
+  assert.ok(detail.ok && detail.data.runs[0]?.answer === "Dated result");
+  assert.equal(await readFile(path.join(store.root, file), "utf8"), "Unreported task evidence");
+  assert.deepEqual(await store.recentEvents(30), []);
+});
 
 test("Wealth Farm gateway uses explicitly configured project credentials and address", async () => {
   const config = parseHostConfig({ dataDir: tmpdir(), model: { model: "fixture", baseUrl: "http://127.0.0.1:1/v1" } }, tmpdir());
@@ -32,6 +103,106 @@ test("Wealth Farm gateway uses explicitly configured project credentials and add
   } finally { globalThis.fetch = savedFetch; }
 });
 
+test("full Manager uses a tool-free Reporter on the approved gateway and publishes only after review", async () => {
+  const modelConfig = { model: "main-fixture", baseUrl: "http://127.0.0.1:1/v1" };
+  const config = parseHostConfig({ dataDir: tmpdir(), model: modelConfig,
+    reporterModel: { ...modelConfig, model: "json-fixture", reasoningEffort: "low" } }, tmpdir());
+  const env = { WEALTH_FARM_MODEL_SOURCE: "gateway", llm_gateway_base_url: "https://project-gateway.invalid/v1",
+    llm_gateway_api_key: "fixture-bearer", LLM_REPORTER_MODEL: "reporter-fixture", LLM_REPORTER_REASONING_EFFORT: "medium" };
+  const candidate = { title: "Correct the deadline", summary: "Approve the corrected deadline.", decisions: [], findings: [] };
+  const source = { title: "Deadline correction", summary: "The Owner must accept the correction." };
+  const published: unknown[] = [];
+  const timestamp = "2026-12-07T00:00:00Z";
+  const ops: Pick<ManagerOps, "agents" | "capabilities" | "writeReport"> = {
+    agents: () => [{ name: "workspace", description: "Fixture worker" }], capabilities: () => ({ notifications: false, landing: false }),
+    writeReport: async (report) => {
+      published.push(report);
+      return { id: "R-20261207-001", title: report.title, status: "for-info", revision: 1, created: timestamp, updated: timestamp,
+        tasks: [], replaced: [], keptOpen: [] };
+    },
+  };
+  let turn = 0;
+  let reporterCalls = 0;
+  const savedFetch = globalThis.fetch;
+  try {
+    globalThis.fetch = async (input, init) => {
+      reporterCalls++;
+      assert.equal(String(input), "https://project-gateway.invalid/v1/responses");
+      assert.equal(new Headers(init?.headers).get("authorization"), "Bearer fixture-bearer");
+      const body = JSON.parse(String(init?.body));
+      assert.equal(body.model, env.LLM_REPORTER_MODEL);
+      assert.equal(body.reasoning?.effort, env.LLM_REPORTER_REASONING_EFFORT);
+      assert.deepEqual(body.tools ?? [], []);
+      assert.deepEqual(published, []);
+      return Response.json({ status: "completed", output: [{ type: "message", content: [{ type: "output_text", text: JSON.stringify(candidate) }] }] });
+    };
+    const fallback = await createLocalModel(config, env, true);
+    assert.equal(createReporterModel({ ...config, reporterModel: undefined }, { ...env, LLM_REPORTER_MODEL: undefined }, fallback), fallback);
+    const cycle = createFullManagerCycle({ lightModel: fallback, model: { async generate(request) {
+      const names = request.tools.map(({ name }) => name);
+      assert.ok(names.includes("draft_report") && names.includes("revise_report") && names.includes("publish_report"));
+      assert.ok(!names.includes("write_report"));
+      if (++turn === 1) return { content: "", finishReason: "tool_calls", toolCalls: [
+        { id: "draft", name: "draft_report", arguments: JSON.stringify(source) },
+      ] };
+      if (turn === 2) {
+        assert.deepEqual(published, []);
+        const draft = JSON.parse(request.messages.filter(({ role }) => role === "tool").at(-1)!.content);
+        assert.match(JSON.stringify(draft), /Approve the corrected deadline/);
+        return { content: "", finishReason: "tool_calls", toolCalls: [
+          { id: "publish", name: "publish_report", arguments: JSON.stringify({ draft_id: draft.draft_id }) },
+        ] };
+      }
+      return { content: "Reviewed and published.", finishReason: "stop", toolCalls: [] };
+    } } }, config, env);
+    const result = await cycle({ cycleId: "C-fixture", situation: "Review the corrected deadline.", ops: ops as ManagerOps,
+      signal: AbortSignal.timeout(5_000) });
+    assert.equal(result.status, "completed", result.error);
+    assert.equal(reporterCalls, 1);
+    assert.deepEqual(published, [{ title: candidate.title, draft: { summary: candidate.summary, decisions: [], findings: [] } }]);
+  } finally { globalThis.fetch = savedFetch; }
+});
+
+test("only dispatched Workers retain full oversized evidence in the host artifact directory", async (context) => {
+  const root = await mkdtemp(path.join(tmpdir(), "wealth-farm-artifact-"));
+  context.after(() => rm(root, { recursive: true, force: true }));
+  const config = parseHostConfig({ dataDir: "state", model: { model: "fixture", baseUrl: "http://127.0.0.1:1/v1" } }, root);
+  const content = "checked output\n".repeat(25_000) + "last line\n";
+  for (const dispatched of [true, false]) {
+    const artifactDirectory = path.join(root, dispatched ? "dispatched" : "ungranted");
+    const request = parseRunRequest({ input: "Write synthetic evidence.", ...(dispatched && {
+      managerTaskId: "T-0001", managerRunId: "00000000-0000-0000-0000-000000000001",
+    }) });
+    let turn = 0;
+    const run = await startLocalRun(config, request, {
+      signal: AbortSignal.timeout(5_000), env: { [WORKER_ARTIFACT_DIRECTORY_ENV]: artifactDirectory },
+      model: { async generate() {
+        return ++turn === 1
+          ? { content: "", toolCalls: [{ id: "write", name: "run_command", arguments: '{"command":"write fixture"}' }], finishReason: "tool_calls" }
+          : { content: "Done.", toolCalls: [], finishReason: "stop" };
+      } },
+      executor: { name: "fixture", async run(workspace, command) {
+        assert.equal(command.env, undefined);
+        await workspace.writeText(await workspace.resolve("output/result.txt"), content);
+        return { exitCode: 0, stdout: "written", stderr: "", durationMs: 1, timedOut: false, outputTruncated: false };
+      } },
+    });
+    const lines = [];
+    for await (const line of runStream(run, run.runId)) lines.push(line);
+    assert.ok(lines.some((line) => line.kind === "result" && line.status === "completed"));
+    const artifact = lines.find((line) => line.kind === "artifact");
+    assert.ok(artifact?.truncated && artifact.content.length < content.length);
+    if (dispatched) {
+      assert.ok(artifact.storedFile && path.basename(artifact.storedFile) === artifact.storedFile);
+      assert.equal(await readFile(path.join(artifactDirectory, artifact.storedFile), "utf8"), content);
+    } else {
+      assert.equal(artifact.storedFile, undefined);
+      await assert.rejects(realpath(artifactDirectory), { code: "ENOENT" });
+    }
+    await assert.rejects(realpath(run.workspacePath), { code: "ENOENT" });
+  }
+});
+
 test("report-only cycle exposes and executes only write_report", async () => {
   const calls: string[] = [];
   const timestamp = "2026-12-03T00:00:00Z";
@@ -45,7 +216,9 @@ test("report-only cycle exposes and executes only write_report", async () => {
     },
   };
   const exposed: string[][] = [];
-  const cycle = createReportOnlyCycle({ model: { async generate(request) {
+  const cycle = createReportOnlyCycle({ environment: { name: "Fixture", sections: [], tools: publicGitHubTools(async () => {
+    assert.fail("Report-only must never access GitHub");
+  }) }, model: { async generate(request) {
     exposed.push(request.tools.map(({ name }) => name));
     if (exposed.length > 1) return { content: "Done", toolCalls: [], finishReason: "stop" };
     return { content: "", finishReason: "tool_calls", toolCalls: [
@@ -57,6 +230,321 @@ test("report-only cycle exposes and executes only write_report", async () => {
   assert.ok(exposed.length > 0);
   assert.ok(exposed.every((names) => names.length === 1 && names[0] === "write_report"));
   assert.deepEqual(calls, ["write_report"]);
+});
+
+test("trial Manager can inspect work, queue a task and retain lessons without changing its schedule", async () => {
+  const calls: string[] = [];
+  const ops = {
+    agents: () => [{ name: "workspace", description: "Fixture worker" }],
+    capabilities: () => ({ notifications: false, landing: false }),
+    setSchedule: async () => { calls.push("set_schedule"); },
+    listTasks: async () => { calls.push("list_tasks"); return []; },
+    createTask: async () => { calls.push("create_task"); return { id: "T-0001" }; },
+    updateLessons: async () => { calls.push("update_lessons"); },
+  };
+  let turn = 0;
+  const cycle = createTrialWorkerCycle({ model: { async generate(request) {
+    const names = request.tools.map(({ name }) => name);
+    assert.ok(names.includes("create_task"));
+    assert.ok(!names.includes("set_schedule"));
+    turn++;
+    if (turn === 1) return { content: "", finishReason: "tool_calls", toolCalls: [
+      { id: "all", name: "list_tasks", arguments: "{}" },
+      { id: "queued", name: "list_tasks", arguments: '{"status":"queued"}' },
+      { id: "running", name: "list_tasks", arguments: '{"status":"running"}' },
+    ] };
+    if (turn > 2) return { content: "Done", toolCalls: [], finishReason: "stop" };
+    return { content: "", finishReason: "tool_calls", toolCalls: [
+      { id: "schedule", name: "set_schedule", arguments: '{"concurrency":10,"reason":"Fixture"}' },
+      { id: "task", name: "create_task", arguments: '{"title":"Fixture","agent":"workspace","origin":"discovery","instructions":"Compare the synthetic inputs."}' },
+      { id: "lesson", name: "update_lessons", arguments: '{"text":"Distinguish a candidate from a confirmed customer."}' },
+    ] };
+  } } });
+  const result = await cycle({ cycleId: "C-fixture", situation: "Use the task tool.", ops: ops as unknown as ManagerOps, signal: new AbortController().signal });
+  assert.equal(result.status, "completed");
+  assert.deepEqual(calls, ["list_tasks", "list_tasks", "list_tasks", "create_task", "update_lessons"]);
+});
+
+test("the public GitHub adapter can search without sandbox networking or gateway credentials", async () => {
+  const urls: URL[] = [];
+  const entry = { full_name: "fixture/project", private: false, description: "Fixture", license: { spdx_id: "MIT" } };
+  const tools = publicGitHubTools(async (input, init) => {
+    assert.ok(input instanceof URL);
+    urls.push(input);
+    assert.equal(input.origin, "https://api.github.com");
+    assert.equal(init?.method, "GET");
+    assert.equal(init?.redirect, "error");
+    assert.equal(new Headers(init?.headers).get("authorization"), "Bearer fixture-token");
+    if (input.pathname === "/search/repositories") return Response.json({ items: [entry] });
+    if (input.pathname.endsWith("/readme")) return new Response("Public README");
+    return Response.json(entry);
+  }, { token: "fixture-token" });
+  const ops = { agents: () => [{ name: "workspace", description: "Fixture worker" }],
+    capabilities: () => ({ notifications: false, landing: false }) } as unknown as ManagerOps;
+  let turn = 0;
+  const cycle = createTrialWorkerCycle({ environment: { name: "Fixture", sections: [], tools }, model: { async generate(request) {
+    assert.ok(!request.tools.some(({ name }) => name === "set_schedule" || name === "run_command"));
+    if (++turn === 1) return { content: "", finishReason: "tool_calls", toolCalls: [
+      { id: "search", name: "search_public_github", arguments: '{"query":"filing version comparison"}' },
+    ] };
+    if (turn === 2) return { content: "", finishReason: "tool_calls", toolCalls: [
+      { id: "invalid", name: "inspect_public_github", arguments: '{"repository":"https://untrusted.invalid/repo"}' },
+      { id: "inspect", name: "inspect_public_github", arguments: '{"repository":"fixture/project"}' },
+    ] };
+    return { content: "Done", toolCalls: [], finishReason: "stop" };
+  } } });
+  const result = await cycle({ cycleId: "C-fixture", situation: "Review public tools.", ops, signal: new AbortController().signal });
+  assert.equal(result.status, "completed");
+  assert.deepEqual(urls.map(({ pathname }) => pathname), ["/search/repositories", "/repos/fixture/project", "/repos/fixture/project/readme"]);
+  assert.equal(urls[0]?.searchParams.get("q"), "filing version comparison is:public");
+  const [limited] = publicGitHubTools(async () => new Response(null, {
+    status: 403, headers: { "x-ratelimit-remaining": "0", "x-ratelimit-reset": "1796286366" },
+  }), { token: "fixture-token" });
+  await assert.rejects(async () => limited!.execute({ query: "filing version comparison" }, {
+    runId: "fixture", toolCallId: "search", signal: new AbortController().signal, context: { ops },
+  }), /Public GitHub rate limit.*reset.*do not retry/);
+});
+
+test("GitHub keeps separate quota state, reuses checked evidence and never redirects a credential", async () => {
+  const start = Date.parse("2026-12-03T08:00:00Z");
+  let time = start;
+  let searchCalls = 0;
+  let coreCalls = 0;
+  const entry = { full_name: "fixture/project", private: false };
+  const [search, inspect] = publicGitHubTools(async (input, init) => {
+    const url = new URL(String(input));
+    assert.equal(url.origin, "https://api.github.com");
+    assert.equal(init?.redirect, "error");
+    const headers = new Headers(init?.headers);
+    assert.equal(headers.get("authorization"), "Bearer fixture-token");
+    if (url.pathname === "/search/repositories") {
+      searchCalls++;
+      if (searchCalls === 1) return Response.json({ items: [entry] }, { headers: { etag: '"fixture"' } });
+      assert.equal(headers.get("if-none-match"), '"fixture"');
+      return new Response(null, { status: 304 });
+    }
+    coreCalls++;
+    if (coreCalls === 1) return new Response(null, { status: 403, headers: {
+      "x-ratelimit-remaining": "0", "x-ratelimit-reset": `${(start + 90_000) / 1000}`,
+    } });
+    return url.pathname.endsWith("/readme") ? new Response("Fixture README") : Response.json(entry);
+  }, { now: () => time, token: "fixture-token" });
+  const execution = { runId: "fixture", toolCallId: "fixture", signal: new AbortController().signal,
+    context: { ops: {} as ManagerOps } };
+  const inspectProject = async () => inspect!.execute({ repository: "fixture/project" }, execution);
+  const searchProjects = () => search!.execute({ query: "filing version comparison" }, execution);
+  await assert.rejects(inspectProject, /rate limit/);
+  await assert.rejects(inspectProject, /do not retry before reset/);
+  assert.equal(coreCalls, 1);
+  const first = await searchProjects();
+  time += 91_000;
+  assert.match((await inspectProject()).content, /Fixture README/);
+  assert.deepEqual(await searchProjects(), first);
+  assert.equal(searchCalls, 1);
+  time = start + 601_000;
+  const revalidated = JSON.parse((await searchProjects()).content);
+  assert.equal(revalidated.inspectedAt, new Date(time).toISOString());
+  assert.equal(revalidated.repositories[0].name, "fixture/project");
+  assert.equal(searchCalls, 2);
+
+  let secondaryCalls = 0;
+  const [limitedSearch, limitedInspect] = publicGitHubTools(async () => {
+    secondaryCalls++;
+    return Response.json({ message: "You have exceeded a secondary rate limit" }, { status: 403 });
+  }, { now: () => time, token: "fixture-token" });
+  await assert.rejects(async () => limitedInspect!.execute({ repository: "fixture/project" }, execution), /rate limit/);
+  await assert.rejects(async () => limitedSearch!.execute({ query: "filing version comparison" }, execution), /do not retry before reset/);
+  assert.equal(secondaryCalls, 1);
+});
+
+test("public GitHub pins authenticated source and license reads to a single public revision", async () => {
+  const commit = "1".repeat(40);
+  const blob = "2".repeat(40);
+  const license = "License text\n".repeat(400);
+  const source = "def daily_index(): pass\n";
+  const paths: string[] = [];
+  const fetcher: typeof fetch = async (input, init) => {
+    const url = new URL(String(input));
+    assert.equal(url.origin, "https://api.github.com");
+    assert.equal(init?.method, "GET");
+    assert.equal(init?.redirect, "error");
+    assert.equal(new Headers(init?.headers).get("authorization"), "Bearer fixture-token");
+    paths.push(url.pathname);
+    if (url.pathname === "/repos/fixture/internal") return Response.json({ full_name: "fixture/internal", private: false, visibility: "internal" });
+    if (url.pathname === "/repos/fixture/project") return Response.json({ full_name: "fixture/project", private: false });
+    if (url.pathname.endsWith("/commits")) return Response.json([{ sha: commit }]);
+    assert.equal(url.searchParams.get("ref"), commit);
+    if (url.pathname.endsWith("/contents")) return Response.json([{ name: "LICENSE", type: "file" }, { name: "src", type: "dir" }]);
+    const text = url.pathname.endsWith("/LICENSE") ? license : source;
+    return Response.json({ type: "file", sha: blob, size: Buffer.byteLength(text), encoding: "base64", content: Buffer.from(text).toString("base64") });
+  };
+  const execution = { runId: "fixture", toolCallId: "read", signal: AbortSignal.timeout(10_000), context: { ops: {} as ManagerOps } };
+  const tools = publicGitHubTools(fetcher, { token: "fixture-token" });
+  const read = tools.find(({ name }) => name === "read_public_github")!;
+  const root = JSON.parse((await read.execute({ repository: "fixture/project" }, execution)).content);
+  assert.equal(root.commit, commit);
+  assert.deepEqual(root.entries.map(({ name }: { name: string }) => name), ["LICENSE", "src"]);
+  const implementation = JSON.parse((await read.execute({ repository: "fixture/project", commit, path: "src/daily index.py" }, execution)).content);
+  assert.equal(implementation.excerpt, source);
+  assert.equal(implementation.source, `https://github.com/fixture/project/blob/${commit}/src/daily%20index.py`);
+  const first = JSON.parse((await read.execute({ repository: "fixture/project", commit, path: "LICENSE" }, execution)).content);
+  const last = JSON.parse((await read.execute({ repository: "fixture/project", commit, path: "LICENSE", offset: first.nextOffset }, execution)).content);
+  assert.equal(first.excerpt + last.excerpt, license);
+  assert.equal(last.nextOffset, null);
+  assert.equal(paths.filter((value) => value.endsWith("/commits")).length, 1);
+  assert.equal((await read.execute({ repository: "fixture/project", commit, path: "../private" }, execution)).isError, true);
+  await assert.rejects(async () => read.execute({ repository: "fixture/internal" }, execution), /not a verified public repository/);
+  assert.equal(paths.at(-1), "/repos/fixture/internal");
+  const prior = paths.length;
+  for (const tool of publicGitHubTools(fetcher)) {
+    await assert.rejects(async () => tool.execute({ repository: "fixture/project", query: "public project" }, execution), /credential is missing/);
+  }
+  assert.equal(paths.length, prior);
+});
+
+test("GitHub credential file is optional but rejects an exposed or linked token", { skip: process.platform !== "linux" }, async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "wf-github-credential-"));
+  try {
+    assert.equal(await readPublicGitHubToken(root), undefined);
+    const token = "github_pat_fixture_fixture_fixture";
+    const file = path.join(root, "github-public-token");
+    await writeFile(file, token, { mode: 0o644 });
+    await assert.rejects(readPublicGitHubToken(root), /protected Manager-only/);
+    await rm(file);
+    await writeFile(path.join(root, "outside"), token, { mode: 0o600 });
+    await symlink(path.join(root, "outside"), file);
+    await assert.rejects(readPublicGitHubToken(root), /protected Manager-only/);
+    await rm(file);
+    await writeFile(file, token, { mode: 0o600 });
+    assert.equal(await readPublicGitHubToken(root), token);
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+test("formal inputs distinguish the live deployment from a Worker checkout", () => {
+  const config = parseHostConfig({ dataDir: tmpdir(), model: { model: "fixture", baseUrl: "http://127.0.0.1:1/v1" },
+    manager: { calendarWork: true, publicGitHub: true } }, tmpdir());
+  assert.deepEqual(managerWorkerContext(config, {}), []);
+  const instructions = managerWorkerContext(config, { managerTaskId: "T-0001" }, true).join("\n");
+  assert.match(instructions, /not the live Manager installation/);
+  assert.match(instructions, /calendar-publish -CalendarBriefFile/);
+  assert.match(instructions, /read_public_github for source and license text/);
+  assert.match(instructions, /Direct GitHub commands are blocked/);
+});
+
+test("formal Worker egress refuses direct GitHub connections without relaxing existing denials", async () => {
+  const proxy = new AuthenticatedGitHubEgress({ allow: ["api.github.com:443", "127.0.0.1:8080"] });
+  for (const host of ["api.github.com", "GITHUB.COM.", "raw.githubusercontent.com", "codeload.github.com"]) {
+    assert.match((await proxy.resolve(host, 443) as { reason: string }).reason, /authenticated public GitHub Worker tools/);
+  }
+  assert.deepEqual(await proxy.resolve("127.0.0.1", 8080), { address: "127.0.0.1" });
+  assert.ok("reason" in await proxy.resolve("127.0.0.1", 443));
+});
+
+test("dispatched offline Worker controls authenticated public GitHub tools without exposing the token", { skip: process.platform !== "linux" }, async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "wf-worker-github-"));
+  const token = "github_pat_fixture_fixture_fixture";
+  const savedFetch = globalThis.fetch;
+  const paths: string[] = [];
+  const signal = AbortSignal.timeout(10_000);
+  try {
+    const config = parseHostConfig({ dataDir: root, network: false, model: { model: "fixture", baseUrl: "http://127.0.0.1:1/v1" },
+      manager: { publicGitHub: true } }, root);
+    await writeFile(path.join(root, "github-public-token"), token, { mode: 0o600 });
+    globalThis.fetch = async (input, init) => {
+      const url = new URL(String(input));
+      assert.equal(url.origin, "https://api.github.com");
+      assert.equal(new Headers(init?.headers).get("authorization"), `Bearer ${token}`);
+      paths.push(url.pathname);
+      const item = { full_name: "fixture/project", private: false };
+      if (url.pathname.endsWith("/contents/LICENSE")) {
+        assert.equal(url.searchParams.get("ref"), "1".repeat(40));
+        return Response.json({ type: "file", sha: "2".repeat(40), encoding: "base64", size: 12, content: Buffer.from("license text").toString("base64") });
+      }
+      return url.pathname === "/search/repositories" ? Response.json({ items: [item] }) :
+        url.pathname.endsWith("/readme") ? new Response("public README evidence") : Response.json(item);
+    };
+    const calls = [
+      { id: "search", name: "search_public_github", arguments: '{"query":"fixture project"}' },
+      { id: "inspect", name: "inspect_public_github", arguments: '{"repository":"fixture/project"}' },
+      { id: "read", name: "read_public_github", arguments: JSON.stringify({ repository: "fixture/project", commit: "1".repeat(40), path: "LICENSE" }) },
+    ];
+    for (const dispatched of [true, false]) {
+      const request = parseRunRequest({ agent: "workspace", input: "Investigate a public repository.", ...(dispatched ? {
+        managerTaskId: "T-0001", managerRunId: "00000000-0000-0000-0000-000000000001",
+      } : {}) });
+      let turns = 0;
+      const run = await startLocalRun(config, request, { signal, env: { WEALTH_FARM_WORKER_GITHUB_CREDENTIALS: root }, model: {
+        async generate({ tools, messages }) {
+          assert.ok(!JSON.stringify(messages).includes(token));
+          for (const call of calls) assert.equal(tools.some(({ name }) => name === call.name), dispatched);
+          if (dispatched && turns++ === 0) return { content: "", finishReason: "tool_calls", toolCalls: calls };
+          if (dispatched) {
+            assert.match(JSON.stringify(messages), /public README evidence/);
+            assert.match(JSON.stringify(messages), /license text/);
+          }
+          return { content: "Verified", finishReason: "stop", toolCalls: [] };
+        },
+      } });
+      try {
+        let next = await run.events.next();
+        while (!next.done) next = await run.events.next();
+        assert.equal(next.value.status, "completed");
+      } finally { await run.finish(signal); }
+    }
+    assert.deepEqual([...new Set(paths)].sort(), ["/repos/fixture/project", "/repos/fixture/project/contents/LICENSE", "/repos/fixture/project/readme", "/search/repositories"]);
+  } finally { globalThis.fetch = savedFetch; await rm(root, { recursive: true, force: true }); }
+});
+
+test("trial scheduling caps Worker concurrency and pauses when the config loses isolation", { skip: process.platform !== "linux" }, async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "wf-worker-trial-"));
+  try {
+    const file = path.join(root, "manager.json");
+    const config = { dataDir: root, network: false, model: { model: "fixture", baseUrl: "http://127.0.0.1:1/v1" },
+      manager: { concurrency: 10, discovery: false } };
+    await writeFile(file, JSON.stringify(config));
+    const settings = trialWorkerSettings(file);
+    const active = await settings.read();
+    assert.equal(active.concurrency, 5);
+    assert.equal(active.run, true);
+    await assert.rejects(settings.update({ concurrency: 10 }), /controlled by the owner/);
+    await writeFile(file, JSON.stringify({ ...config, network: true }));
+    assert.equal((await settings.read()).run, false);
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+test("full Manager schedule reads and updates without losing Wealth Farm capability configuration", { skip: process.platform !== "linux" }, async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "wf-full-settings-"));
+  try {
+    const file = path.join(root, "manager.json");
+    await writeFile(file, JSON.stringify({ dataDir: root, network: true,
+      model: { model: "fixture", baseUrl: "http://127.0.0.1:1/v1" }, manager: {
+        calendarWork: true, publicGitHub: true, discovery: true, minInfoReportGapMinutes: 60,
+      } }));
+    const settings = fullManagerSettings(file);
+    assert.equal((await settings.read()).discovery, true);
+    assert.equal((await settings.update({ wakeIntervalMin: 45 })).wakeIntervalMin, 45);
+    const config = await readHostConfig(file);
+    assert.equal(config.manager?.calendarWork, true);
+    assert.equal(config.manager?.publicGitHub, true);
+    assert.equal(config.manager?.minInfoReportGapMinutes, 60);
+    assert.equal(config.network, true);
+    const output: string[] = [];
+    assert.equal(await managerMain(["status", "--config", file], { env: {}, log() {}, out: (text) => output.push(text) }), 0);
+    assert.match(output.join(""), /host: not running/);
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+test("local owner notices survive readback and only the finished risk notice is withdrawn", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "wf-local-notices-"));
+  try {
+    const notifier = localNotifier(root);
+    const notice = { id: "K-fixture", at: new Date().toISOString(), action: "Test", recovery: "Read status", hostPid: process.pid };
+    await notifier.send({ reportId: "R-20261203-001", title: "Report", reason: "Requires review" });
+    await notifier.post(notice, "Changes held");
+    assert.match((await readLocalNotices(root)).at(-1)?.message ?? "", /Changes held/);
+    await notifier.withdraw(notice.id);
+    assert.deepEqual((await readLocalNotices(root)).map(({ id }) => id), ["R-20261203-001"]);
+  } finally { await rm(root, { recursive: true, force: true }); }
 });
 
 test("project upgrade layout detects state through a link into the outer deployment", { skip: process.platform !== "linux" }, async () => {
@@ -80,6 +568,52 @@ test("project upgrade layout detects state through a link into the outer deploym
     assert.deepEqual((await inspectUpgradeLayout(file, runtime)).issues, [{ field: "dataDir", location: dataDir }]);
     await writeFile(file, "fixture-invalid-json");
     await assert.rejects(inspectUpgradeLayout(file, runtime), { message: "config must contain valid JSON" });
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+test("calendar work publishes atomically and supplies actionable current inputs, not stale or partial rows", {
+  skip: process.platform !== "linux" || process.getuid?.() !== 0,
+}, async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "wf-calendar-work-"));
+  try {
+    const configFile = path.join(root, "config.json");
+    const state = path.join(root, "manager");
+    await mkdir(state, { mode: 0o700 });
+    await writeFile(configFile, JSON.stringify({ dataDir: root, network: false,
+      model: { model: "fixture", baseUrl: "http://127.0.0.1:1/v1" }, manager: { run: false, calendarWork: true, discovery: false } }));
+    const entry = fileURLToPath(new URL("../../../ai_harness/manager/runtime/main.ts", import.meta.url));
+    const publish = (input: unknown, status: number, outcome: string) => {
+      const processResult = spawnSync(process.execPath, ["--experimental-strip-types", "--disable-warning=ExperimentalWarning", entry,
+        "manager", "calendar-publish", "--config", configFile], { input: JSON.stringify(input), encoding: "utf8", timeout: 10_000 });
+      assert.equal(processResult.status, status, processResult.stdout + processResult.stderr);
+      assert.equal(JSON.parse(processResult.stdout).status, outcome);
+    };
+    const now = Date.now();
+    const stamp = (offset: number) => new Date(now + offset).toISOString();
+    const ops = { agents: () => [{ name: "workspace", description: "Fixture" }],
+      capabilities: () => ({ notifications: false, landing: false }) } as unknown as ManagerOps;
+    const result = async (after = 0) => withCalendarWork(async ({ situation }) => ({ status: "completed", summary: situation }), state, () => now + after)(
+      { cycleId: "C-fixture", situation: "Review owner work.", ops, signal: new AbortController().signal });
+    assert.match((await result()).summary!, /missing_snapshot/);
+    const review = { objective: "Compare the approved fixture inputs", acceptance: "Identify whether the dates agree", expiresAt: stamp(60_000) };
+    const first = { createdAt: stamp(-3000), gapCount: 0, rows: [
+      { node: "a".repeat(64), deadline: stamp(-6000), status: "due", review },
+      { node: "b".repeat(64), deadline: stamp(-6000), status: "blocked", review },
+      { node: "c".repeat(64), deadline: stamp(-6000), status: "delayed", review },
+    ] };
+    publish(first, 0, "published");
+    const prompt = (await result()).summary!;
+    assert.match(prompt, /CAL-aaaaaaaaaaaaaaaa/);
+    assert.equal(prompt.match(/Compare the approved fixture inputs/g)?.length, 1);
+    assert.doesNotMatch((await result(120_000)).summary!, /Compare the approved fixture inputs/);
+    assert.match((await result(46 * 60_000)).summary!, /stale_snapshot/);
+    publish({ ...first, createdAt: stamp(-4000), rows: [] }, 2, "older_snapshot");
+    assert.match((await result()).summary!, /CAL-aaaaaaaaaaaaaaaa/);
+    publish({ ...first, createdAt: stamp(-2000), gapCount: 1 }, 2, "partial_snapshot");
+    assert.match((await result()).summary!, /partial_snapshot/);
+    assert.doesNotMatch((await result()).summary!, /CAL-aaaaaaaaaaaaaaaa/);
+    publish({ ...first, createdAt: stamp(-1000), rows: [] }, 0, "published");
+    assert.match((await result()).summary!, /no_due_nodes/);
   } finally { await rm(root, { recursive: true, force: true }); }
 });
 
@@ -115,6 +649,46 @@ test("calendar report and receipt commit together and are readable by ManagerSto
   } finally {
     await rm(root, { recursive: true, force: true });
   }
+});
+
+test("an empty owner review hands a pending report to Manager without reentering the inbox", { skip: process.platform !== "linux" }, async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "wf-owner-handoff-"));
+  try {
+    const configFile = path.join(root, "manager.json");
+    await writeFile(configFile, JSON.stringify({ dataDir: root, network: false, model: { model: "fixture", baseUrl: "http://127.0.0.1:1/v1" },
+      manager: { run: false, discovery: false } }));
+    const store = new DeliveryStore(path.join(root, "manager"));
+    await store.init();
+    await store.migrateToSQLite();
+    const report = await store.createReport({ now: new Date(), title: "Pending fixture", tasks: [],
+      draft: { summary: "Unchanged text", decisions: [{ title: "Leave pending", proposal: "Explicit approval required" }] } });
+    const read = parseReviewResponse(await executeOwnerReview(configFile, { version: 1, op: "getReport", id: report.id }), "getReport");
+    assert.ok(read.ok);
+    assert.equal(read.data.status, "awaiting-review");
+    const request = { version: 1, op: "saveReview", id: report.id, tag: read.data.tag, decisions: [], comment: "  " };
+    const saved = parseReviewResponse(await executeOwnerReview(configFile, request), "saveReview");
+    assert.ok(saved.ok);
+    assert.equal(saved.data.report.status, "reviewed");
+    assert.equal(saved.data.report.body, read.data.body);
+    assert.deepEqual(saved.data.report.decisions, read.data.decisions);
+    assert.equal(saved.data.report.pendingDecisions, 1);
+    const replay = await executeOwnerReview(configFile, request);
+    assert.ok(!replay.ok && replay.error.code === "conflict");
+    const list = async (group: "active" | "completed") => {
+      const list = parseReviewResponse(await executeOwnerReview(configFile, { version: 1, op: "listReports", group, limit: 10, offset: 0 }), "listReports");
+      assert.ok(list.ok);
+      return list.data.reports;
+    };
+    assert.deepEqual(await list("active"), []);
+    assert.equal((await list("completed"))[0]?.status, "reviewed");
+    assert.equal((await store.listReports(["reviewed"])).reports[0]?.id, report.id);
+    const acknowledged = await store.updateReport(report.id, saved.data.report.tag,
+      (source) => acknowledgeReview(source, "Pending approval is not authorization", new Date().toISOString()));
+    assert.equal(acknowledged.report.meta.status, "acknowledged");
+    assert.deepEqual(acknowledged.report.decisions, read.data.decisions);
+    assert.deepEqual(await list("active"), []);
+    assert.equal((await list("completed"))[0]?.status, "acknowledged");
+  } finally { await rm(root, { recursive: true, force: true }); }
 });
 
 test("trusted replay gates report creation and merging the exact audited commit", { skip: process.platform !== "linux" }, async () => {

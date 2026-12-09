@@ -128,6 +128,7 @@ export class DockerExecutor implements CommandExecutor {
         args: this.buildArgs(workspace, request, containerName),
         timeoutMs: request.timeoutMs,
         maxOutputBytes: request.maxOutputBytes,
+        stdoutFd: request.stdoutFd,
         stop: () => runProcess(binary, ["rm", "-f", containerName]),
         unavailableMessage: "docker executor unavailable",
       },

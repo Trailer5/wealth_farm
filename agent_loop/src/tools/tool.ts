@@ -35,6 +35,7 @@ export type RunScope<TContext> = {
 export type ToolExecution<TContext> = {
   readonly runId: string;
   readonly toolCallId: string;
+  readonly turn?: number;
   readonly signal: AbortSignal;
   // Trusted host context (identity handles, scopes); never shown to the model.
   readonly context: TContext;

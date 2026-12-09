@@ -41,6 +41,11 @@ class IntelItem:
     language: str | None = None
     raw: dict[str, Any] = field(default_factory=dict)
 
+    def __post_init__(self) -> None:
+        if self.source == "sec_filings" and self.published_at:
+            object.__setattr__(self, "raw", {"accepted_at": self.published_at, **self.raw})
+            object.__setattr__(self, "published_at", None)
+
     def to_dict(self) -> dict[str, Any]:
         payload = {
             "item_id": self.item_id,

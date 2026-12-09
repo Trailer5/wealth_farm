@@ -5,20 +5,33 @@ import { parseHostConfig as parseAgentConfig, type HostConfig as AgentConfig, ty
 import { writeFileAtomic } from "../../../../agent_loop/src/index.ts";
 
 export const PILOT_CONFIG = "/etc/wealth-farm/manager.json";
-export type ManagerConfig = AgentManagerConfig & { readonly calendarReports?: boolean };
+export type ManagerConfig = AgentManagerConfig & { readonly calendarReports?: boolean; readonly calendarWork?: boolean;
+  readonly publicGitHub?: boolean; readonly localNotices?: boolean; readonly workProgram?: boolean; readonly minInfoReportGapMinutes?: number };
 export type HostConfig = Omit<AgentConfig, "manager"> & { readonly manager?: ManagerConfig };
 
 export function parseHostConfig(value: unknown, directory: string): HostConfig {
   if (!value || typeof value !== "object" || Array.isArray(value) || !("manager" in value) ||
       !value.manager || typeof value.manager !== "object" || Array.isArray(value.manager)) return parseAgentConfig(value, directory);
-  const { calendarReports, ...manager } = value.manager as Record<string, unknown>;
+  const { calendarReports, calendarWork, publicGitHub, localNotices, workProgram, minInfoReportGapMinutes, ...manager } = value.manager as Record<string, unknown>;
   if (calendarReports !== undefined && typeof calendarReports !== "boolean") throw new TypeError("manager.calendarReports must be true or false");
+  if (calendarWork !== undefined && typeof calendarWork !== "boolean") throw new TypeError("manager.calendarWork must be true or false");
+  if (publicGitHub !== undefined && typeof publicGitHub !== "boolean") throw new TypeError("manager.publicGitHub must be true or false");
+  if (localNotices !== undefined && typeof localNotices !== "boolean") throw new TypeError("manager.localNotices must be true or false");
+  if (workProgram !== undefined && typeof workProgram !== "boolean") throw new TypeError("manager.workProgram must be true or false");
+  if (minInfoReportGapMinutes !== undefined && (typeof minInfoReportGapMinutes !== "number" ||
+      !Number.isInteger(minInfoReportGapMinutes) || minInfoReportGapMinutes < 0 || minInfoReportGapMinutes > 1440)) {
+    throw new TypeError("manager.minInfoReportGapMinutes must be an integer from 0 to 1440");
+  }
   const config = parseAgentConfig({ ...value, manager }, directory);
-  if (!calendarReports) return config;
-  if (!config.manager || config.manager.run || config.manager.discovery || config.network || config.repository || config.manager.monitors.length) {
+  if (!config.manager) return config;
+  if (workProgram && !config.repository) throw new TypeError("manager.workProgram requires an isolated delivery repository");
+  if (calendarReports && (calendarWork || publicGitHub || localNotices || config.manager.run || config.manager.discovery || config.network || config.repository || config.manager.monitors.length)) {
     throw new TypeError("manager.calendarReports requires a dedicated stopped configuration without discovery, network, repository or monitors");
   }
-  return { ...config, manager: { ...config.manager, calendarReports: true } };
+  return { ...config, manager: { ...config.manager, ...(calendarReports && { calendarReports }),
+    ...(calendarWork && { calendarWork }), ...(publicGitHub && { publicGitHub }), ...(localNotices && { localNotices }),
+    ...(workProgram && { workProgram }),
+    ...(minInfoReportGapMinutes !== undefined && { minInfoReportGapMinutes }) } };
 }
 
 async function readConfigJson(file: string): Promise<unknown> {

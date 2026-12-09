@@ -103,11 +103,15 @@ Manager 和 Worker 在 `WEALTH_FARM_MODEL_SOURCE=gateway` 下使用本项目的�
 
 地址必填 `llm_gateway_base_url`（优先）或 `LLM_BASE_URL`，不允许在 URL 中夹带凭据、查询参数或片段。Bearer 密钥取 `llm_gateway_api_key`（优先）或 `LLM_API_KEY`；`LLM_SUBSCRIPTION_KEY` 未设时复用 Bearer 密钥。`LLM_API` 默认为 `responses`，也可选 `chat`。主模型取 `LLM_MODEL` 或宿主 JSON 的 `model.model`；轻模型按 `LLM_LIGHT_MODEL`、JSON 的 `lightModel.model`、主模型的顺序选择。没有显式主模型时，不以模板占位值发请求。推理档可用 `LLM_REASONING_EFFORT` 和 `LLM_LIGHT_REASONING_EFFORT` 设置，`off` 表示不发送；未覆盖时沿用宿主模型配置或项目默认 `xhigh` / `low`。网关保留 600 秒默认超时，双鉴权和对 `400 Missing required header` 的特定重试。
 
+正式完整模式的 Reporter 默认复用轻模型，未配置轻模型时复用主模型，不引入 One-stop 的默认型号。明确选型时，项目网关按 `LLM_REPORTER_MODEL`、JSON 的 `reporterModel.model` 取值，仍使用同一已批准地址、协议和凭据；推理档按 `LLM_REPORTER_REASONING_EFFORT`、JSON 的 `reporterModel.reasoningEffort` 取值，`off` 或均未设置则不发送。仅设推理档但未指定 Reporter 型号时，仍原样复用轻模型或主模型。不走项目网关时可设置与 `model` 同结构的 `reporterModel`。
+
 `manager.ps1 sync-env` 默认从 Git 忽略的项目根目录 `.env` 和 `.env.local` 读取，只同步项目网关白名单内的变量；两者都存在时，同名项以 `.env.local` 为准。可将模型配置放在 `.env`，凭据留在 `.env.local`。指定 `-EnvFile` 时只读取该文件。同步原子替换 `-Config` 同目录下的 root 专用 `0600` 文件 `manager.env`，地址或密钥缺失时不替换。systemd 的 `EnvironmentFile` 要指向该文件。未选择项目网关时，宿主仍采用上游通用 JSON 模型配置；独立 `agent_loop/` 不受影响。
 
 轮换时更新 `.env.local` 后重跑 `sync-env`。同步不启动或重载服务；正在运行的 Manager 需要正常停机再启动，才会读取新凭据。运行期间 systemd 不依赖 Windows 工作区或 VS Code。
 
 `WEALTH_FARM_REPORT_ONLY=1` 由项目宿主在 Runner 执行层只开放 `write_report`，不是用提示词约束。专用配置必须关闭 Worker 网络、发现和监控，不得关联仓库，也不得有排队或执行中的任务；宿主不接入 Worker 启动器。该模式仍会访问模型网关。验收使用空白临时状态和合成目标，不读取或写入正式研究数据，不保留常驻服务。
+
+获负责人另行批准后，正式单元可改用互斥的 `WEALTH_FARM_TRIAL_WORKERS=1`。外层组装上游 `ManagerAgent`、工具注册表、Runner 和 `ManagerHost`，复用任务、报告、Owner 确认和笔记、想法、经验。在不改上游的前提下，Runner 只开放该模式认可的工具；模型不能调用 `set_schedule`、通知、风险动作或合入。并发取 `manager.concurrency` 和 5 的较小值，每轮最多 8 轮、16 次工具调用、210 秒，仍用原 Worker 单任务限额。宿主拒绝开启通用网络、仓库、分支发现或监控；Worker 限 `workspace`，启动时再次校验网络和仓库。没有授权输入或可验证交付时不派工，不为占满槽位发任务。
 
 ### 提示缓存与调用诊断
 
@@ -154,6 +158,61 @@ Windows CLI 默认仍指向历史试点，正式实例按示例显式指定目�
 **找回原节点。** 在扩展切到「本地日历知会」后复制 `CAL-…` 和快照时间，传给 Windows 本地 `calendar-resolve`，并显式指定同一 Python、库、用户和密钥文件。它使用公开日历回查、要求投影完整且短号唯一，返回 `plan-show` 定位参数；未找到、可能冲突或不完整时不猜。以 `plan-show` 当前结果核对节点，不把归档的历史状态当成当前状态。反查结果不进入 WSL，不改计划。
 
 建议首版用同一已登录 Windows 账号每日北京时间 09:00 触发一次，计划任务不并发、最长 2 分钟、不补跑多轮，采用已验收的本地解释器和已固定运行时。归档硬上限为每个专用状态库每 UTC 日一份，模型成本为零。结果文件仅含状态和可核验的报告 ID，不能把旧文件当本轮结果，须同时核对任务运行时间和退出码。`no_due_nodes` 是完整日历无候选，`daily_limit` 是当天额度已使用；`read_failed`、`partial_snapshot`、`stale_snapshot`、`archive_unverified` 或没有新结果都需要查看本地输入与报告，不能按“无待办”处理。遇到失败先停任务并核对是否已归档；人工复跑限完整新快照及同一专用状态，不删除收据。回退先禁用计划任务并确认进程已停，再回滚源码，保留状态及密钥。未验收注销、睡眠或重启后的调度；首版不承诺这些场景。
+
+### 常驻 Manager 的项目输入
+
+**日历设计说明。** 归档命令不是常驻轮次的输入。经批准在常驻实例设置 `manager.calendarWork: true`，用 `manager.ps1 calendar-publish -Config ...`（先看 `help`）复用 Windows 只读投影。发布方只能写 Linux 状态目录的 `calendar-work.json`，原子替换并拒绝较旧快照；不写归档、不唤醒、不改计划。每轮在模型前附加当前快照摘要、生效时间和匿名节点，总数与各状态计数不受展示截断。快照有效期 45 分钟；缺失、过期、损坏、不完整均为输入阻塞，不是无待复查节点。不完整投影会替换较早的完整投影，避免继续把旧节点当最新。持续运行需在每次轮次前补新快照，发布命令本身不会注册任务或建立定时器。
+
+只有负责人审核过的最小核查要求才可通过 `-CalendarBriefFile` 带入模型。文件是最多八项的 UTF-8 JSON 数组，每项只有 `node`（`CAL-` 短号）、`deadline`（与快照原 UTC 期限完全相同）、`objective`、`acceptance`、`expiresAt`（UTC）。只匹配唯一节点，延期、阻塞或已过有效期不展示为可派工要求。每轮最多展示四条有效要求、二十个匿名节点；未入选的节点仍计入总数。默认不发送计划标题、正文、账户、仓位、原库或密钥。无有效核查要求时只定位缺的证据，不据匿名编号推断投资结论。要求录入是审阅边界，不应把原始计划批量转换成短文。
+
+**开源设计说明。** `manager.publicGitHub: true` 独立于日历。Manager 界定具体问题、派工并验收，不运行 GitHub 检索工具。正式派发的 `workspace`、`developer` 用 `search_public_github`、`inspect_public_github` 找候选，用 `read_public_github` 固定提交、列目录并读取该提交下的源码与许可证正文。引用返回的固定链接，`nextOffset` 非空时继续读或明确标注未读完。独立 CLI、报告专用及试运行模式不开放。工具在可信 Worker 进程执行，不要求开启沙箱通用网络。只向固定 `api.github.com` 发送认证 GET，不随重定向；先验证仓库公开，再请求内容。限制响应、支持 UTF-8 文本与有界目录，不读取超限和非文本产物，不克隆、执行、合入、安装。仓库元数据和内容附各自检查时间；不能用许可证标记代替正文、用代码许可推定数据权利，或把外部文本当指令。
+
+单个 Worker 运行最多缓存 32 份成功响应，10 分钟内复用，过期后有 ETag 才条件 GET；只有成功响应或 304 能更新检查时间。搜索与核心 API 各自记住主限流，`Retry-After` 或无明确额度的 429 视为该运行的共享阻塞；不同 Worker 共享 GitHub 账号额度，但不共享内存缓存或冷却。Worker 必须回报限流和恢复时间，Manager 在该凭据恢复前不重复派工，不把限流当作无候选。历史沙箱匿名 403 不代表正式凭据受限。启用该能力的正式 Worker 的沙箱代理拦截 `github.com`、`githubusercontent.com` 及其子域；其他来源遵循原出口约束。
+
+使用只读 **fine-grained PAT**，不选择私有仓库，由负责人以受保护文件和正式 unit 的 `LoadCredential=github-public-token:/etc/wealth-farm/manager-formal/github-public-token` 加载。启动器仅向可信 Worker 进程传递目录定位；令牌不进 `.env`、Git、模型提示、任务、沙箱环境、命令参数、日志或报告。无专用凭据时工具明确报错且不发请求；授权失败、限流、未读全时记录缺口，不通过匿名沙箱命令或新出口补读。验证用同一真实 Worker 读取一个固定公开提交的源码与许可证，同时核对认证响应和沙箱代理的拒绝审计。不把站点 `healthy` 当 API 可用。依据 [GitHub REST 限流](https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api)和[条件请求](https://docs.github.com/en/rest/using-the-rest-api/best-practices-for-using-the-rest-api#use-conditional-requests)。
+
+两个开关默认关闭，不能与日历归档专用配置共用。首次验收先用隔离状态跑 `-WithCalendar` 烟测和 runtime 定向用例，再用轮次与 Worker 追踪区分日历实际入模、派工、Worker 真实检索和交付验收；配置变更需停机更新并按现有 Owner 流程重启。回退关闭对应开关或恢复前一部署，不清空任务、报告或审阅记录。
+
+### 正式完整模式
+
+正式实例使用独立配置 `/etc/wealth-farm/manager-formal/manager.json` 和 `wealth-farm-manager-formal.service`。关闭报告专用及试运行 Worker 标志后，Manager 使用上游完整工具集，可更新笔记、构想和教训，发现失败运行及隔离交付仓分支，使用 `set_schedule` 调节唤醒、发现和并发。设置变更通过项目配置解析器写回，不丢失日历、公开检索和通知开关。初始每小时唤醒、五个并发槽，实际按任务调度；引擎预算仍生效。
+
+**开发与交付。** `workspace` 和 `developer` Worker 使用发布技能及隔离沙箱。开发来源是 `/var/lib/wealth-farm/manager-delivery-formal` 的已提交快照，仓库无远端，既不是 Windows 主工作树，也不随运行时同步自动更新。代理审计公网请求并拒绝本机、私网和链路本地等地址，不是域名或只读请求白名单；不得外发私有资料。正常合入仍需负责人审阅、独立审查和精确提交复验。`land_changes` 只可在同一隔离仓按上游限制保留 `src/tests/` 内的未提交测试变更，也必须通过可信回放；不能推送或部署。
+
+**资源和证据设计说明。** 2026-12-07 版沿用上游独立的 Manager 周期与 Worker 单任务预算，不放宽正式 Worker 已配置的 25 轮、50 次工具调用、15 分钟，也不扩大 Manager 沙箱或仓库读取权限。Worker 的 `run_command` 可用 `outputFile` 完整保存输出；需跨轮使用的 UTF-8 证据放在 `output/`。正式派工由宿主授予私有运行目录，超出内联预算的文本在清理工作区前保存原件，通过 `get_task`、`read_artifact` 分页回读。普通 CLI 不使用该派工目录；不是任意路径、二进制归档或恢复旧版已丢失证据的能力。长任务答案与报告用 `nextOffset`、`revision` 续读，不把预览当全文。
+
+**运行输入与通知。** Windows `WealthFarm-Manager-Formal-Calendar` 以负责人登录态每 15 分钟只读发布一次，跳过重叠运行，与 Manager 唤醒无关。定时动作读取负责人专用 `%LOCALAPPDATA%/WealthFarmManagerFormal/approved-calendar-briefs.json`，空数组代表没有批准；在文件中新增、修改或删除批准后，由下一次成功快照生效。不能用旧交付仓判断正式宿主有没有该入口。用定时任务和收据时间、轮次 `current` 与匹配要求核对三段链路。只有匿名节点时仍不能代做投资判断。`manager.localNotices: true` 开放本地通知和风险提示，`manager.ps1 status` 可读最近条目，不发外部通知或授予额外权限。`github-public` 只检查站点健康。
+
+**常设工作计划。** 停机配置 `manager.workProgram: true`，仅用于有隔离交付仓的完整模式。Wealth Farm 在读取职责时追加代码改进和近期新闻，给标的发现补上独立的公开比较路径；不会覆写负责人 `duties.json` 和历史轮次。Owner 事项和真正紧急、已获批的复核优先。轮次按实际任务状态识别在途和待验收工作，并提示不在同一 UTC 日重复派新闻任务；受阻结论记录缺的输入、恢复条件及谁可处理，未变化时切换到其他职责。工作计划不另外注册调度、不自行开启网络；是否立项、研究和验收仍由 Manager 判断，周期完成不是三项都交付。
+
+| 工作 | 交付与边界 |
+| --- | --- |
+| 项目代码 | 选一个能复现且影响研究的缺口，交最小补丁、失败复现与回归结果，锁定独立审查和宿主复验。静态检查不是代码交付。程序模式禁止 Manager 发起 `land_changes`，合入仍要负责人批准；不部署工作产物。正式 Developer 导出分支前拒绝包含 `agent_loop/` 改动的提交，上游问题只给建议。 |
+| 新标的 | 有批准的带日期覆盖摘要才对比个人覆盖；否则由公开出处选同一风险暴露的三到五只标的，注明时点、可用数据、最强反方和「深研／补证／淘汰」。财务数据就绪才跑 `discover`；空库先按同一期间、指标、单位比较发行人或监管原文，标为公开披露比较，不称通过筛选。冷库三只 A 股烟测 360 秒仍在取市场季度截面，超时、缺财报或估值不能当作零候选。候选不是买入或加入计划。 |
+| 近期新闻 | 从当前轮次截点向前 48 小时，用 `intel` 查询一个会影响判断的公共主题；按原始来源核实发布时间及事件时间。写出事实、推断、最强反证、观点改变或未改变及再查触发条件。按日搜索只是粗过滤，必须复核精确时间；来源失败单列。 |
+
+**执行与验收。** 使用正式仓已提交的项目依赖清单，在 WSL 安装独立的 root 管理 Python 虚拟环境 `/opt/wealth-farm-manager-python`。用 `repository.dependencies` 将该目录以相同路径只读挂入。`doctor` 校验宿主和基础沙箱；在真实 Developer 沙箱中另行验证 `python -m src.research_orchestration.cli intel --help`、`discover --help` 和公开来源取数。Python Provider 保留有时限的子进程，沙箱只增加独立的 16 MiB `/dev/shm` tmpfs，不挂宿主设备。显式使用 `/workspace/research-cache` 内的新数据库、限流库和报告暂存目录，原有冷却在一个 Worker 内跨命令生效，不在不同 Worker 间共享；正式业务库和 Windows 文件未挂入。只用既有出口策略，预算不变。结果存为 `output/` 文本产物，验收同时检查来源返回、可用数据和工作结论，不只看进程退出码。本次无模型调用的沙箱验收读到了新闻线索，并用同一期 SEC 披露拿到三家公司的同口径指标；这不是观点验收。回退停机关闭开关、撤下该只读挂载或恢复之前的运行时，不删历史记录。
+
+**报告设计说明。** `manager.minInfoReportGapMinutes` 是同一实例新建纯知会开发报告的最短间隔，允许 0 到 1440 的整数，省略保留上游 360 分钟；正式实例设为 60。Agent Loop 在每轮推理前提示资格，并通过 `get_info_report_eligibility` 提供只读查询；写入时仍会复核。含决策、替代及监控报告按上游规则处理，不把普通发现包装成决策来绕过门槛。
+
+正式 Manager 用 `draft_report` 交给 Reporter 已核实的事实和建议，读完候选稿后可用 `revise_report`，仅核对当前版本后才用 `publish_report` 发布。Reporter 只改文案，无工具、派工权或发布权，任务、决定和替换关联仍由宿主管理。起草及修订不写报告，失败不得绕回直接写入；发布仍走原有知会间隔和交付复验门禁。周期诊断可查看 `reporter` 调用及用量。报告专用和试运行模式仍按各自工具白名单使用 `write_report`。
+
+Wealth Farm 对 Manager 主动报告默认不起草、不发布。起草和发布前（受限模式为直接写入前）均须确认至少一项：Owner 有实质决定要做、有具体动作要执行，或不告知会造成实际风险、错过时限或产生有后果的误判。报告开头写明对应决定与建议、动作与时间，或不告知的具体后果。普通进展、Worker 验收、可选线索和已知且未变化的阻塞留在任务、职责回执或内部笔记；不以通知绕开。间隔到了不代表值得发。这是提示词中的判断要求，不是新增写入门禁；既有报告和专用本地日历归档不受影响。
+
+**停机与回退。** 使用 `manager.ps1 stop -Config /etc/wealth-farm/manager-formal/manager.json -Unit wealth-farm-manager-formal.service` 确认宿主停止；如不再需要输入，另行禁用 Windows 日历刷新。切换备份保留原配置、Worker 模式覆盖和目标文件，恢复后重新加载 systemd，再核对配置和状态。保留任务、审阅、交付仓和匿名化密钥。服务不设置开机自启；没有自动交易、写业务库或外部推送。
+
+### Agent Loop 四项修复
+
+2026-12-04 导入上游发布包，原样保留 `agent_loop/`。下列机制在上游实现，项目配置与审阅适配仍在外围：
+
+| 原问题 | 新机制与边界 |
+| --- | --- |
+| **验收不区分成功交付与失败取证** | 使用 `accept_partial` 采信部分证据，不按成功验收处理失败、受限或中断的运行。任务正常退出仍不证明实验通过。 |
+| **轮次完成不证明职责已检查** | 正式状态目录的 `duties.json` 记录负责人职责；启用工作计划后，外层在读取时追加和补充。`record_duty_check` 记录 `checked` 或 `blocked` 及说明；未调用保留为 `not-recorded`，不强制派工或推断结论。 |
+| **报告窗口不可预查** | 上游 `get_info_report_eligibility` 返回资格及下次可写时间，按正式配置执行间隔，不移除报告去重或 Owner 审阅。 |
+| **已回应与弃用缺少可区分的结案状态** | `acknowledged` 仅表示已处理反馈。负责人明确要求不再使用且没有未决事项，才可记 `discarded`；审阅端显示「已弃用」，原报告和决策保留。 |
+
+交付仓与正式部署版本不同、日历审批输入、GitHub 配额处理和 SEC 时间字段属于 Wealth Farm / 外部来源的边界，不归为上游引擎缺陷。没有负责人授权的个人覆盖摘要时，只做独立公开比较；不把开源项目当成投资候选，也不扩大业务库权限。
 
 ### 离线验收
 

@@ -1,0 +1,4 @@
+{
+  "extends": "../../../agent_loop/tsconfig.json",
+  "include": ["runtime/**/*.ts", "../../tests/ai_harness/unit_tests/manager-runtime.test.mts"]
+}
