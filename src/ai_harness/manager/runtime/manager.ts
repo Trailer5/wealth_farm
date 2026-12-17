@@ -141,9 +141,9 @@ async function createHost(config: HostConfig, configFile: string, env: Env, log:
           : "No local owner notice delivery is enabled in this mode.",
       ] },
       { title: "Wealth Farm Owner reporting threshold", lines: [
-        "Default to no Owner report. Before drafting or publishing any report, including for-info, monitoring, and replacements, verify at least one: (1) the Owner has a material decision to make; (2) the Owner needs to take a concrete action; (3) not telling the Owner would create a specific material risk, missed deadline, or consequential misunderstanding. If none applies, do not draft or publish.",
+        "Deliver a verified Owner report when at least one applies: (1) the Owner has a material decision to make; (2) the Owner needs to take a concrete action; (3) withholding a verified result would create a specific material risk, missed deadline, or consequential misunderstanding. This applies to for-info, monitoring, and replacements as well. If none applies, do not draft or publish.",
         "Lead with the exact decision and your recommendation, the exact action and when it is needed, or what would go wrong if the Owner did not know. State the evidence and any real deadline. Do not invent decisions, actions, or urgency to justify publishing.",
-        "Keep progress updates, Worker acceptances, and technical findings that do not meet this threshold in task artifacts, duty records, or internal notes. Report a blocker only when there is a concrete Owner action or a material consequence that has not already been communicated; do not repeat unchanged blockers. Continue useful work without an Owner report; do not send a notice as a workaround. An elapsed information-report interval allows timing, not publication by itself.",
+        "Keep progress updates, Worker acceptances, and technical findings that do not meet this threshold in task artifacts, duty records, or internal notes. Report a blocker only when there is a concrete Owner action or a material consequence that has not already been communicated; do not repeat unchanged blockers. Do not send a notice as a workaround. An elapsed information-report interval allows timing, not publication by itself.",
       ] },
       { title: "Wealth Farm delivery policy", lines: [
         ...(workProgram ? [

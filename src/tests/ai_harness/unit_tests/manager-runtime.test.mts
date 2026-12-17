@@ -45,6 +45,27 @@ test("formal work keeps private coverage separate and advances based on actual t
   assert.match(result.summary, /Calendar and private coverage approvals apply only to personal work/);
   assert.match(result.summary, /using a source-based comparison first if the discovery cache is cold/);
   assert.match(duties.find(({ id }) => id === "candidate-discovery")!.instructions, /a source-based comparison, not a screen pass/);
+
+  const reviewed: Task = { ...task, id: "T-0002", title: "A verified change in the research priority", status: "accepted",
+    review: { at: timestamp, verdict: "accept", note: "Original evidence contradicts the prior thesis." } };
+  const alreadyReported: Task = { ...reviewed, id: "T-0003", title: "Already communicated" };
+  const partial: Task = { ...reviewed, id: "T-0004", title: "Limited independent evidence", status: "partially-accepted",
+    review: { at: timestamp, verdict: "accept_partial", note: "Only the source check is confirmed." } };
+  for (const reviewedTask of [reviewed, alreadyReported, partial]) await store.writeTask(reviewedTask);
+  await store.createReport({ now: new Date(timestamp), title: "Previous review",
+    tasks: [alreadyReported.id], draft: { summary: "Already discussed with Owner.", decisions: [] } });
+  for (let index = 0; index < 100; index++) {
+    const id = `T-${1000 + index}`;
+    await store.writeTask({ ...task, id, title: "Unrelated task" });
+    await store.createReport({ now: new Date(timestamp), title: `Unrelated report ${index}`,
+      tasks: [id], draft: { summary: "Unrelated result.", decisions: [] } });
+  }
+  const next = await cycle({ cycleId: "C-next", situation: "Review results.", ops: {} as ManagerOps, signal: new AbortController().signal });
+  assert.match(next.summary, /T-0002 \(accepted\): A verified change in the research priority/);
+  assert.match(next.summary, /T-0004 \(partially-accepted\): Limited independent evidence/);
+  assert.doesNotMatch(next.summary, /T-000[13] \([\w-]+\):/);
+  assert.ok(next.summary.indexOf("Owner report assessment") < next.summary.indexOf("advance one actionable lane"));
+  assert.match(next.summary, /neither acceptance nor a source failure is itself a reason to report/);
 });
 
 test("Owner task review requires a related report and has no direct artifact endpoint", async (context) => {
