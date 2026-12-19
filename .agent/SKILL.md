@@ -10,11 +10,12 @@ Use this file to choose the smallest relevant project guidance. Do not read ever
 ## Required First Reads
 
 1. Read `.agent/AGENT_README.md` every turn.
-2. Read this file when starting a new task, recovering context, or routing is unclear.
+2. Use this index for cross-layer work, context recovery or unclear routing. For a clear task, go straight to its guide.
 3. Read `.agent/docs/README.md` only when common/develop/research ownership is unclear.
 
 ## Selective Reads
 
+- `.agent/docs/develop/manager.md`: Linux Manager, review console, Worker capabilities, shared runtime and evaluation.
 - `.agent/docs/common/working_principles.md`: cross-scenario facts, time, collaboration, and tool boundaries.
 - `.agent/docs/develop/development_rule.md`: code, tests, directories, docs, data, logs, references, temp files, or dependencies.
 - `.agent/docs/develop/development_report_rule.md`: development plans, progress tracking, or development summaries.
@@ -51,8 +52,8 @@ Use this file to choose the smallest relevant project guidance. Do not read ever
 | Development progress or plan tracking | `.agent/docs/develop/development_report_rule.md` | Also read the plan being updated. |
 | Data source or database work | `docs/modules/README.md` and the owning module doc | Inspect `src/data_src/`, `src/data_store/`, and the owning module under `src/tests/`. |
 | Unit tests or CI | `.agent/docs/develop/development_rule.md` | Inspect `src/tests/run_all_unit_tests.py`, `src/tests/<module>/`, and `.github/workflows/`. |
-| Agent rule changes | `.agent/SKILL.md` | Inspect `.agent/AGENT_README.md` and the owning `.agent/docs/` file. |
-| 任意研究问题 | `.agent/docs/research/question_routing.md` | 按其标准流程和任务流程表走；用到的命令先看 `--help`，按输出的 `next_actions` 继续。 |
+| Agent rule changes | `.agent/AGENT_README.md` and the owning guide | Verify project facts against source; check research links with `test_agent_guidance_structure`. |
+| IDE 投研 | `.agent/docs/research/question_routing.md` | 依据路由状态和用户意图选择专题；裸代码先按冷启动判断意图。 |
 | 例行巡检与维护 | `routine --user-id <id>`（默认只读） | 需要结算/刷新时先看帮助并显式 `--mode maintain`，按 `next_actions` 继续。 |
 | 计划登记、全局时间表、待办执行、按计划回顾 | `.agent/docs/research/playbooks/execution_plans.md` | 先查日历和原计划，再处理或修订，不只在报告里留下承诺。 |
 | 新对话只给代码或名称 | `.agent/docs/research/cold_start_intake.md` | 身份、目标或当前公共入口存在实质歧义时只问最小问题。 |
@@ -72,9 +73,11 @@ Use this file to choose the smallest relevant project guidance. Do not read ever
 - If a choice changes future project behavior, ask before changing rules, schema, provider semantics, dependencies, CI, or persistent data layout.
 - Prefer the smallest useful change. Do not add speculative providers, compatibility layers, placeholder credentials, or unrelated schema fields.
 - Research 的确定流程必须通过公共编排服务或 CLI；缺入口时修复入口，不允许 Agent 临时手工拼装。
-- Agent 指引只给流程和动作；字段、口径和读法在 CLI `--help`、命令输出和文档字符串里（规则见 `.agent/docs/develop/development_rule.md`“Agent 指引”）。
+- 指引说明项目归属、关键约束和验证方法。字段、口径和读法查 CLI `--help`、命令输出和文档字符串。指引维护见 `.agent/docs/develop/development_rule.md`。
 
-## Common Development Request
+## Roadmap Development
+
+Use this sequence when advancing the development plan. For a scoped fix, follow the owning module and its tests. Manager and shared runtime checks are in `.agent/docs/develop/manager.md`.
 
 1. Read `docs/modules/README.md`, then the current relevant development plan.
 2. Confirm which representative questions in `docs/long_term/长期愿景.md` the change serves, which system module in `docs/long_term/系统模块总图.md` it touches, and which layer in `.agent/docs/develop/architecture.md` it belongs to.

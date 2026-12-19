@@ -197,7 +197,7 @@ def _recipe(asset: Asset, as_of: str, database: Path) -> dict:
         executor = RecipeExecutor(router=router, single_asset=runner, ledger=container.ledger)
         return {"latest_cached_dates": coverage, "stock_coverage_at_cutoff": bar_checks,
             "recipe": executor.run(request).to_dict(),
-                "limitation": "Offline anonymous baseline, not a final decision. Historical coverage is replayed without a freshness guarantee. Dated Shenwan peers and benchmark only; default asset profile, no growth classification, personal context or persistent handoff."}
+                "limitation": "Offline anonymous baseline, not a final decision. Check individual steps, baseline_status, gaps and cached dates. Historical coverage is replayed without a freshness guarantee. Dated Shenwan peers and benchmark only; default asset profile, no growth classification, personal context or persistent handoff."}
 
 
 def snapshot(request: dict, database: Path = DATABASE) -> dict:
@@ -235,7 +235,7 @@ def snapshot(request: dict, database: Path = DATABASE) -> dict:
         raise ValueError("invalid limit")
     if not isinstance(start, str) or date.fromisoformat(start).isoformat() != start or start > end:
         raise ValueError("invalid date range")
-    result["start"] = start
+    result.update(start=start, limit=limit)
     if kind == "events":
         from contextlib import closing
         from src.daily_data.information_repository import InformationRepository
@@ -257,6 +257,7 @@ def snapshot(request: dict, database: Path = DATABASE) -> dict:
         rows = [{"id": item.item_id, "title": item.title, "published_on": item.published_on,
                  "publisher": item.publisher, "url": item.url, "source": item.source} for item in items]
         result["query"] = query
+        result["limitation"] = "Google News title matches are leads, not independent confirmation. Verify the original source."
     elif kind == "prices":
         bars = SQLiteDataStore(database, read_only=True).get_stock_daily_bars(symbol, start, end)
         bars.sort(key=lambda bar: bar["trade_date"], reverse=True)
@@ -271,11 +272,15 @@ def snapshot(request: dict, database: Path = DATABASE) -> dict:
             start_date=start, end_date=end, as_of_date=end,
         )
         result.update(dataset=dataset, field=field)
+        result["limitation"] = "Dates select reporting periods disclosed by as_of. Compare scope, units and revisions before combining values."
         rows = [{"report_period": point.report_period, "published_at": point.published_at,
                  "value": str(point.normalized_value), "scope": point.value_scope.value,
                  "unit": point.unit, "currency": point.currency, "source": point.source, "revision": point.revision}
                 for point in reversed(points[-(limit + 1):])]
-    return {**result, "rows": rows[:limit], "has_more": len(rows) > limit, "gap": None if rows else "no_cached_match"}
+    has_more = len(rows) > limit
+    if has_more:
+        result["next_actions"] = ["More cached matches exist. Narrow the date range or increase limit before drawing conclusions about the full window."]
+    return {**result, "rows": rows[:limit], "has_more": has_more, "gap": None if rows else "no_cached_match"}
 
 
 if __name__ == "__main__":

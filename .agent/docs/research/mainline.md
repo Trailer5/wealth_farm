@@ -1,11 +1,11 @@
 # 单标的研究主线
 
-标的类问题（评价一个标的、要不要买、何时、买多少）的标准流程，由 `question_routing.md` 分流到这里。三个决策（是否、何时、多少）分开回答，不合成总分；不能回答时说明阻塞，不伪造精确结论。方法读 `agent_charter.md` 和 `user_decision_model.md`。
+由 `question_routing.md` 分流到这里。是否、何时、多少分开判断，不合成总分。按用户的问题决定研究深度，不能回答时说明阻塞，不伪造精确结论。分析职责见 `agent_charter.md`，决策范围不清时查 `user_decision_model.md`。
 
 ## 一、基础研究
 
-1. 新对话只给代码或名称：先按 `cold_start_intake.md` 做最小澄清。
-2. 请求：`subject_type=asset`，`intents=["evaluate"]`（要决定时加 `"decide"`），带 `user_id`（会保存决策简报）。`route` → `run-recipe`。
+1. 新对话只给代码或名称：按 `cold_start_intake.md` 判断意图，只在有实质歧义时澄清。只求理解时解释标的、收益来源与风险，不自动进入仓位或发布流程。
+2. 评价请求：`subject_type=asset`，`intents=["evaluate"]`（要决定时加 `"decide"`），带 `user_id`（会保存决策简报）。按 `question_routing.md` 执行 `route` → `run-recipe`；已有同一请求的有效结果时直接看基础步骤，不重复执行。
 3. 看基础步骤的结果：
    - `complete` / `partial`：从 artifacts 取 `workflow_run_id`、`decision_brief_id`，进入第二节；partial 先判断缺口阻塞哪个决策轨道。
    - `blocked` / `needs_input`：照实转述原因，按 `next_actions` 处理（如周期资源公司改用 `run-single`，见 `run-single --help`）；不手工补算。
@@ -13,21 +13,18 @@
 
 ## 二、探索
 
-5. 读 `exploration_playbook.md`（假设、反证、轮次和门禁），写调用脚本按 `exploration_api.md`。
-6. 建会话：`container.exploration.start_from_handoff(...)`，传入该 workflow run 的决策简报。
-7. 每一轮：为开放问题建 `ResearchQueryPlan` → `container.queries.execute(...)` → 记一轮（结构化发现、证据、假设影响、下一问题）。
-8. 只在范围、目标、约束或用户选择会改变结论时问用户（`user_context_questions.md`）。
-9. 三轨问题闭环后先在内存里装配三轨看 `assembly_gaps`，无误再 `mark_ready`。
-   - 装配何时与多少之前跑 `market-pricing --symbol <代码> --benchmark <行业 ETF> --fair-low <元> --fair-high <元>`（合理区间取自本次研究）：买入、加仓、减持的时点与数量按其 `plan_reading` 拆成估值仓与信念仓，信念仓的条件用 `signposts`；`gaps` 写进局限。
+需要决策研究时，从同一用户、同一 workflow 的未决问题继续。已有会话用 `resume_for_workflow`；首次用 `container.exploration.start_from_handoff(...)` 绑定决策简报。调用示例见 `exploration_api.md`。
+
+围绕可能改变判断的分歧查证。项目查询通过 `ResearchQueryPlan` 和 `container.queries.execute(...)` 绑定开放问题。一次查询不等于一轮探索；综合证据后记录发现、假设影响和下一步。反证与停止条件见 `exploration_playbook.md`，只查当前轨道需要的输入。需要用户取舍时查 `user_context_questions.md`。
 
 ## 三、装配与发布
 
-10. 是否：`container.suitability.assemble(...)`；何时：`container.entry.assemble(...)`；多少：先由 `container.portfolio_risk` 保存或读取 mandate、组合估值和约束快照，再 `container.position.assemble(...)`。
-11. 写报告叙事输入（三情景、证据引用、复查日），按 `final_report_contract.md`。
-12. `container.final_decision.assemble_and_publish(...)`；持仓复核还要传 `exit_plan`。复查不通过不发布，按复查结果修正。
-13. 发布后三轨判断自动入账；入账状态为 `pending_replay` 时运行 `replay-ledger`。
-14. 用户要后续监测：`container.monitoring.prepare(...)` → 用户确认具体候选 → `confirm_and_activate(...)`。
-15. 买入或继续持有的结论：把论点写成 InvestmentThesis，`record-thesis` 入账。
+1. 是否：`container.suitability.assemble(...)`。装配何时与多少前跑 `market-pricing --symbol <代码> --benchmark <行业 ETF> --fair-low <元> --fair-high <元>`。合理区间取自本次研究，缺依据时不编造。买入、加仓、减持按 `plan_reading` 区分估值仓与信念仓，信念仓条件看 `signposts`，`gaps` 写进局限。
+2. 何时：`container.entry.assemble(...)`。多少：由 `container.portfolio_risk` 读取或保存已确认的 mandate、组合估值和约束快照，再 `container.position.assemble(...)`。缺少正式输入时保留不可用原因。
+3. 检查三轨试装配的 `assembly_gaps`。仍需调查就回到探索；确认无需补充后才 `mark_ready` 锁定会话。已锁定的会话不重复锁定。
+4. 按 `final_report_contract.md` 准备三情景、证据引用和复查日。用锁定后的会话调用 `container.final_decision.assemble_and_publish(...)`；持仓复核还要传 `exit_plan`。复查不通过不发布。
+5. 发布后三轨判断自动入账；状态为 `pending_replay` 时运行 `replay-ledger`。买入或继续持有时把论点写成 InvestmentThesis，`record-thesis` 入账。
+6. 用户要后续监测：`container.monitoring.prepare(...)` → 用户确认具体候选 → `confirm_and_activate(...)`。
 
 ## 四、标的发现
 

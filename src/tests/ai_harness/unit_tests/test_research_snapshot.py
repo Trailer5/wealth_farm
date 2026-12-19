@@ -43,7 +43,11 @@ class ResearchSnapshotTest(unittest.TestCase):
         leads = snapshot(dict(self.window, kind="news", query="Sample"), self.database)
         self.assertEqual(prices["rows"][0]["trade_date"], "2024-04-11")
         self.assertTrue(prices["has_more"])
+        self.assertEqual(prices["limit"], self.window["limit"])
+        self.assertTrue(prices["next_actions"])
         self.assertEqual([row["published_on"] for row in leads["rows"]], ["2024-04-11"])
+        self.assertIn("original source", leads["limitation"])
+        self.assertNotIn("next_actions", leads)
         self.assertNotIn("private", json.dumps([prices, leads]))
 
     def test_event_leads_are_dated_prioritized_and_scoped(self):
@@ -56,7 +60,10 @@ class ResearchSnapshotTest(unittest.TestCase):
         asset = Asset("asset:fixture", "stock", "600519", "甲公司", "cn_a", "sh")
         master.register_asset(asset, source="fixture", raw_symbol="600519")
         query = dict(self.window, kind="events", symbol="600519")
-        self.assertEqual(snapshot(query, self.database)["gap"], "information_cache_missing")
+        missing = snapshot(query, self.database)
+        self.assertEqual(missing["gap"], "information_cache_missing")
+        self.assertEqual(missing["limit"], query["limit"])
+        self.assertNotIn("next_actions", missing)
         items = [
             DisclosureDocument("d1", "600519", "关于终止回购及回复问询函的公告", "2024-04-10",
                                None, "cninfo", "https://example.org/d1"),
@@ -79,7 +86,11 @@ class ResearchSnapshotTest(unittest.TestCase):
         self.assertTrue(limited["has_more"])
         self.assertEqual(limited["rows"][0]["topics"], ["buyback", "regulatory"])
         self.assertEqual(limited["rows"][0]["url"], items[0].file_url)
-        rows = snapshot(dict(query, limit=10), self.database)["rows"]
+        complete = snapshot(dict(query, limit=10), self.database)
+        self.assertEqual(complete["limit"], 10)
+        self.assertFalse(complete["has_more"])
+        self.assertNotIn("next_actions", complete)
+        rows = complete["rows"]
         self.assertEqual([row["information_type"] for row in rows], ["disclosure", "research_report", "news"])
         self.assertEqual(rows[1]["topics"], ["earnings_change"])
         self.assertEqual(rows[2]["relation_status"], "candidate")
@@ -101,7 +112,10 @@ class ResearchSnapshotTest(unittest.TestCase):
             Decimal("123.45"), "123.45", "CNY", "元", "fixture",
         )])
         query = dict(self.window, kind="financials", symbol="600519", dataset="stock_income_statements", field="revenue")
-        self.assertEqual(snapshot(query, self.database)["gap"], "no_cached_match")
+        empty = snapshot(query, self.database)
+        self.assertEqual(empty["gap"], "no_cached_match")
+        self.assertIn("reporting periods", empty["limitation"])
+        self.assertNotIn("next_actions", empty)
         query["as_of"] = "2024-04-16"
         self.assertEqual(snapshot(query, self.database)["rows"][0]["value"], "123.45")
         route = snapshot(dict(kind="route", symbol="600519", as_of="2024-04-16"), self.database)["routing"]

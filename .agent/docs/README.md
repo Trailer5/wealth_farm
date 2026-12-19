@@ -9,6 +9,7 @@
 ## develop
 
 - `develop/development_rule.md`：项目组织、代码、测试、数据和版本规则。
+- `develop/manager.md`：Linux Manager、审阅控制台、Worker、共享运行时与评测。
 - `develop/development_report_rule.md`：短期计划、tracking 和开发汇报。
 - `develop/architecture.md`：分层、依赖方向、模块归属和新能力放置。
 
@@ -35,7 +36,7 @@
 
 1. 先读最小相关目录。
 2. 开发任务不加载 research 全套。
-3. 研究任务先读 `research/question_routing.md` 路由；标的类问题从 `research/mainline.md` 开始。
+3. IDE 投研按 `research/question_routing.md` 路由；裸代码先用 `research/cold_start_intake.md` 判断意图，单标的按 `research/mainline.md` 接续。
 4. 确定流程由代码编排，Agent 不手工串联服务。
 5. 只按当前场景读取专题文件，不一次加载 research 全套。
-6. 指引只给流程和动作；字段、口径和读法看命令的 `--help`、输出和文档字符串。
+6. 指引说明项目事实和必要约束；字段、口径和读法看命令的 `--help`、输出和文档字符串。

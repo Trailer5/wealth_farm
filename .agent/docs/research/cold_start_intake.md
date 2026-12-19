@@ -6,14 +6,9 @@
 
 问题没有指向具体标的（如整体市场、行业、宏观观点、策略或组合）时，不使用本指引，改读 `question_routing.md`。
 
-## 固定读取顺序
+## 何时查其他指引
 
-1. `mainline.md`：确认完整研究状态机。
-2. 本文件：确定冷启动动作。
-3. `user_decision_model.md`：识别是否、时点、仓位三个决策轨道。
-4. `profile_routing.md`：确定当前可执行的资产、profile、问题和时间尺度。
-5. `project_capability_map.md`：确认公共能力与明确缺口。
-6. 按任务读取 `research_strategy_playbook.md`、`exploration_playbook.md` 和 `final_report_contract.md`。
+先判断意图，再按 `question_routing.md` 处理请求。身份有歧义时停在澄清，不提前准备报告。决策范围不清看 `user_decision_model.md`；资产分类不符看 `profile_routing.md`；入口或能力不明看 `project_capability_map.md`。已有基础包且需要深入判断时，从 `mainline.md` 的探索阶段继续。
 
 ## 代码单独输入
 

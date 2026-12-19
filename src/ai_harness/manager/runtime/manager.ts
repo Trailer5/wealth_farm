@@ -23,7 +23,7 @@ import { DeliveryStore, reviewDelivery } from "./delivery.ts";
 import { projectGatewayEnv, usesGateway } from "./gateway.ts";
 import { localNotifier, readLocalNotices } from "./local-notices.ts";
 import { hostReplayRegistry } from "./replay.ts";
-import { localResearchTool } from "./research.ts";
+import { localResearchTool, RESEARCH_EVIDENCE } from "./research.ts";
 import { createLocalModel, createReporterModel, inspectWorkspaceSession } from "./run.ts";
 import { withWorkProgram, workProgramPython } from "./work-program.ts";
 
@@ -65,9 +65,13 @@ export function managerSession(root: string, config: HostConfig, env: Env, log: 
 export function createFullManagerCycle(options: Omit<ModelCycleOptions, "reporterModel">, config: HostConfig, env: Env): CycleRunner {
   const environment = options.environment ?? { name: "manager", sections: [] };
   return createModelCycle({ runtimeStatus: true, ...options, environment: { ...environment,
+    sections: config.manager?.localResearch ? [...environment.sections, {
+      title: "Public research evidence", lines: ["You and dispatched workspace Workers have the same public research tool.", ...RESEARCH_EVIDENCE],
+    }] : environment.sections,
     tools: [...(options.environment?.tools ?? []), createWorkingContextTool<ManagerToolContext>(),
       ...(config.manager?.localResearch ? [localResearchTool<ManagerToolContext>()] : [])], reportInstructions: [
     "Write the owner report in Chinese. Lead with the decision, action or material risk. Separate verified evidence from uncertainty; never invent deadlines or urgency.",
+    "For investment research, preserve the prior judgment, what changed and why, and any supplied counterevidence or review trigger. Keep dates, units and source references with the claims they support. Do not turn a research lead into a trade recommendation.",
     ...(options.environment?.reportInstructions ?? []),
   ] }, reporterModel: createReporterModel(config, env, options.lightModel ?? options.model) });
 }
@@ -123,6 +127,26 @@ function healthSources(manager: ReturnType<typeof requireManager>) {
   } }));
 }
 
+export function wealthFarmEnvironment(config: HostConfig, configFile: string) {
+  const manager = requireManager(config);
+  const repository = config.repository;
+  const landing = repository && !manager.workProgram && manager.landTests.length > 0;
+  return {
+    ...managerEnvironment(config, configFile),
+    name: "wealth-farm",
+    sections: [{ title: "Wealth Farm", lines: [
+      `You support ${manager.owner}'s investment research. The owner decides and executes trades. Investigate only within the owner's authorization.`,
+      "The local review console and owner-review record feedback. Saving a review does not wake the Manager, merge code or execute a plan. A blank handoff is not approval.",
+      ...(repository ? [
+        "Developer works on a committed snapshot, not the live installation. Cite the local agent/* branch from changes.patch, not a sandbox branch. Do not push or deploy.",
+        "A code deliverable needs accepted independent review and trusted host replay for the exact commit before report delivery, landing, or merging. Verify the recorded outcome before claiming a merge.",
+      ] : ["No repository is configured; workspace tasks cannot deliver code branches."]),
+      ...(landing ? [`land_changes accepts only added or modified tests under ${manager.landTests.join(", ")}.`] : []),
+      ...manager.environment,
+    ] }],
+  };
+}
+
 async function createHost(config: HostConfig, configFile: string, env: Env, log: Log, onRunDisabled: () => void) {
   const manager = requireManager(config);
   const repository = config.repository;
@@ -140,15 +164,14 @@ async function createHost(config: HostConfig, configFile: string, env: Env, log:
   }
   const model = await createLocalModel(config, env);
   const lightModel = (config.lightModel || usesGateway(env)) ? await createLocalModel(config, env, true) : undefined;
-  const environment = managerEnvironment(config, configFile);
+  const environment = wealthFarmEnvironment(config, configFile);
   const gitHub = manager.publicGitHub && !reportOnly && !trialWorkers;
   const { CREDENTIALS_DIRECTORY: credentialsDirectory, WEALTH_FARM_WORKER_GITHUB_CREDENTIALS: _workerCredentials, ...workerEnv } = env;
   const cycleOptions = {
     model, lightModel, traceDirectory: store.paths.cycles, contextBudget: localRunBehavior(config).contextBudget,
     environment: { ...environment, sections: [
-      ...environment.sections.map((section) => ({ ...section, lines: section.lines.map((line) => line.replace(AGENT_ENTRY, ENTRY)) })),
+      ...environment.sections,
       { title: "Wealth Farm work inputs", lines: [
-        ...(manager.localResearch && !reportOnly && !trialWorkers ? ["You and dispatched workspace Workers can read dated public cache entries with read_local_research. Check dates, distinguish providers and report stale or missing coverage. No live refresh or private portfolio access is granted."] : []),
         manager.calendarWork && !reportOnly ? "The active host supports approved read-only review requirements attached by the owner through calendar-publish. Use the live projection, not the delivery checkout, to check freshness and approval. If there are no approved requirements, retain the exact blocker in notes and move on. Ask for a brief once only if it meets the Owner reporting threshold; do not dispatch a Worker solely to rediscover the live input mechanism."
           : "Calendar work input is disabled. A missing calendar is not an empty calendar; continue with other authorized duties.",
         gitHub ? "Public GitHub investigation does not depend on calendar or owner handoffs. Delegate scoped work to Workers: search_public_github and inspect_public_github for discovery, read_public_github for source and license text pinned to one commit. Never instruct a Worker to use anonymous curl, git, or a different route to GitHub. The Manager scopes, dispatches and reviews results; it does not fetch sources. Honor a rate limit on the credential that was used. A prior anonymous failure is not evidence that the authenticated tool is limited."
@@ -157,17 +180,15 @@ async function createHost(config: HostConfig, configFile: string, env: Env, log:
           : "No local owner notice delivery is enabled in this mode.",
       ] },
       { title: "Wealth Farm Owner reporting threshold", lines: [
-        "Deliver a verified Owner report when at least one applies: (1) the Owner has a material decision to make; (2) the Owner needs to take a concrete action; (3) withholding a verified result would create a specific material risk, missed deadline, or consequential misunderstanding. This applies to for-info, monitoring, and replacements as well. If none applies, do not draft or publish.",
-        "Lead with the exact decision and your recommendation, the exact action and when it is needed, or what would go wrong if the Owner did not know. State the evidence and any real deadline. Do not invent decisions, actions, or urgency to justify publishing.",
-        "Keep progress updates, Worker acceptances, and technical findings that do not meet this threshold in task artifacts, duty records, or internal notes. Report a blocker only when there is a concrete Owner action or a material consequence that has not already been communicated; do not repeat unchanged blockers. Do not send a notice as a workaround. An elapsed information-report interval allows timing, not publication by itself.",
+        "Draft and publish verified results only for a material Owner decision, a concrete Owner action, or a specific risk of harm, missed deadline or consequential misunderstanding if left unsaid. This includes monitoring, replacements and information-only reports. A time window is not a reason to report.",
+        "Give the recommendation, required action or consequence with evidence and any real deadline. Keep routine progress, task acceptance and unchanged blockers internal. Escalate a blocker only for a new material consequence or required Owner action. Never invent urgency or bypass the threshold with a notice.",
       ] },
       { title: "Wealth Farm delivery policy", lines: [
         ...(workProgram ? [
           "Wealth Farm code improvement is standing work, independent of calendar and portfolio inputs. Turn a reproducible research defect with a concrete impact into one bounded Developer task in the isolated delivery repository. Specify the affected behavior, a failing check, the smallest permissible change, and a focused regression check. A static audit is a lead, not a code deliverable.",
           "Develop only Wealth Farm-owned code. Do not modify agent_loop/ or propose delivery of changes to it; record upstream findings as suggestions for the owner. Do not automatically merge, publish externally, deploy, or expand permissions. If the test environment cannot run the failing check, retain the exact prerequisite and defer that task rather than revisiting the same static evidence.",
         ] : []),
-        "A code deliverable needs accepted independent review and trusted host replay for the exact commit before report delivery, landing, or merging.",
-        "Use accept_partial to retain useful evidence without accepting a failed, interrupted or capped run as a finished deliverable. Retry a narrowed verifiable attempt or abandon with a precise blocker when warranted; accepting a finished run does not mean an experiment passed. Do not reassign the same unaltered static check merely to show activity.",
+        "accept_partial retains evidence, not a completed delivery. Acceptance does not prove an experiment passed. Retry only when a changed condition or narrower question makes verification possible; otherwise record the blocker.",
       ] },
     ] },
   };

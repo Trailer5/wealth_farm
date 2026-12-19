@@ -15,13 +15,13 @@ import { withCalendarWork } from "../../../ai_harness/manager/runtime/calendar.t
 import { initializeManagerBrief, inspectUpgradeLayout, parseHostConfig, readHostConfig } from "../../../ai_harness/manager/runtime/config.ts";
 import { DeliveryStore, recordOwnerReview, reviewDelivery } from "../../../ai_harness/manager/runtime/delivery.ts";
 import { localNotifier, readLocalNotices } from "../../../ai_harness/manager/runtime/local-notices.ts";
-import { createFullManagerCycle, createReportOnlyCycle, createTrialWorkerCycle, fullManagerSettings, managerMain, managerSession, systemdUnit, trialWorkerSettings } from "../../../ai_harness/manager/runtime/manager.ts";
+import { createFullManagerCycle, createReportOnlyCycle, createTrialWorkerCycle, fullManagerSettings, managerMain, managerSession, systemdUnit, trialWorkerSettings, wealthFarmEnvironment } from "../../../ai_harness/manager/runtime/manager.ts";
 import { projectGatewayEnv } from "../../../ai_harness/manager/runtime/gateway.ts";
 import { history } from "../../../ai_harness/manager/runtime/history.ts";
 import { executeOwnerReview } from "../../../ai_harness/manager/runtime/owner-review.ts";
 import { AuthenticatedGitHubEgress, publicGitHubTools, readPublicGitHubToken } from "../../../ai_harness/manager/runtime/public-github.ts";
 import { hostReplayRegistry } from "../../../ai_harness/manager/runtime/replay.ts";
-import { createLocalModel, createReporterModel, inspectWorkspaceSession, managerWorkerContext, parseRunRequest, startLocalRun } from "../../../ai_harness/manager/runtime/run.ts";
+import { committedProjectRules, createLocalModel, createReporterModel, inspectWorkspaceSession, managerWorkerContext, parseRunRequest, startLocalRun } from "../../../ai_harness/manager/runtime/run.ts";
 import { withWorkProgram } from "../../../ai_harness/manager/runtime/work-program.ts";
 
 test("Linux Manager isolates project model settings and service state", async (context) => {
@@ -351,11 +351,14 @@ test("a resumed Manager workspace checks the dispatch chain and keeps history wi
   context.after(() => rm(root, { recursive: true, force: true }));
   const config = parseHostConfig({ dataDir: "state", model: { model: "fixture", baseUrl: "http://127.0.0.1:1/v1" } }, root);
   const completed: string[] = [];
+  let previousTask: string | undefined;
   async function dispatch(managerRunId: string, write: boolean, continuedFromRunId?: string, managerTaskId = "T-0001") {
     const request = parseRunRequest({ input: "Check the evidence.", sessionId: "fixture-session", managerTaskId, managerRunId, continuedFromRunId });
+    let instructions = "";
     const run = await startLocalRun(config, request, {
       signal: context.signal, env: {},
       model: { async generate(input) {
+        instructions = JSON.stringify(input.messages.filter(message => message.role === "system"));
         assert.deepEqual(input.messages.filter(message => message.role === "assistant").map(message => message.content), completed);
         return { content: managerRunId, toolCalls: [], finishReason: "stop" };
       } },
@@ -370,6 +373,16 @@ test("a resumed Manager workspace checks the dispatch chain and keeps history wi
     const lines = [];
     for await (const line of runStream(run, run.runId)) lines.push(line);
     assert.ok(lines.some(line => line.kind === "result" && line.status === "completed"));
+    if (previousTask) {
+      assert.ok(instructions.includes(`Resumed workspace for ${managerTaskId}.`));
+      assert.ok(instructions.includes(`Previous task: ${previousTask}.`));
+      if (write) assert.doesNotMatch(instructions, /previous-output-/);
+      else assert.ok(instructions.includes(`/workspace/previous-output-${run.runId}`));
+    } else {
+      assert.doesNotMatch(instructions, /Resumed workspace|previous-output-/);
+    }
+    if (!write) await rm(path.join(run.workspacePath, "output"), { recursive: true, force: true });
+    previousTask = managerTaskId;
     completed.push(managerRunId);
     return lines.filter(line => line.kind === "artifact").map(line => line.name);
   }
@@ -617,8 +630,9 @@ test("only opted-in full Manager and dispatched workspace Workers get public cac
   for (const localResearch of [false, true]) {
     const config = parseHostConfig({ dataDir: root, network: false, model: { model: "fixture", baseUrl: "http://127.0.0.1:1/v1" },
       manager: { localResearch } }, root);
-    const cycle = createFullManagerCycle({ model: { async generate({ tools }) {
+    const cycle = createFullManagerCycle({ model: { async generate({ tools, messages }) {
       assert.equal(tools.some(tool => tool.name === "read_local_research"), localResearch);
+      assert.equal(JSON.stringify(messages).includes("read_local_research"), localResearch);
       return { content: "Done", finishReason: "stop", toolCalls: [] };
     } } }, config, {});
     const result = await cycle({ cycleId: "fixture", ops, background: "", sections: [], situation: "Check tools", signal: context.signal });
@@ -629,8 +643,10 @@ test("only opted-in full Manager and dispatched workspace Workers get public cac
       }) });
       const run = await startLocalRun(config, request, { signal: context.signal,
         env: { WEALTH_FARM_TRIAL_WORKERS: mode === "trial" ? "1" : "0", WEALTH_FARM_REPORT_ONLY: mode === "report" ? "1" : "0" },
-        model: { async generate({ tools }) {
+        model: { async generate({ tools, messages }) {
           assert.equal(tools.some(tool => tool.name === "read_local_research"), localResearch && mode === "full");
+          assert.equal(JSON.stringify(messages).includes("read_local_research"), localResearch && mode === "full");
+          assert.doesNotMatch(JSON.stringify(messages), /committed delivery snapshot/);
           return { content: "Done", finishReason: "stop", toolCalls: [] };
         } },
       });
@@ -641,11 +657,52 @@ test("only opted-in full Manager and dispatched workspace Workers get public cac
   }
 });
 
+test("Developer loads the pinned owner guide on demand even after HEAD changes", async context => {
+  await mkdir(path.resolve("temp"), { recursive: true });
+  const root = await mkdtemp(path.resolve("temp/owner-guide-"));
+  context.after(() => rm(root, { recursive: true, force: true }));
+  const git = (...args: string[]) => execFileSync("git", ["-C", root, "-c", "commit.gpgsign=false",
+    "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", ...args]);
+  git("init", "-q");
+  const development = ".agent/docs/develop/development_rule.md";
+  for (const [file, body] of Object.entries({ "src/ai_harness/manager/config.example.json": "{}",
+    ".agent/AGENT_README.md": "owner memo", ".agent/docs/common/working_principles.md": "owner principles",
+    [development]: "original development details" })) {
+    await mkdir(path.dirname(path.join(root, file)), { recursive: true });
+    await writeFile(path.join(root, file), body);
+  }
+  git("add", ".");
+  git("commit", "-qm", "Owner guidance");
+  const pinned = await committedProjectRules(root);
+  assert.ok(pinned);
+  assert.match(pinned.rules, /owner memo[\s\S]*owner principles/);
+  assert.ok(pinned.rules.includes(pinned.guide.name));
+  assert.doesNotMatch(pinned.rules, /original development details/);
+  git("rm", "-q", development);
+  git("commit", "-qm", "Remove development guide");
+  assert.match((await pinned.guide.execute()).content, /original development details/);
+  await assert.rejects(committedProjectRules(root), /Missing or invalid committed/);
+});
+
+test("Manager describes local review and only advertises enabled test landing", () => {
+  for (const workProgram of [false, true]) {
+    const config = parseHostConfig({ dataDir: "state", model: { model: "fixture", baseUrl: "http://127.0.0.1:1/v1" },
+      repository: { path: "repo" }, manager: { workProgram, environment: ["owner preference"], landTests: ["tests/"] } }, tmpdir());
+    const environment = wealthFarmEnvironment(config, "fixture");
+    const instructions = environment.sections.flatMap(section => section.lines).join("\n");
+    assert.match(instructions, /owner-review/);
+    assert.match(instructions, /owner preference/);
+    assert.doesNotMatch(instructions, /manager review|by editing them/);
+    assert.equal(instructions.includes("land_changes"), !workProgram);
+    assert.ok(environment.tools?.length);
+  }
+});
+
 test("formal inputs distinguish the live deployment from a Worker checkout", () => {
   const config = parseHostConfig({ dataDir: tmpdir(), model: { model: "fixture", baseUrl: "http://127.0.0.1:1/v1" },
     manager: { calendarWork: true, publicGitHub: true } }, tmpdir());
-  assert.deepEqual(managerWorkerContext(config, {}), []);
-  const instructions = managerWorkerContext(config, { managerTaskId: "T-0001" }, true).join("\n");
+  assert.deepEqual(managerWorkerContext(config, { agent: "workspace" }), []);
+  const instructions = managerWorkerContext(config, { agent: "developer", managerTaskId: "T-0001" }, true).join("\n");
   assert.match(instructions, /not the live Manager installation/);
   assert.match(instructions, /owner-approved requirements.*calendar-publish.*exact deadline.*validity expiry/);
   assert.doesNotMatch(instructions, /Windows owner|-CalendarBriefFile/);

@@ -1,10 +1,12 @@
 # 研究问题：标准流程
 
-所有研究问题都从这里开始。本文只给流程和动作；字段、示例和结果读法在各命令的 `--help` 与输出里（`next_actions`、`gaps`、`notes`、`limitations`），用到哪个命令先看它的 `--help`。
+这里是 IDE 投研入口。新对话只给标的代码或名称，先按 `cold_start_intake.md` 判断意图。后续追问先核对已有请求、截止日和产物，范围或证据变化时再重做受影响的步骤。
+
+Manager 的 `read_local_research` 是另一条路径：只读公开缓存，匿名配方不带个人上下文。不要把下面的本地用户、数据库、归档或计划写入权限推给 Worker。能力边界见 `.agent/docs/develop/manager.md`。
 
 ## 一、环境
 
-1. PowerShell 先执行 `[Console]::OutputEncoding=[Text.Encoding]::UTF8; $env:PYTHONIOENCODING="utf-8"; $env:PYTHONPATH="."`。
+1. Linux 在项目根目录使用 `.venv/bin/python` 或已激活的项目环境。仅在 PowerShell 下设置 `[Console]::OutputEncoding=[Text.Encoding]::UTF8; $env:PYTHONIOENCODING="utf-8"; $env:PYTHONPATH="."`。
 2. 命令写作 `python -m src.research_orchestration.cli <命令>`，默认数据库 `data/database/wealth_farm.sqlite3`；机器消费可加 `--envelope`，参数发现先用 `--describe <命令>` 或对应 `--help`。
 3. stderr 另存文件（`2> temp/<任务>/x.err`），不要丢弃；脚本先写进 `temp/` 再运行，带 `if __name__ == "__main__":`。
 
