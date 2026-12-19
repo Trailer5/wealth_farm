@@ -2,8 +2,9 @@
 
 可独立复制的 Agent 运行时和宿主集成。目录包含 Agent 循环、模型适配、上下文管理、工具、工作区、任务编排、Manager 和 Web 后端。Web 后端返回标准 `Response` / NDJSON，由项目挂到自己的路由，不负责监听端口、登录或页面渲染。
 
+Agent Loop 的目标是让 Agent 在宿主授权的范围内自主完成任务。默认 Web Chat 不开放命令；需要开发环境时可选 OCI Full，默认复用宿主只读工具链，不要求项目准备 Linux 底本。选型前先看[能力、职责与设计取舍](docs/scope.md)。
+
 - 运行 CLI 或独立 Manager：见 [Node 宿主](node/README.md)。
-- 运行或移植两页参考界面：见 [Web 模板](web/README.md)。无需登录、模型凭据或构建即可运行本地演示。
 - 接入现有 Web 应用：从 `agent_loop/src/index.ts` 使用 `createAgentBackend` 和 `createAgentHttpHandler`。保留现有路由时可继续单独调用相同的后端方法。
 - 维护或扩展运行时：见 [源码分层](src/README.md)，从对应入口查起，不需要复制示例项目的适配器。
 - 配置内置技能或加载项目技能：见 [技能说明](skills/README.md)。
@@ -29,7 +30,7 @@ export function makeHandler(model: ModelAdapter, authorize: AgentHttpOptions["au
 
 无会话存储时，不提供 `conversationId`；续聊由调用方显式传 `history`。没有存储却请求持久会话，或同时传两者，均返回 `400`，不会启动模型。
 
-新路由可直接挂载 `createAgentHttpHandler(backend, { basePath, authorize })`，不必再实现路径分发。权限、前缀和参考页面的接法见 [Web 模板](web/README.md#移植到自己的应用)。
+新路由可直接挂载 `createAgentHttpHandler(backend, { basePath, authorize })`。宿主根据用户会话分别授权运行、查看、审阅和调度，见 [HTTP 接口](src/host/http.ts)。
 
 Manager 的 `overview/statistics/report/task/review/control/code` 由项目按权限挂载。提供 `dataDir` 后用 `manager: true` 即可访问 `dataDir/manager`；已有独立运行目录可显式传 `manager.store`。创建后端不会启动调度进程。代码预览可只配置 `manager.code`，不启用合并。需要批准时合并已审核交付，才配置 `manager.reviewRepository`；旧的 `projectRoot` 接入保持原行为，可用 `reviewRepository: false` 关闭。诊断默认不落盘；同进程 runner 可用 `trace: true` 写入 `dataDir/runs`。
 
@@ -68,7 +69,7 @@ export function startProjectWorker(options: WorkspaceWorkerOptions<WorkspaceCont
 
 1. 检查新版的 API、平台和迁移要求。独立 Node 部署从项目根运行下方预检，确认路径及符号链接目标位于替换目录之外。预检不启动服务，也不验证数据兼容性。
 2. 等待运行结束，停止使用旧代码的宿主和 Manager。备份外部配置和状态，保留旧运行时。若发布要求迁移，按版本说明在备份或副本上先验证；不能假设旧代码能读已迁移的状态。
-3. 从同一个发布包整体替换 `agent_loop/`，包括 `node/`、`web/` 和内置 `skills/`。把包内 `RELEASE.json` 随副本一起提交到接入项目，以记录版本和完整来源提交。不要从开发工作树混拷文件。
+3. 从同一个发布包整体替换 `agent_loop/`。把包内 `RELEASE.json` 随副本一起提交到接入项目，以记录版本和完整来源提交。不要从开发工作树混拷文件。
 4. 用原配置启动新版。先在临时副本验证新运行、既有会话续跑和状态读取；使用 Manager 时再检查任务、报告与产物能正常打开。通过后才切换实际宿主。
 
 ```sh

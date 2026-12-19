@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { chown, lstat, mkdir, mkdtemp, open, readdir, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { isOrphanName, isProcessAlive } from "../core/ownership.ts";
+import { mountWorkspaceVolume } from "./volume.ts";
 
 export type FileOwner = { readonly uid: number; readonly gid: number };
 
@@ -220,6 +221,7 @@ export type WorkspaceManagerOptions = WorkspaceOptions & {
   readonly root: string;
   // A persistent workspace that has grown beyond this cannot be opened again until it is removed.
   readonly maxPersistentBytes?: number;
+  readonly volumeBytes?: number;
 };
 
 export type ManagedWorkspace = {
@@ -250,7 +252,7 @@ export class WorkspaceQuotaError extends Error {
   }
 }
 
-type PersistentMetadata = { createdAt: string; lastUsedAt: string; sizeBytes: number; data: Record<string, unknown> };
+type PersistentMetadata = { createdAt: string; lastUsedAt: string; sizeBytes: number; volumeBytes?: number; data: Record<string, unknown> };
 
 const PERSISTENT_DIRECTORY = "persistent";
 
@@ -282,23 +284,48 @@ export class WorkspaceManager {
     this.#options = options;
   }
 
+  async #open(directory: string, created: boolean) {
+    const { owner, volumeBytes } = this.#options;
+    const existing = created ? undefined : await lstat(directory).catch(error => {
+      if (errorCode(error) !== "ENOENT") throw error;
+    });
+    if (!created && !existing?.isDirectory()) throw new Error("Workspace directory is missing or invalid; restore it or start a new conversation");
+    if (volumeBytes === undefined && existing?.uid === 0 &&
+        await lstat(path.join(directory, "disk.ext4")).catch(error => {
+          if (errorCode(error) !== "ENOENT") throw error;
+        })) {
+      throw new Error("Workspace requires a host with bounded volumes enabled");
+    }
+    const volume = volumeBytes === undefined ? undefined : await mountWorkspaceVolume(directory, volumeBytes, created, owner);
+    try {
+      if (!volume && created && owner) await chown(directory, owner.uid, owner.gid);
+      const workspace = await Workspace.open(volume?.root ?? directory, this.#options);
+      return { workspace, volume };
+    } catch (error) {
+      await volume?.unmount();
+      throw error;
+    }
+  }
+
   async create(label = "ws"): Promise<ManagedWorkspace> {
     const safeLabel = label.toLowerCase().replace(/[^a-z0-9-]/g, "-").slice(0, 32) || "ws";
     await mkdir(this.#options.root, { recursive: true, mode: 0o700 });
     const parent = await realpath(this.#options.root);
     // The owning pid in the name lets cleanupOrphans tell live sessions from leftovers.
     const directory = await mkdtemp(path.join(parent, `${safeLabel}-p${process.pid}-`));
-    const { owner, mountPath } = this.#options;
-    if (owner) await chown(directory, owner.uid, owner.gid);
-    const workspace = await Workspace.open(directory, { ...(owner ? { owner } : {}), ...(mountPath ? { mountPath } : {}) });
+    const { workspace, volume } = await this.#open(directory, true).catch(async error => {
+      await rm(directory, { recursive: true, force: true });
+      throw error;
+    });
     let disposed = false;
     return {
       workspace,
       async dispose() {
         if (disposed) return;
         disposed = true;
-        if (path.dirname(workspace.root) !== parent) throw new Error("refusing to remove a directory outside the workspace root");
-        await rm(workspace.root, { recursive: true, force: true });
+        if (path.dirname(directory) !== parent) throw new Error("refusing to remove a directory outside the workspace root");
+        await volume?.unmount();
+        await rm(directory, { recursive: true, force: true });
       },
     };
   }
@@ -339,6 +366,16 @@ export class WorkspaceManager {
     }
   }
 
+  async inspectPersistent(key: string) {
+    const paths = this.#persistentPaths(WorkspaceManager.persistentId(key));
+    const metadata = await this.#readMetadata(paths.metadata);
+    if (!metadata || !(await lstat(paths.directory).catch(() => null))?.isDirectory()) return undefined;
+    const holder = Number(await readFile(paths.lock, "utf8").catch(() => ""));
+    const busy = Number.isInteger(holder) && holder > 0 && isProcessAlive(holder);
+    const overQuota = this.#options.maxPersistentBytes !== undefined && metadata.sizeBytes > this.#options.maxPersistentBytes;
+    return { data: metadata.data, busy, overQuota };
+  }
+
   // Takes the single-run lock; a lock left by a process that no longer exists is taken over.
   async #lock(file: string): Promise<void> {
     for (let attempt = 0; attempt < 2; attempt += 1) {
@@ -360,21 +397,29 @@ export class WorkspaceManager {
     const paths = this.#persistentPaths(id);
     await mkdir(paths.base, { recursive: true, mode: 0o700 });
     await this.#lock(paths.lock);
+    let volume: Awaited<ReturnType<typeof mountWorkspaceVolume>> | undefined;
     try {
       const previous = await this.#readMetadata(paths.metadata);
+      if (previous && previous.volumeBytes !== this.#options.volumeBytes) {
+        throw new Error("Workspace storage configuration changed; start a new conversation or migrate it offline");
+      }
       const limit = this.#options.maxPersistentBytes;
       if (previous && limit !== undefined && previous.sizeBytes > limit) throw new WorkspaceQuotaError(previous.sizeBytes, limit);
-      const created = await mkdir(paths.directory, { mode: 0o755 }).then(
+      const created = !previous && await mkdir(paths.directory, { mode: 0o755 }).then(
         () => true,
         (error: unknown) => {
           if (errorCode(error) === "EEXIST") return false;
           throw error;
         },
       );
-      const { owner, mountPath } = this.#options;
-      if (created && owner) await chown(paths.directory, owner.uid, owner.gid);
-      const workspace = await Workspace.open(paths.directory, { ...(owner ? { owner } : {}), ...(mountPath ? { mountPath } : {}) });
-      const metadata: PersistentMetadata = previous && !created ? previous : { createdAt: now.toISOString(), lastUsedAt: now.toISOString(), sizeBytes: 0, data: {} };
+      const opened = await this.#open(paths.directory, created).catch(async error => {
+        if (created) await rm(paths.directory, { recursive: true, force: true });
+        throw error;
+      });
+      const workspace = opened.workspace;
+      volume = opened.volume;
+      const metadata: PersistentMetadata = previous ?? { createdAt: now.toISOString(), lastUsedAt: now.toISOString(), sizeBytes: 0, data: {} };
+      if (volume) metadata.volumeBytes = this.#options.volumeBytes!;
       metadata.lastUsedAt = now.toISOString();
       await writeFile(paths.metadata, JSON.stringify(metadata), { mode: 0o600 });
       let released = false;
@@ -391,7 +436,8 @@ export class WorkspaceManager {
           if (released) return;
           released = true;
           try {
-            metadata.sizeBytes = await directorySize(paths.directory);
+            await volume?.unmount();
+            metadata.sizeBytes = volume ? await volume.allocatedBytes() : await directorySize(paths.directory);
             metadata.lastUsedAt = new Date().toISOString();
             await writeFile(paths.metadata, JSON.stringify(metadata), { mode: 0o600 });
           } finally {
@@ -400,6 +446,7 @@ export class WorkspaceManager {
         },
       };
     } catch (error) {
+      await volume?.unmount();
       await rm(paths.lock, { force: true });
       throw error;
     }
@@ -435,7 +482,8 @@ export class WorkspaceManager {
     for (const name of names) {
       const id = name.slice(0, -5);
       const metadata = await this.#readMetadata(path.join(base, name));
-      entries.push({ id, lastUsed: metadata ? Date.parse(metadata.lastUsedAt) : 0, size: metadata?.sizeBytes ?? 0 });
+      const disk = metadata?.volumeBytes ? await lstat(path.join(base, id, "disk.ext4")).catch(() => undefined) : undefined;
+      entries.push({ id, lastUsed: metadata ? Date.parse(metadata.lastUsedAt) : 0, size: disk ? disk.blocks * 512 : metadata?.sizeBytes ?? 0 });
     }
     entries.sort((a, b) => a.lastUsed - b.lastUsed);
     let total = entries.reduce((sum, entry) => sum + entry.size, 0);

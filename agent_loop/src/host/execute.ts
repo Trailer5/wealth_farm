@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import type { SessionCheckpoint, WorkingSession } from "../context/session.ts";
 import {
   ConversationError, conversationTitle, resolveHistoryLimits, resolveStoredAnswerLimit, selectHistory, STALE_CLAIM_MS, storedAnswer,
   type ChatTurn, type ConversationArtifact, type ConversationStore, type HistoryLimits,
@@ -21,7 +22,9 @@ export type PreparedHostedRun = {
   readonly conversationTitle?: string;
   readonly traceFields?: Readonly<Record<string, unknown>>;
   readonly origin?: RunTraceOrigin;
-  start(context: { readonly runId: string; readonly signal: AbortSignal; readonly history: readonly ChatTurn[]; readonly trace?: RunTrace }): Promise<HostedRun>;
+  readonly sessionScope?: string;
+  readonly expectedRunId?: string;
+  start(context: { readonly runId: string; readonly signal: AbortSignal; readonly history: readonly ChatTurn[]; readonly trace?: RunTrace; readonly session?: WorkingSession }): Promise<HostedRun>;
 };
 
 export type ExecuteHostedRunOptions = {
@@ -34,7 +37,7 @@ export type ExecuteHostedRunOptions = {
   onError?(error: unknown, context: string): void;
 };
 
-type Claim = { conversationId: string; userId: string; input: string; title?: string; first: boolean; startedAt: Date };
+type Claim = { conversationId: string; userId: string; input: string; title?: string; first: boolean; startedAt: Date; checkpoint?: SessionCheckpoint };
 
 function isDelta(line: HostedRunnerLine): boolean {
   if (line.kind !== "event") return false;
@@ -47,6 +50,7 @@ async function saveExchange(store: RunConversations, claim: Claim, runId: string
   if (!result) return store.release({ conversationId, userId, runId });
   await store.complete({
     conversationId, userId, runId, input: claim.input, answer: storedAnswer(result.finalText, maxStoredAnswerChars),
+    ...(claim.checkpoint && result.status === "completed" ? { checkpoint: claim.checkpoint } : {}),
     ...(claim.first ? { title: conversationTitle(claim.title ?? claim.input) } : {}),
     run: {
       runId, status: result.status, startedAt: claim.startedAt, finishedAt: new Date(),
@@ -89,6 +93,7 @@ export async function* executeHostedRun(request: unknown, options: ExecuteHosted
       const prepared = await options.prepare(record);
       const { agent, userId, input, conversationId } = prepared;
       let history = prepared.history ?? [];
+      let session: WorkingSession | undefined;
       let omittedExchanges = 0;
       if (conversationId !== undefined) {
         if (record.history !== undefined) throw new RunRequestError(400, "send either history or conversationId, not both");
@@ -99,7 +104,18 @@ export async function* executeHostedRun(request: unknown, options: ExecuteHosted
         const startedAt = new Date();
         let messages;
         try {
-          ({ messages } = await store.claim({ conversationId, userId, agent, runId, now: startedAt }));
+          const saved = await store.claim({ conversationId, userId, agent, runId, now: startedAt,
+            ...(prepared.sessionScope ? { sessionScope: prepared.sessionScope } : {}),
+            ...(prepared.expectedRunId ? { expectedRunId: prepared.expectedRunId } : {}),
+          });
+          messages = saved.messages;
+          if (prepared.sessionScope) {
+            session = {
+              scope: JSON.stringify([conversationId, userId, agent, prepared.sessionScope]),
+              ...(saved.checkpoint ? { previous: saved.checkpoint } : {}),
+              capture(value) { if (claim) claim.checkpoint = value; },
+            };
+          }
         } catch (error) {
           if (error instanceof ConversationError) throw new RunRequestError(error.status, error.message);
           throw error;
@@ -127,7 +143,7 @@ export async function* executeHostedRun(request: unknown, options: ExecuteHosted
         ...(conversationId ? { conversationId } : {}),
         ...(omittedExchanges ? { omittedExchanges } : {}),
       });
-      run = await prepared.start({ runId, signal: options.signal, history, trace });
+      run = await prepared.start({ runId, signal: options.signal, history, trace, ...(session ? { session } : {}) });
     } catch (error) {
       if (error instanceof RunRequestError) {
         yield output({ kind: "error", status: error.status, error: error.message });

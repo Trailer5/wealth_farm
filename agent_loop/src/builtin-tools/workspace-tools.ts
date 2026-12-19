@@ -12,7 +12,17 @@ export type WorkspaceToolsOptions = Pick<CommandToolOptions<unknown>, "effect" |
 export function createWorkspaceTools<TContext extends WorkspaceContext>(executor: CommandExecutor, options: WorkspaceToolsOptions = {}): ToolRegistry<TContext> {
   const registry = new ToolRegistry<TContext>();
   const workspaceOf = (context: TContext) => context.workspace;
-  for (const tool of createFileTools<TContext>({ workspaceOf })) registry.register(tool);
+  for (const tool of createFileTools<TContext>({ workspaceOf })) {
+    registry.register(executor.withWorkspaceFiles ? {
+      ...tool,
+      execute(input, execution) {
+        return executor.withWorkspaceFiles!(execution.context.workspace, async () => {
+          execution.signal.throwIfAborted();
+          return tool.execute(input, execution);
+        });
+      },
+    } : tool);
+  }
   registry.register(createCommandTool<TContext>({ workspaceOf, executor, effect: "write", ...options }));
   return registry;
 }

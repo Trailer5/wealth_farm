@@ -1,86 +1,43 @@
 import assert from "node:assert/strict";
-import { spawn, spawnSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { after, before, describe, it } from "node:test";
 import { createCommandTool } from "../src/builtin-tools/command.ts";
-import { BubblewrapExecutor, BWRAP_SANDBOX_PREFIX } from "../src/executors/bubblewrap.ts";
+import { OciExecutor } from "../src/executors/oci.ts";
+import { createProcessLauncher } from "../src/host/runService.ts";
 import { EgressProxy, type EgressRecord } from "../src/network/egress-proxy.ts";
 import { WorkspaceManager, type ManagedWorkspace } from "../src/workspace/workspace.ts";
 
 const isRoot = process.getuid?.() === 0;
-const hasTools = ["bwrap", "systemd-run", "setpriv", "prlimit"].every((tool) => spawnSync("sh", ["-c", `command -v ${tool}`]).status === 0);
+const hasTools = spawnSync("/usr/bin/runc", ["--version"]).status === 0;
 const ready = isRoot && hasTools;
 
-function scopeActive(prefix: string): boolean {
-  const listed = spawnSync("systemctl", ["list-units", "--type=scope", "--plain", "--no-legend", `${prefix}*`], { encoding: "utf8" });
-  return listed.stdout.trim() !== "";
+function containers(pid: number): string[] {
+  const listed = spawnSync("/usr/bin/runc", ["--root", "/run/agent-loop-oci/state", "list", "--quiet"], { encoding: "utf8" });
+  assert.equal(listed.status, 0, listed.stderr);
+  return listed.stdout.split("\n").filter(name => name.startsWith(`agent-loop-oci-p${pid}-`));
 }
 
-async function waitFor(condition: () => boolean, timeoutMs = 3000): Promise<boolean> {
-  for (const started = Date.now(); Date.now() - started < timeoutMs; await new Promise((resolve) => setTimeout(resolve, 100))) {
-    if (condition()) return true;
-  }
-  return condition();
-}
-
-describe("BubblewrapExecutor arguments", () => {
-  it("builds a confined, unprivileged, offline invocation", async () => {
-    const base = await mkdtemp(path.join(os.tmpdir(), "agent-loop-bwrap-args-"));
-    try {
-      const managed = await new WorkspaceManager({ root: base }).create("args");
-      const executor = new BubblewrapExecutor({ memoryMb: 512, readOnlyBinds: [{ source: "/opt/tools", target: "/tools" }] });
-      const args = executor.buildArgs(
-        managed.workspace,
-        { argv: ["python3", "x.py"], cwd: path.join(managed.workspace.root, "sub"), timeoutMs: 1000, maxOutputBytes: 10, env: { FOO: "bar" } },
-        "agent-loop-bwrap-test",
-      );
-      const joined = args.join(" ");
-      for (const expected of [
-        "--scope",
-        "--unit=agent-loop-bwrap-test",
-        "MemoryMax=512M",
-        "MemorySwapMax=0",
-        "--unshare-net",
-        "--unshare-pid",
-        "--die-with-parent",
-        "--ro-bind /usr /usr",
-        "--ro-bind-try /etc/alternatives /etc/alternatives",
-        "--perms 0755 --dir /etc",
-        "--perms 1777 --size",
-        "--ro-bind /opt/tools /tools",
-        `--bind ${managed.workspace.root} /workspace`,
-        "--chdir /workspace/sub",
-        "--clearenv",
-        "--setenv FOO bar",
-        "--reuid=65534",
-        "--bounding-set=-all",
-        "--no-new-privs",
-      ]) {
-        assert.ok(joined.includes(expected), expected);
-      }
-      assert.ok(!joined.includes("--ro-bind /etc /etc"), "the whole /etc is never exposed");
-      assert.deepEqual(args.slice(-2), ["python3", "x.py"]);
-    } finally {
-      await rm(base, { recursive: true, force: true });
-    }
-  });
-
+describe("OCI configuration", () => {
   it("rejects dangerous configuration", () => {
     for (const source of ["/", "/etc", "/root", "/home", "relative/dir"]) {
-      assert.throws(() => new BubblewrapExecutor({ readOnlyBinds: [{ source }] }), /not allowed/, source);
+      assert.throws(() => new OciExecutor({ readOnlyBinds: [{ source }] }), /Invalid OCI dependency/, source);
     }
-    assert.throws(() => new BubblewrapExecutor({ user: { uid: 0, gid: 0 } }), /must not be root/);
-    assert.throws(() => new BubblewrapExecutor({ memoryMb: 0 }), /memoryMb/);
+    assert.throws(() => new OciExecutor({ profile: "light", rootfsTemplate: "/opt/linux" }), /read-only/);
+    assert.throws(() => new OciExecutor({ rootfsTemplate: "relative" }), /Invalid OCI dependency/);
+    assert.throws(() => new OciExecutor({ rootfsMb: 512 }), /rootfsMb/);
+    assert.throws(() => new OciExecutor({ rootfsTemplate: "/opt/linux", rootfsMb: 15 }), /rootfsMb/);
+    assert.throws(() => new OciExecutor({ memoryMb: 0 }), /memoryMb/);
   });
 });
 
-describe("BubblewrapExecutor integration", { skip: ready ? false : "requires root with bwrap, systemd-run, setpriv and prlimit" }, () => {
+describe("OCI Light integration", { skip: ready ? false : "requires Linux root and runc" }, () => {
   let base: string;
   let shared: string;
   let managed: ManagedWorkspace;
-  let executor: BubblewrapExecutor;
+  let executor: OciExecutor;
   const request = (command: string, overrides: Partial<{ timeoutMs: number; maxOutputBytes: number }> = {}) => ({
     argv: ["sh", "-c", command],
     cwd: managed.workspace.root,
@@ -90,13 +47,13 @@ describe("BubblewrapExecutor integration", { skip: ready ? false : "requires roo
   });
 
   before(async () => {
-    base = await mkdtemp(path.join(os.tmpdir(), "agent-loop-bwrap-"));
+    base = await mkdtemp(path.join(os.tmpdir(), "agent-loop-light-"));
     shared = path.join(base, "shared");
     await mkdir(shared);
     await writeFile(path.join(shared, "reference.txt"), "shared data");
     await writeFile(path.join(base, "host-secret.txt"), "host secret");
     managed = await new WorkspaceManager({ root: path.join(base, "ws"), owner: { uid: 65534, gid: 65534 } }).create("it");
-    executor = new BubblewrapExecutor({ memoryMb: 128, tasksMax: 32, maxFileMb: 1, readOnlyBinds: [{ source: shared, target: "/shared" }] });
+    executor = new OciExecutor({ profile: "light", memoryMb: 128, tasksMax: 32, maxFileMb: 1, readOnlyBinds: [{ source: shared, target: "/shared" }] });
   });
 
   after(async () => {
@@ -162,26 +119,59 @@ describe("BubblewrapExecutor integration", { skip: ready ? false : "requires roo
     assert.ok(Number(big.stdout.trim().split("\n").at(-1)) <= 1024 * 1024);
   });
 
-  it("stops the whole scope on timeout and cancellation", async () => {
+  it("stops the whole container on timeout and cancellation", async () => {
     const slow = await executor.run(managed.workspace, request("echo started; setsid sleep 30 & sleep 30", { timeoutMs: 1500 }), new AbortController().signal);
     assert.equal(slow.timedOut, true);
     assert.equal(slow.stdout, "started\n");
-    assert.ok(await waitFor(() => !scopeActive(BWRAP_SANDBOX_PREFIX)));
+    assert.deepEqual(containers(process.pid), []);
 
     const controller = new AbortController();
     setTimeout(() => controller.abort(new Error("cancelled by test")), 800);
-    await assert.rejects(executor.run(managed.workspace, request("sleep 30"), controller.signal), /cancelled by test/);
-    assert.ok(await waitFor(() => !scopeActive(BWRAP_SANDBOX_PREFIX)));
+    const cancelled = assert.rejects(executor.run(managed.workspace, request("sleep 30"), controller.signal), /cancelled by test/);
+    await executor.release(managed.workspace);
+    assert.equal(controller.signal.aborted, true);
+    await cancelled;
+    assert.deepEqual(containers(process.pid), []);
   });
 
-  it("removes scopes left behind by a dead host process", async () => {
-    const orphan = `${BWRAP_SANDBOX_PREFIX}-p999999-deadbeef`;
-    const child = spawn("systemd-run", ["--scope", "--quiet", "--collect", `--unit=${orphan}`, "sleep", "60"], { detached: true, stdio: "ignore" });
-    child.unref();
-    assert.ok(await waitFor(() => scopeActive(orphan)));
-    const removed = await executor.cleanupOrphans();
-    assert.deepEqual(removed, [`${orphan}.scope`]);
-    assert.ok(await waitFor(() => !scopeActive(orphan)));
+  it("reclaims a killed runner's Full instance without waiting for another run", async () => {
+    const removed: string[] = [];
+    const launch = createProcessLauncher({
+      command: process.execPath,
+      args: ["--input-type=module", "-e", `
+        import { OciExecutor, Workspace } from ${JSON.stringify(new URL("../src/index.ts", import.meta.url).href)};
+        const workspace = await Workspace.open(process.argv[1], { owner: { uid: 65534, gid: 65534 } });
+        const result = await new OciExecutor().run(workspace, { argv: ["true"], cwd: workspace.root, timeoutMs: 5000, maxOutputBytes: 1024 }, new AbortController().signal);
+        if (result.exitCode !== 0) throw new Error(result.stderr);
+        console.log(JSON.stringify({ kind: "ready", pid: process.pid }));
+        process.kill(process.pid, "SIGKILL");
+      `, managed.workspace.root],
+      cleanupRunner: async pid => removed.push(...await executor.cleanupOrphans(pid)),
+    });
+    const lines = [];
+    for await (const line of launch({}, new AbortController().signal)) lines.push(line);
+    const pid = Number(lines[0]?.pid);
+    assert.equal(lines.at(-1)?.status, "model_error");
+    assert.equal(removed.length, 1);
+    assert.ok(removed[0]!.startsWith(`agent-loop-oci-p${pid}-`));
+    assert.deepEqual(containers(pid), []);
+  });
+
+  it("removes containers left behind by a dead host process", async () => {
+    const child = spawnSync(process.execPath, ["--input-type=module", "-e", `
+      import { OciExecutor, Workspace } from ${JSON.stringify(new URL("../src/index.ts", import.meta.url).href)};
+      const workspace = await Workspace.open(process.argv[1], { owner: { uid: 65534, gid: 65534 } });
+      await new OciExecutor().run(workspace, { argv: ["true"], cwd: workspace.root, timeoutMs: 5000, maxOutputBytes: 1024 }, new AbortController().signal);
+    `, managed.workspace.root], { encoding: "utf8" });
+    assert.equal(child.status, 0, child.stderr);
+    const names = containers(child.pid);
+    assert.equal(names.length, 1);
+    assert.deepEqual(await executor.cleanupOrphans(process.pid), []);
+    assert.deepEqual(containers(child.pid), names);
+    const removed = await executor.cleanupOrphans(child.pid);
+    assert.ok(removed.includes(names[0]!));
+    assert.deepEqual(containers(child.pid), []);
+    assert.deepEqual(await executor.cleanupOrphans(child.pid), []);
   });
 
   it("reaches the network only through the egress proxy, with a persistent home in the workspace", async () => {
@@ -190,7 +180,7 @@ describe("BubblewrapExecutor integration", { skip: ready ? false : "requires roo
     const proxy = new EgressProxy({ onRequest: (record) => records.push(record) });
     const socketPath = await proxy.start();
     try {
-      const networked = new BubblewrapExecutor({ egress: { socketPath }, homeInWorkspace: true });
+      const networked = new OciExecutor({ profile: "light", egress: { socketPath } });
       const result = await networked.run(
         managed.workspace,
         request(

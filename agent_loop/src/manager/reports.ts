@@ -25,6 +25,17 @@ export class ReportFormatError extends Error {
 
 export type ParsedReport = { readonly meta: ReportMeta; readonly body: string; readonly decisions: readonly ReportDecision[] };
 
+export function reviewIndex(report: ParsedReport): string {
+  const { meta, body, decisions } = report;
+  const comments = body.split("\n");
+  const start = comments.findIndex(line => line.trim() === `## ${SECTIONS.comments}`);
+  return [
+    `### ${meta.id} (revision ${meta.revision}) ${meta.title}`,
+    ...decisions.map(item => `${item.id} ${item.title}: ${item.decision}\n${item.comment}`),
+    start < 0 ? body : comments.slice(start).join("\n"),
+  ].join("\n");
+}
+
 export function reportTag(text: string): string {
   return createHash("sha256").update(text).digest("hex").slice(0, 16);
 }

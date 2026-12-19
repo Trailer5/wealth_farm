@@ -22,7 +22,9 @@ export function createAgentClient(baseUrl = new URL("api/", import.meta.url)) {
 async function assertOk(response) {
   if (response.ok) return;
   const message = (await response.json().catch(() => null))?.error;
-  throw new Error(typeof message === "string" ? message : `Request failed (${response.status})`);
+  const error = new Error(typeof message === "string" ? message : `Request failed (${response.status})`);
+  error.status = response.status;
+  throw error;
 }
 
 export const { api, json } = createAgentClient(globalThis.document?.querySelector('meta[name="agent-api-base"]')?.content || undefined);

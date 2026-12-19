@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { mkdir, mkdtemp, readFile, rm, utimes, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rm, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, it } from "node:test";
@@ -9,6 +9,7 @@ import { createManagerTools, createModelCycle, ManagerAgent, type ManagerEnviron
 import { rewriteReport } from "../src/manager/reporter.ts";
 import { callHostApi, serveHostApi } from "../src/manager/api.ts";
 import { ManagerDatabase } from "../src/manager/database.ts";
+import { handleManagerStatistics } from "../src/manager/http.ts";
 import { ManagerHost, type CycleInput, type CycleRunner, type ManagerHostOptions, type ManagerOps } from "../src/manager/host.ts";
 import type { HealthResult, MonitorStatus } from "../src/manager/monitor.ts";
 import { acknowledgeReview, applyReview, closeReport, composeReportBody, parseReport, renderDeliverables, renderReport } from "../src/manager/reports.ts";
@@ -54,6 +55,9 @@ it("stores active and historical tasks in one Manager database", async () => {
     const boundary = Date.parse(now) + 7 * 86_400_000;
     assert.equal(reader.statistics(boundary).week.workerCost, 0.75);
     assert.equal(reader.statistics(boundary + 1).week.workerCost, 0);
+    assert.equal(reader.statistics(boundary + 1).week.workerCostRuns, 0);
+    assert.equal(reader.statistics(boundary).week.workerCostRuns, 1);
+    assert.equal(reader.statistics(Date.parse(now)).week.workerCostRuns, 1);
     writer.writeTask({ ...reader.readTask(task.id)!, title: "分析网络日志" });
     assert.equal(reader.overview(query).tasks.closedTotal, 0);
     assert.equal(reader.overview({ ...query, taskQuery: "网络" }).tasks.closedTotal, 1);
@@ -192,7 +196,7 @@ describe("manager reports", () => {
 type FakeRun = { request: WorkerRequest; resolve(outcome: Partial<WorkerOutcome>): void; stops: number };
 
 class FakeLauncher implements WorkerLauncher {
-  readonly agents = [{ name: "developer", description: "changes code", base: "an agent/* branch" }, { name: "workspace", description: "general sandbox", attachments: "log ids" }];
+  readonly agents = [{ name: "developer", description: "changes code", base: "an agent/* branch" }, { name: "workspace", description: "general sandbox", attachments: "log ids", continuation: true }];
   readonly runs: FakeRun[] = [];
 
   start(request: WorkerRequest): WorkerHandle {
@@ -294,9 +298,296 @@ describe("manager host", () => {
 
   const task = (id: string) => store.readTask(id) as Promise<Task>;
 
+  it("counts weekly cycle costs beyond both event tails before and after migration", async () => {
+    await host.stop();
+    store = new ManagerStore(path.join(root, "legacy"));
+    await store.init();
+    const at = new Date(Date.now() - 1000).toISOString();
+    const cycle = (cost?: number) => ({ type: "cycle_finished", at, usage: { cost } });
+    const events = [cycle(2), ...Array(2100).fill({ at, type: "fixture", note: "x".repeat(128) }),
+      { ...cycle(9), at: new Date(0).toISOString() }, cycle(), cycle(0), cycle(1)];
+    await writeFile(store.paths.events, events.map(event => JSON.stringify(event)).join("\n") + "\n");
+    for (const sqlite of [false, true]) {
+      if (sqlite) await store.migrateToSQLite();
+      cycles = [];
+      host = makeHost();
+      await host.start();
+      await until(() => cycles.length > 0);
+      assert.match(cycles[0]!.situation, /your cycles 3 \(3 cycles with cost\)/);
+      const stats = await (await handleManagerStatistics(store)).json() as { week: { managerCost: number } };
+      assert.equal(stats.week.managerCost, 3);
+      await host.stop();
+    }
+  });
+
+  async function queueWorker() {
+    await host.idle();
+    settings.value = { ...settings.value, concurrency: 1 };
+    const now = new Date().toISOString();
+    await store.writeTask({ id: "T-0001", agent: "workspace", title: "evidence", instructions: "collect", status: "queued", revision: 1, attempt: 1,
+      sessionId: "fixture", createdAt: now, updatedAt: now, notes: [], origin: { kind: "discovery" }, runs: [] });
+  }
+
+  for (const failRead of [false, true]) {
+    it(`holds the slot until an unpersisted worker exits (read failure: ${failRead})`, async () => {
+      await queueWorker();
+      const start = launcher.start.bind(launcher);
+      let stops = 0;
+      launcher.start = (request) => ({ ...start(request), stop: () => { stops++; } });
+      const write = store.writeTask.bind(store);
+      const read = store.readTask.bind(store);
+      store.writeTask = async () => {
+        if (failRead) store.readTask = async () => { throw new Error("read failed"); };
+        throw new Error("write failed");
+      };
+      await assert.rejects(host.tick(), /write failed/);
+      store.writeTask = write;
+      store.readTask = read;
+      launcher.start = start;
+      assert.equal(stops, 1);
+      await host.tick();
+      assert.equal(launcher.runs.length, 1);
+      launcher.runs[0]!.resolve({ status: "cancelled" });
+      await until(async () => {
+        const { running } = await host.status();
+        return Array.isArray(running) && running.length === 0;
+      });
+      assert.equal(launcher.runs.length, 1);
+      await host.tick();
+      await until(() => launcher.runs.length === 2);
+      await host.stop();
+      assert.equal(launcher.runs[1]!.stops, 1);
+    });
+  }
+
+  it("keeps ownership after lost acknowledgement and serializes immediate completion", async () => {
+    await queueWorker();
+    const write = store.writeTask.bind(store);
+    store.writeTask = async (item) => {
+      await write(item);
+      if (item.status === "running") {
+        launcher.runs[0]!.resolve({ status: "completed" });
+        throw new Error("ack lost");
+      }
+    };
+    await host.tick();
+    await until(async () => (await task("T-0001")).status === "finished");
+    assert.equal(launcher.runs[0]!.stops, 0);
+    assert.equal((await task("T-0001")).runs[0]!.outcome, "completed");
+  });
+
+  for (const failure of ["read", "write", "lost acknowledgement"]) {
+    it(`preserves worker completion after a transient ${failure} failure`, async () => {
+      await queueWorker();
+      await host.tick();
+      const read = store.readTask.bind(store);
+      const write = store.writeTask.bind(store);
+      let injected = false;
+      if (failure === "read") {
+        store.readTask = async () => {
+          store.readTask = read;
+          injected = true;
+          throw new Error("transient read");
+        };
+      } else {
+        store.writeTask = async item => {
+          store.writeTask = write;
+          injected = true;
+          if (failure === "lost acknowledgement") await write(item);
+          throw new Error("transient write");
+        };
+      }
+      launcher.runs[0]!.resolve({ status: "completed", answer: "result" });
+      await until(() => injected);
+      await until(async () => (await store.recentEvents(20)).some(event => event.type === "task_run_ended"), 1500);
+      await host.tick();
+      const saved = await task("T-0001");
+      assert.equal(saved.status, "finished");
+      assert.equal(saved.runs[0]!.answer, "result");
+      assert.equal(launcher.runs.length, 1);
+      assert.equal((await store.recentEvents(20)).filter(event => event.type === "task_run_ended").length, 1);
+    });
+  }
+
+  for (const failure of ["read", "write", "lost acknowledgement and readback"]) {
+    const verifyRecovery = async (shutdown: boolean) => {
+      await queueWorker();
+      await host.tick();
+      const read = store.readTask.bind(store);
+      const write = store.writeTask.bind(store);
+      let failures = 0;
+      let writes = 0;
+      store.readTask = async id => {
+        if (failure === "read" || (failure === "lost acknowledgement and readback" && writes)) {
+          failures++;
+          throw new Error("storage offline");
+        }
+        return read(id);
+      };
+      store.writeTask = async item => {
+        writes++;
+        if (failure === "write") {
+          failures++;
+          throw new Error("storage offline");
+        }
+        await write(item);
+        if (failure === "lost acknowledgement and readback") throw new Error("ack lost");
+      };
+      launcher.runs[0]!.resolve({ status: "completed", answer: "saved result",
+        artifacts: [{ name: "result.txt", mediaType: "text/plain", summary: "result", content: "evidence", truncated: false }] });
+      await until(() => failures >= 2);
+      store.readTask = read;
+      store.writeTask = write;
+      if (shutdown) {
+        await host.stop();
+      } else {
+        await Promise.all([host.tick(), host.tick()]);
+        await host.tick();
+      }
+      const saved = await task("T-0001");
+      assert.equal(saved.status, "finished");
+      assert.equal(saved.runs[0]!.outcome, "completed");
+      assert.equal(saved.runs[0]!.answer, "saved result");
+      assert.equal(saved.runs[0]!.artifacts?.length, 1);
+      assert.equal((await readdir(launcher.runs[0]!.request.artifactDirectory!)).length, 1);
+      assert.equal(launcher.runs.length, 1);
+      assert.equal(launcher.runs[0]!.stops, 0);
+      assert.equal((await store.recentEvents(20)).filter(event => event.type === "task_run_ended").length, 1);
+    };
+    it(`recovers completion on a later tick after repeated ${failure} failures`, () => verifyRecovery(false));
+    it(`recovers completion during shutdown after repeated ${failure} failures`, () => verifyRecovery(true));
+  }
+
+  it("tries only one final completion pass when storage remains offline during shutdown", async () => {
+    await queueWorker();
+    await host.tick();
+    let reads = 0;
+    store.readTask = async () => {
+      reads++;
+      throw new Error("offline");
+    };
+    launcher.runs[0]!.resolve({ status: "completed", answer: "result" });
+    await until(() => reads >= 2);
+    const beforeStop = reads;
+    await host.stop();
+    assert.equal(reads - beforeStop, 2);
+    assert.equal(launcher.runs[0]!.stops, 0);
+    assert.equal((await store.recentEvents(20)).some(event => event.type === "task_run_ended"), false);
+  });
+
+  it("stops a worker even during its running write", async () => {
+    await queueWorker();
+    const write = store.writeTask.bind(store);
+    let stopping: Promise<void> | undefined;
+    store.writeTask = async (item) => {
+      if (item.status === "running") stopping = host.stop();
+      await write(item);
+    };
+    await host.tick();
+    await stopping;
+    assert.equal(launcher.runs[0]!.stops, 1);
+    assert.equal((await task("T-0001")).status, "interrupted");
+  });
+
+  it("serializes explicit worker continuation but keeps ordinary followups independent", async () => {
+    const parent: Task = { id: "T-0001", agent: "workspace", title: "evidence", instructions: "collect", status: "accepted", revision: 1, attempt: 1,
+      sessionId: "chain", createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(), notes: [], origin: { kind: "discovery" },
+      runs: [{ revision: 1, attempt: 1, runId: "parent-run", startedAt: new Date().toISOString(), outcome: "completed" }] };
+    await store.writeTask(parent);
+    const next = { agent: parent.agent, title: "t".repeat(120), instructions: "v".repeat(6000), origin: { kind: "followup" as const, parentTaskId: parent.id, continueSession: true } };
+    assert.match((await host.workerSession(parent))!, /candidate/);
+    const reserved: Task = { ...parent, id: "T-0002", status: "queued", origin: next.origin, continuedFromRunId: "parent-run", runs: [] };
+    await store.writeTask(reserved);
+    assert.match((await host.workerSession(parent))!, /already continued/);
+    await host.cancelTask(reserved.id, "not started");
+    assert.match((await host.workerSession(parent))!, /candidate/);
+    await store.writeTask({ ...reserved, id: "T-0003" });
+    await host.updateTask("T-0003", { instructions: "independent work", note: "different direction" });
+    assert.match((await host.workerSession(parent))!, /candidate/);
+    await assert.rejects(host.createTask({ ...next, agent: "developer" }), /supported worker/);
+    await assert.rejects(host.createTask({ ...next, attachments: ["log"] }), /attachments/);
+    const results = await Promise.allSettled([host.createTask(next), host.createTask(next)]);
+    const accepted = results.filter(result => result.status === "fulfilled");
+    assert.equal(accepted.length, 1);
+    assert.equal(accepted[0]!.value.sessionId, parent.sessionId);
+    assert.equal(accepted[0]!.value.continuedFromRunId, "parent-run");
+    assert.notEqual(accepted[0]!.value.id, parent.id);
+    assert.match((await host.workerSession(parent))!, /already continued/);
+    const id = accepted[0]!.value.id;
+    await until(() => launcher.forTask(id).length === 1);
+    launcher.forTask(id)[0]!.resolve({ status: "completed" });
+    await until(async () => (await task(id)).status === "finished");
+    const guidance = "g".repeat(1497) + "END";
+    await host.reviewTask(id, { verdict: "retry", note: "retry", guidance });
+    await until(() => launcher.forTask(id).length === 2);
+    const retry = launcher.forTask(id)[1]!.request.input;
+    assert.ok(retry.length <= 8000 && retry.includes(next.instructions) && retry.endsWith(guidance));
+    const fresh = await host.createTask({ ...next, origin: { ...next.origin, continueSession: false } });
+    assert.notEqual(fresh.sessionId, parent.sessionId);
+  });
+
+  it("reopens a manager checkpoint only for the expected cycle, scope and unchanged background", async () => {
+    const file = path.join(root, "session.json");
+    const run = async (cycleId: string, resumeCycleId?: string, objective = "goal", scope = "owner") => {
+      const model = new ScriptedModel([answer(`answer ${cycleId}`)]);
+      const situation = `${objective}\n\n## Manager cycle ${cycleId}\ncurrent ${cycleId}`;
+      await createModelCycle({ model, session: { file, scope: async () => scope } })({ cycleId, situation, background: `${objective}\n\n`, ops: host, signal: new AbortController().signal, ...(resumeCycleId ? { resumeCycleId } : {}) });
+      return model.requests[0]!.messages;
+    };
+    const initial = await run("first");
+    const next = await run("second", "first");
+    assert.deepEqual(next.slice(0, -2), initial);
+    assert.match(next.at(-1)!.content, /current second/);
+    assert.doesNotMatch(next.at(-1)!.content, /goal/);
+    assert.equal((await run("third", "second", "changed")).length, initial.length);
+    assert.equal((await run("fourth", "third", "changed", "other")).length, initial.length);
+    assert.equal((await run("fifth", "first")).length, initial.length);
+    await writeFile(file, "broken");
+    assert.equal((await run("sixth", "fifth")).length, initial.length);
+  });
+
+  it("appends removals, honors end_session and keeps completed work on checkpoint write failure", async () => {
+    const model = new ScriptedModel([answer("first"), callTools(call("reset", "end_session", {})), answer("second"), answer("fresh"), answer("delivered")]);
+    const warnings: string[] = [];
+    const run = (cycleId: string, resumeCycleId: string, sections: string[], file = path.join(root, "session.json")) =>
+      createModelCycle({ model, session: { file, scope: async () => "owner", warn: message => warnings.push(message) } })({
+        cycleId, resumeCycleId, sections, background: "goal\n\n", situation: "goal\n\n" + sections.join("\n\n"), ops: host, signal: new AbortController().signal,
+      });
+    await run("one", "none", ["cycle one", "## Items\nold evidence"]);
+    await run("two", "one", ["cycle two"]);
+    assert.match(model.requests[1]!.messages.at(-1)!.content, /## Items\n\(cleared/);
+    assert.deepEqual(model.requests[2]!.messages.slice(0, -2), model.requests[1]!.messages);
+    await run("three", "two", ["cycle three"]);
+    assert.equal(model.requests[3]!.messages.length, model.requests[0]!.messages.length);
+    assert.equal((await run("four", "three", ["cycle four"], root)).status, "completed");
+    assert.equal(warnings.length, 1);
+  });
+
+  it("appends changes across restart and manual wake without rewriting earlier inputs", async () => {
+    await host.stop();
+    const model = new ScriptedModel([answer("prior finding"), answer("continued"), answer("updated")]);
+    const cycle = createModelCycle({ model, session: { file: path.join(root, "cycle-session.json"), scope: async () => "scope" } });
+    host = makeHost(cycle);
+    await host.start();
+    await until(() => model.requests.length === 1);
+    await host.idle();
+    await host.stop();
+    host = makeHost(cycle);
+    await host.start();
+    await until(() => model.requests.length === 2);
+    assert.equal(model.requests[1]!.messages.at(-2)?.content, "prior finding");
+    assert.doesNotMatch(model.requests[1]!.messages.at(-1)!.content, /## Your notes|## Worker agents/);
+    await host.idle();
+    await writeFile(store.paths.notes, "new note");
+    host.wake("requested by test", false);
+    await until(() => model.requests.length === 3);
+    assert.match(model.requests[2]!.messages.at(-1)!.content, /new note/);
+    for (const index of [1, 2]) assert.deepEqual(model.requests[index]!.messages.slice(0, -2), model.requests[index - 1]!.messages);
+  });
+
   it("keeps owner objectives and lessons in a stable prefix across cycles", async () => {
     await host.stop();
-    const objectives = "Maintain reliable project reports.";
+    const objectives = "Maintain reliable project reports.".repeat(700) + "Keep this restriction.";
     const lessons = "Look at the underlying evidence before reporting.";
     await writeFile(store.paths.objectives, `${objectives}\n`);
     await writeFile(store.paths.lessons, `${lessons}\n`);
@@ -635,6 +926,22 @@ describe("manager host", () => {
     assert.equal(saved.runs.at(-1)?.outcome, "failed");
     assert.equal(saved.runs.at(-1)?.status, "max_tool_calls");
     assert.equal(saved.review?.verdict, review.verdict);
+  });
+
+  it("keeps owner feedback verbatim while indexing report details without marking them read", async () => {
+    const report = await host.writeReport({ title: "Index", draft: { summary: "body-only-evidence", decisions: [{ title: "Change", proposal: "full-proposal" }] }, tasks: [] });
+    const comment = "review detail ".repeat(40) + "keep the original constraint";
+    await store.updateReport(report.id, undefined, text => applyReview(text, {
+      decisions: { D1: { decision: "approve", comment } }, comment: "whole report feedback",
+    }, "now"));
+    await host.tick();
+    await until(() => cycles.some(cycle => cycle.situation.includes("whole report feedback")));
+    const situation = cycles.at(-1)!.situation;
+    assert.ok(situation.includes(comment));
+    assert.doesNotMatch(situation, /body-only-evidence|full-proposal/);
+    await assert.rejects(host.acknowledgeReport(report.id, "done"), /read report/);
+    assert.match(await host.readReport(report.id), /full-proposal/);
+    await host.acknowledgeReport(report.id, "done");
   });
 
   it("pauses discovery tasks while too many reports await review, but not decision tasks", async () => {
@@ -1065,6 +1372,54 @@ describe("manager host", () => {
     assert.equal(createManagerTools([{ name: "developer", description: "d" }]).get("create_task")!.inputSchema.properties!.attachments, undefined);
   });
 
+  it("admits one read-only attachment investigation through the review backlog", async () => {
+    const ordinary = { title: "Check an upload", agent: "workspace", instructions: "Inspect the original file", origin: { kind: "discovery" as const }, attachments: ["log_1"] };
+    const investigation = { ...ordinary, origin: { ...ordinary.origin, attachmentInvestigation: true } };
+    await assert.rejects(host.createTask(investigation), /authorized worker/);
+    assert.equal(createManagerTools(launcher.agents).get("create_task")!.inputSchema.properties!.attachment_investigation, undefined);
+
+    await host.stop();
+    launcher.agents[0]!.attachments = "log ids";
+    settings.value = { ...settings.value, concurrency: 1 };
+    const addPending = () => store.createReport({ title: "waiting", draft: { summary: "s", decisions: [{ title: "q", proposal: "p" }] }, tasks: [], now: new Date() });
+    for (let index = 0; index < 5; index += 1) await addPending();
+    host = makeHost(undefined, false, { attachmentInvestigationAgent: "workspace" });
+    await host.start();
+    const active = await host.createTask({ ...ordinary, agent: "developer" });
+    await until(() => launcher.forTask(active.id).length === 1);
+    await addPending();
+
+    await assert.rejects(host.createTask(ordinary), /paused/);
+    await assert.rejects(host.createTask({ ...ordinary, agent: "developer" }), /paused/);
+    await assert.rejects(host.createTask({ ...ordinary, origin: { kind: "exploration" } }), /paused/);
+    await assert.rejects(host.createTask({ ...investigation, agent: "developer" }), /authorized worker/);
+    await assert.rejects(host.createTask({ ...investigation, attachments: [] }), /at least one attachment/);
+    await assert.rejects(host.createTask({ ...investigation, origin: { ...investigation.origin, kind: "exploration" } }), /standalone discoveries/);
+    await assert.rejects(host.createTask({ ...investigation, origin: { ...investigation.origin, incidentId: "incident-test" } }), /standalone discoveries/);
+
+    const create = createManagerTools(launcher.agents, { capabilities: host.capabilities() }).get("create_task")!;
+    assert.equal(create.inputSchema.properties!.attachment_investigation?.type, "boolean");
+    const enqueue = () => create.execute({ ...ordinary, origin: "discovery", attachment_investigation: true }, { context: { ops: host } } as never);
+    const outcomes = await Promise.all([enqueue(), enqueue()]);
+    assert.equal(outcomes.filter((result) => !result.isError).length, 1);
+    assert.match(String(outcomes.find((result) => result.isError)?.content), /already queued or running/);
+    const [first] = await store.listTasks(["queued"]);
+    assert.equal(first?.origin.attachmentInvestigation, true);
+    assert.deepEqual(first?.attachments, ordinary.attachments);
+    assert.equal(launcher.runs.length, 1);
+    launcher.forTask(active.id)[0]!.resolve({ status: "completed", answer: "done" });
+    await until(() => launcher.forTask(first!.id).length === 1);
+    assert.match(String((await enqueue()).content), /already queued or running/);
+    await assert.rejects(host.updateTask(first!.id, { attachments: [], note: "remove input" }), /at least one attachment/);
+    launcher.forTask(first!.id)[0]!.resolve({ status: "completed", answer: "original evidence" });
+    await until(async () => (await task(first!.id)).status === "finished");
+    await host.createTask({ ...investigation, attachments: ["log_2"] });
+    await assert.rejects(host.reviewTask(first!.id, { verdict: "retry", note: "check again" }), /already queued or running/);
+    await assert.rejects(host.updateTask(first!.id, { instructions: "check again", note: "more evidence" }), /already queued or running/);
+    assert.equal((await task(first!.id)).runs[0]?.answer, "original evidence");
+    assert.equal((await host.listReports(["awaiting-review"])).length, 6);
+  });
+
   it("limits exploration to its share of the workers and starts tasks from a given base", async () => {
     const explore = (title: string) => host.createTask({ title, agent: "workspace", instructions: "try it", origin: { kind: "exploration" } });
     const first = await explore("E1");
@@ -1094,6 +1449,20 @@ describe("manager host", () => {
     host = makeHost();
     await host.start();
     await assert.rejects(explore("E4"), /exploration is turned off/);
+  });
+
+  it("distinguishes missing task costs from zero and preserves retry outcomes", async () => {
+    const { describeTask } = await import("../src/manager/agent.ts");
+    const created = await host.createTask({ title: "Retry", agent: "workspace", instructions: "check", origin: { kind: "discovery" } });
+    const sample = { ...created, runs: [] as typeof created.runs };
+    assert.doesNotMatch(describeTask(sample), /reported cost/i);
+    const run = { revision: 1, startedAt: created.createdAt, finishedAt: created.createdAt };
+    sample.runs.push({ ...run, runId: "first", attempt: 1, outcome: "failed" }, { ...run, runId: "second", attempt: 2, outcome: "interrupted" });
+    assert.match(describeTask(sample), /unknown \(0\/2 runs with cost\)/);
+    sample.runs.push({ ...run, runId: "third", attempt: 3, outcome: "completed", usage: { inputTokens: 3, outputTokens: 4, cost: 0 } });
+    const history = describeTask(sample);
+    assert.match(history, /reported cost 0 \(1\/3 runs with cost\)/);
+    assert.match(history, /outcome failed[\s\S]*Reported cost: unknown[\s\S]*outcome interrupted[\s\S]*Reported cost: 0; tokens in\/out: 3\/4/);
   });
 
   it("keeps ideas and lessons, reads saved outputs, and asks for a weekly retrospective", async () => {
@@ -1144,7 +1513,7 @@ describe("manager host", () => {
     assert.match(situation, /## Your ideas list\n- 用评测结果/);
     assert.match(situation, /## Your lessons\n- 任务要写清/);
     assert.match(situation, /Worker runs: 1 \(completed 1\)/);
-    assert.match(situation, /Cost: workers 1\.25/);
+    assert.match(situation, /Cost: workers 1\.25 \(1\/1 runs\), your cycles unknown/);
     assert.match(situation, /A weekly retrospective is due/);
     assert.match(situation, new RegExp(`Artifact big\\.txt \\(${file.replace(/[.]/g, "\\.")}\\)`));
 
@@ -1268,6 +1637,8 @@ describe("manager host", () => {
         switch (++turn) {
           case 1:
             assert.equal(tools.some((tool) => tool.name === "write_report"), false);
+            assert.match(messages[0]!.content, /affected files or functions/);
+            assert.doesNotMatch(messages[0]!.content, /Prefer paired examples/);
             return callTools(call("direct", "write_report", source));
           case 2:
             assert.match(output, /tool "write_report" is not available/);
@@ -1298,11 +1669,20 @@ describe("manager host", () => {
       },
     };
     const traceDirectory = path.join(root, "reporter-trace");
-    const result = await createModelCycle({ model, reporterModel: reporter, traceDirectory })({ cycleId: "reporter", situation: "Review an upload fix.", ops: host, signal: new AbortController().signal });
+    const editorial = { name: "editorial", sections: [], reportInstructions: ["Prefer paired examples."] };
+    const result = await createModelCycle({ model, reporterModel: reporter, environment: editorial, traceDirectory })({ cycleId: "reporter", situation: "Review an upload fix.", ops: host, signal: new AbortController().signal });
     assert.equal(result.summary, "Reviewed and published.", result.error);
     assert.equal(result.usage?.inputTokens, 124 + 3 * answer("").usage!.inputTokens + 7 * callTools().usage!.inputTokens);
     const calls = (await readFile(path.join(traceDirectory, "reporter.jsonl"), "utf8")).trim().split("\n").map((line) => JSON.parse(line)).filter((entry) => entry.type === "model_call" && entry.purpose === "reporter");
     assert.deepEqual(calls.map((entry) => entry.turn), [2, 3, 5]);
+    assert.equal(reporter.requests.length, calls.length);
+    reporter.requests.forEach(({ messages }, index) => {
+      assert.match(messages[0]!.content, /Prefer paired examples/);
+      assert.equal(calls[index].charsSent, messages.reduce((sum, message) => sum + message.content.length, 0));
+    });
+    assert.match(new ManagerAgent(undefined, editorial).getDefinition().instructions.join("\n"), /Prefer paired examples/);
+    assert.doesNotMatch(new ManagerAgent(undefined, editorial, true).getDefinition().instructions.join("\n"), /Prefer paired examples/);
+    assert.doesNotMatch(new ManagerAgent().getDefinition().instructions.join("\n"), /Prefer paired examples/);
     assert.equal(calls[2].usage.inputTokens, 124);
     assert.ok(calls.every((entry) => entry.content === undefined));
     const [report] = await host.listReports();
@@ -1470,7 +1850,12 @@ describe("process worker launcher", () => {
       });
     `;
     const childPids: number[] = [];
+    const cleaned: number[] = [];
     const launcher = new ProcessWorkerLauncher({
+      cleanupRunner: async pid => {
+        await new Promise<void>(resolve => setImmediate(resolve));
+        cleaned.push(pid);
+      },
       command: process.execPath,
       args: ["-e", script],
       cwd: tmpdir(),
@@ -1497,6 +1882,9 @@ describe("process worker launcher", () => {
     childPids.push(...ps.trim().split(/\s+/).filter(Boolean).map(Number));
     assert.equal(childPids.length, 1);
     handle.stop(300);
+    await handle.done;
+    assert.equal(cleaned.length, 2);
+    assert.equal(cleaned[1], handle.pid);
     const stopped = await handle.done;
     assert.equal(stopped.signal, "SIGKILL");
     assert.equal(stopped.status, undefined);

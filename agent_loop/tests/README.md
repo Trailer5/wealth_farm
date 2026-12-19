@@ -9,7 +9,7 @@ node --test --experimental-strip-types --disable-warning=ExperimentalWarning \
   tests/boundary.test.ts tests/host.test.ts tests/node-host.test.ts tests/node-manager.test.ts
 ```
 
-这些用例不需要 npm 依赖、模型凭据或远端模型。Web 用例用随机端口启动 [模板预览](../web/README.md) 并检查运行、会话和审阅。CLI 用例使用临时 Git 仓库，真实沙箱用例使用本地 HTTP 假模型。若平台缺少 Linux root、systemd 或 bubblewrap，相关集成用例会跳过；不要把跳过当成沙箱已验收。
+这些用例不需要 npm 依赖、模型凭据或远端模型。Web 用例用随机端口启动本机预览并检查运行、会话和审阅。CLI 用例使用临时 Git 仓库，真实沙箱用例使用本地 HTTP 假模型。若平台缺少 Linux root 或 runc，相关集成用例会跳过；不要把跳过当成沙箱已验收。
 
 验证覆盖升级时，用旧运行时在外部配置与状态目录生成测试会话和任务，再只替换 `agent_loop/`。用同一适配器和配置验证历史、输入、任务、报告与产物；布局预检通过不能代替这一步。
 
@@ -23,7 +23,7 @@ node --test --experimental-strip-types --disable-warning=ExperimentalWarning \
 | CLI 配置、会话续跑、取消与 Git 交付 | [`node-host.test.ts`](node-host.test.ts)、[`node-manager.test.ts`](node-manager.test.ts) |
 | Agent 循环、模型适配与上下文 | [`loop.test.ts`](loop.test.ts)、[`openai-responses.test.ts`](openai-responses.test.ts)、[`openai-compatible.test.ts`](openai-compatible.test.ts)、[`context-summary.test.ts`](context-summary.test.ts) |
 | Manager 调度与存储 | [`manager.test.ts`](manager.test.ts)、[`managerArtifactStorage.test.ts`](managerArtifactStorage.test.ts)、[`managerScheduleConcurrency.test.ts`](managerScheduleConcurrency.test.ts) |
-| 技能与沙箱 | [`skills.test.ts`](skills.test.ts)、[`bubblewrap.test.ts`](bubblewrap.test.ts)、[`docker.test.ts`](docker.test.ts) |
+| 技能与沙箱 | [`skills.test.ts`](skills.test.ts)、[`oci-light.test.ts`](oci-light.test.ts)、[`oci.test.ts`](oci.test.ts)、[`docker.test.ts`](docker.test.ts) |
 
 完整测试和类型检查需在 `agent_loop/` 安装 [开发依赖](../package.json)。Docker 集成还需要测试镜像；系统前置条件详见 [Node 宿主](../node/README.md#prerequisites)。
 

@@ -76,8 +76,9 @@ export class ConversationError extends Error {
   }
 }
 
-export type ClaimRequest = { conversationId: string; userId: string; agent: string; runId: string; now: Date };
+export type ClaimRequest = { conversationId: string; userId: string; agent: string; runId: string; now: Date; sessionScope?: string; expectedRunId?: string };
 export type CompleteRequest = {
+  checkpoint?: import("../../context/session.ts").SessionCheckpoint;
   conversationId: string;
   userId: string;
   runId: string;
@@ -91,7 +92,7 @@ export type CompleteRequest = {
 export type ConversationStore = {
   // Creates the conversation on first use. Throws ConversationError when it belongs to someone else (404),
   // to another agent kind (400), is full (409) or another run is still writing to it (409).
-  claim(request: ClaimRequest): Promise<{ messages: readonly ConversationMessage[] }>;
+  claim(request: ClaimRequest): Promise<{ messages: readonly ConversationMessage[]; checkpoint?: import("../../context/session.ts").SessionCheckpoint }>;
   renew?(request: Omit<ClaimRequest, "agent">): Promise<void>;
   complete(request: CompleteRequest): Promise<void>;
   // Gives the conversation up without adding anything, e.g. when the run could not start.

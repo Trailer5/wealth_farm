@@ -1,3 +1,4 @@
+import type { ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
 
 // Sandbox and workspace names embed the owning host pid so a later process can tell live ones from orphans.
@@ -22,4 +23,20 @@ export function isProcessAlive(pid: number): boolean {
 export function isOrphanName(name: string): boolean {
   const pid = ownerPidFromName(name);
   return pid !== undefined && !isProcessAlive(pid);
+}
+
+export function cleanupOnExit(child: ChildProcess, cleanup?: (pid: number) => Promise<unknown>): Promise<void> {
+  const pid = child.pid;
+  if (!cleanup || pid === undefined) return Promise.resolve();
+  return new Promise<void>(resolve => {
+    child.once("exit", async () => {
+      try {
+        await cleanup(pid);
+      } catch (error) {
+        console.error(`[agent] cleanup failed for runner ${pid}:`, error);
+      } finally {
+        resolve();
+      }
+    });
+  });
 }

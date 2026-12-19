@@ -9,34 +9,28 @@ import { diagnoseHost } from "./platform.ts";
 import { parseRunRequest, startLocalRun } from "./run.ts";
 
 const HELP = `Usage:
-  node --experimental-strip-types node/main.ts doctor [--config FILE] [--wsl2]
-  node --experimental-strip-types node/main.ts run --config FILE [--request FILE] [--wsl2]
+  node --experimental-strip-types node/main.ts doctor [--config FILE]
+  node --experimental-strip-types node/main.ts run --config FILE [--request FILE]
   node --experimental-strip-types node/main.ts manager <command> --config FILE   (see manager --help)
   node --experimental-strip-types node/main.ts observe --config FILE [--since ISO_DATE] [--until ISO_DATE]
   node --experimental-strip-types node/main.ts upgrade-check --config FILE
 
-doctor checks Linux/WSL2 and runs an offline sandbox probe without calling a model.
+doctor checks Linux and runs an offline sandbox probe without calling a model.
 run reads one JSON request from FILE or stdin and writes NDJSON events and a result.
 observe reads recorded usage observations without starting a sandbox or calling a model.
 upgrade-check verifies that host configuration and data are outside the replaceable directory.
 Request: {"input":"task", "agent":"workspace|developer", "sessionId":"optional-session", "base":"agent/... (developer)", "files":[{"source":"/absolute/file", "target":"file.txt"}]}
 Use the same sessionId to continue the workspace and conversation. Omit it for a temporary run.
 The config contains model connection settings and Linux data/skill paths; secrets come from named environment variables.
-Windows entry: node/windows.ps1 -Distribution Ubuntu -LinuxRoot /home/me/agent_loop -Command doctor
 `;
 
-export function parseArguments(args: readonly string[]): { command: "doctor" | "run" | "help"; config?: string; request?: string; wsl2: boolean } {
-  if (args.length === 0 || args[0] === "--help" || args[0] === "-h") return { command: "help", wsl2: false };
+export function parseArguments(args: readonly string[]): { command: "doctor" | "run" | "help"; config?: string; request?: string } {
+  if (args.length === 0 || args[0] === "--help" || args[0] === "-h") return { command: "help" };
   const command = args[0];
   if (command !== "doctor" && command !== "run") throw new TypeError("command must be doctor or run; use --help");
   const values = new Map<string, string>();
-  let wsl2 = false;
   for (let index = 1; index < args.length; index += 1) {
     const option = args[index]!;
-    if (option === "--wsl2" && !wsl2) {
-      wsl2 = true;
-      continue;
-    }
     if (!["--config", "--request"].includes(option) || values.has(option)) throw new TypeError("unknown or repeated option; use --help");
     const value = args[++index];
     if (!value || value.startsWith("--")) throw new TypeError(`${option} needs a file path`);
@@ -44,7 +38,7 @@ export function parseArguments(args: readonly string[]): { command: "doctor" | "
   }
   if (command === "run" && !values.has("--config")) throw new TypeError("run requires --config FILE");
   if (command === "doctor" && values.has("--request")) throw new TypeError("--request is only valid for run");
-  return { command, config: values.get("--config"), request: values.get("--request"), wsl2 };
+  return { command, config: values.get("--config"), request: values.get("--request") };
 }
 
 async function writeLine(line: unknown): Promise<void> {
@@ -101,7 +95,7 @@ export async function main(args: readonly string[]): Promise<number> {
   process.once("SIGTERM", stop);
   try {
     const config = options.config ? await readHostConfig(options.config) : undefined;
-    const diagnosis = await diagnoseHost(config, options.wsl2, controller.signal);
+    const diagnosis = await diagnoseHost(config, controller.signal);
     if (options.command === "doctor") {
       await writeLine(diagnosis);
       return diagnosis.ok ? 0 : 2;

@@ -2,7 +2,7 @@
 
 从 [公开入口](../index.ts) 导入 `createAgentBackend`、`createAgentHttpHandler`、worker 和存储接口。[根 README](../../README.md#默认-web-后端) 有可用的文本运行模板。宿主负责认证、业务授权、模型和执行器配置、状态路径、部署和页面。
 
-普通 Chat 只需 `runner: { model }`，默认不注册工具。可按需覆盖指令、运行限额、上下文预算和轻量模型。提供 `dataDir` 后会在其中创建默认 SQLite 会话文件；显式 `conversations` 配置优先。没有存储时用 `history` 显式续聊，请求 `conversationId` 返回 `400`；参考 Chat 页面需要会话存储。Node 宿主可直接复用 [默认 Worker 装配](../../web/README.md#在自有宿主挂载-worker)。
+普通 Chat 只需 `runner: { model }`，默认不注册工具。可按需覆盖指令、运行限额、上下文预算和轻量模型。提供 `dataDir` 后会在其中创建默认 SQLite 会话文件；显式 `conversations` 配置优先。没有存储时用 `history` 显式续聊，请求 `conversationId` 返回 `400`。Node 宿主可直接复用 [默认 Worker 装配](../../node/backend.ts)。
 
 ## 路由与请求边界
 

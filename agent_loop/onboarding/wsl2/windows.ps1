@@ -26,9 +26,14 @@ foreach ($file in @($Config, $RequestFile)) {
     }
 }
 
-$wslArgs = @("--distribution", $Distribution, "--user", "root", "--cd", $LinuxRoot,
+$distributionArgs = @("--distribution", $Distribution, "--user", "root")
+$kernel = & wsl.exe @distributionArgs --exec uname -r
+if ($LASTEXITCODE -ne 0 -or $kernel -notmatch "microsoft.*WSL2") {
+    throw "Select a WSL2 distribution with a Linux kernel."
+}
+$wslArgs = $distributionArgs + @("--cd", $LinuxRoot,
     "--exec", $Node, "--experimental-strip-types", "--disable-warning=ExperimentalWarning",
-    "node/main.ts", $Command, "--wsl2")
+    "node/main.ts", $Command)
 if ($Config) { $wslArgs += @("--config", $Config) }
 if ($RequestFile) { $wslArgs += @("--request", $RequestFile) }
 

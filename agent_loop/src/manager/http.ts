@@ -57,12 +57,11 @@ async function managerStats(store: ManagerStore, tasks: readonly Task[], reports
   const weekStart = now - 7 * DAY_MS;
   const monthStart = now - 30 * DAY_MS;
   const weekRuns = tasks.flatMap((task) => task.runs).filter((run) => Date.parse(run.startedAt) >= weekStart);
-  let managerCost = 0;
+  const { managerCost } = await store.fileCycleCostsSince(weekStart);
   const managerUsage: unknown[] = [];
   const mergedBranches = new Set<unknown>();
   for (const event of await store.recentEvents(2_000)) {
     if (event.type === "cycle_finished" && Date.parse(event.at) >= weekStart) {
-      managerCost += (event.usage as { cost?: number } | undefined)?.cost ?? 0;
       if (!event.skipped && Date.parse(event.at) <= now) managerUsage.push(event.usage);
     }
     if (event.type === "branch_merged") mergedBranches.add(event.branch);

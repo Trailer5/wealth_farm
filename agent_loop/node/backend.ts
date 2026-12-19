@@ -11,13 +11,14 @@ export { parseHostConfig, readHostConfig } from "./config.ts";
 
 export type LocalAgentBackendOptions = Omit<AgentBackendOptions, "runner" | "dataDir" | "parseRunExtensions"> & {
   readonly model?: ModelAdapter;
+  readonly chatInstructions?: readonly string[];
   readonly env?: Readonly<Record<string, string | undefined>>;
   readonly workers?: readonly string[];
   readonly authorizeWorker?: (context: { readonly userId: string; readonly agent: LocalAgent }) => boolean | Promise<boolean>;
 };
 
 export async function createLocalAgentBackend(config: HostConfig, options: LocalAgentBackendOptions = {}) {
-  const { workers: requestedWorkers = [], env = process.env, model: configuredModel, authorizeWorker, onConversationDeleted, ...backendOptions } = options;
+  const { workers: requestedWorkers = [], env = process.env, model: configuredModel, chatInstructions, authorizeWorker, onConversationDeleted, ...backendOptions } = options;
   const workers = [...new Set(requestedWorkers)].map((name) => {
     if (!(LOCAL_AGENTS as readonly string[]).includes(name)) throw new TypeError(`Unknown worker: ${name}`);
     if (name === "developer" && !config.repository) throw new TypeError("The Developer worker requires a repository in the config");
@@ -27,7 +28,7 @@ export async function createLocalAgentBackend(config: HostConfig, options: Local
   const lightModel = config.lightModel && createLocalModel(config, env, config.lightModel);
   await checkDataDirectory(config.dataDir);
   await mkdir(config.dataDir, { recursive: true, mode: 0o700 });
-  const chat = createChatRunner({ model, lightModel, contextBudget: config.contextBudget, historyLimits: config.historyLimits, maxStoredAnswerChars: config.maxStoredAnswerChars });
+  const chat = createChatRunner({ model, lightModel, instructions: chatInstructions, contextBudget: config.contextBudget, historyLimits: config.historyLimits, maxStoredAnswerChars: config.maxStoredAnswerChars });
 
   const backend = createAgentBackend({
     ...backendOptions, dataDir: config.dataDir,

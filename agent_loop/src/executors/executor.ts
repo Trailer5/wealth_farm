@@ -23,8 +23,11 @@ export type CommandResult = {
 
 export type CommandExecutor = {
   readonly name: string;
+  readonly environmentNotes?: readonly string[];
   // Must terminate everything it started when the signal aborts or the timeout passes.
   run(workspace: Workspace, request: CommandRequest, signal: AbortSignal): Promise<CommandResult>;
+  withWorkspaceFiles?<Result>(workspace: Workspace, access: () => Promise<Result>): Promise<Result>;
+  release?(workspace: Workspace): Promise<void>;
   // Removes sandboxes left behind by host processes that no longer exist; returns their names.
   cleanupOrphans?(): Promise<string[]>;
 };
@@ -133,7 +136,9 @@ export function runSupervised(spec: SupervisedProcess, signal: AbortSignal): Pro
         .stop()
         .catch(() => undefined)
         .then(() => {
-          graceTimer = setTimeout(() => child.kill("SIGKILL"), KILL_GRACE_MS);
+          if (child.exitCode === null && child.signalCode === null) {
+            graceTimer = setTimeout(() => child.kill("SIGKILL"), KILL_GRACE_MS);
+          }
         });
       return stopping;
     };

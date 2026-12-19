@@ -1,6 +1,8 @@
 import type { BaseAgent } from "../agents/base-agent.ts";
 import { assertContextBudget, compactMessages, messageChars, type ContextBudget } from "../context/compact.ts";
 import { SUMMARY_PREFIX, summarizeTranscript, summaryBoundary } from "../context/summarize.ts";
+import { WorkingEvidence } from "../context/working.ts";
+import { resumeSession, sessionSignature, type WorkingSession } from "../context/session.ts";
 import { UsageObserver, type UsageObservation } from "../observability/usage.ts";
 import { evaluateDecision, type PermissionDecision, type ToolPolicy } from "../policy/policy.ts";
 import { ModelResponseError, type FinishReason, type ModelAdapter, type ModelObserver, type ModelRequestDiagnostics, type ModelResponse, type ModelStreamDiagnostics, type ToolSpec } from "../providers/model.ts";
@@ -61,7 +63,7 @@ export type AgentEvent =
       readonly type: "model_request";
       readonly runId: string;
       readonly turn: number;
-      readonly compaction?: { readonly omittedToolOutputs: number; readonly droppedMessages: number };
+      readonly compaction?: { readonly omittedToolOutputs: number; readonly droppedMessages: number; readonly overBudgetChars?: number };
     }
   // Partial assistant text from a streaming model; the following model_response carries the complete text.
   | { readonly type: "model_delta"; readonly runId: string; readonly turn: number; readonly text: string }
@@ -107,8 +109,12 @@ export type TraceRecord =
       readonly depth: number;
       readonly agentId: string;
       readonly agentVersion: string;
+      readonly roleFingerprint?: string;
+      readonly configFingerprint?: string;
+      readonly executionProfile?: string;
       readonly input: string;
       readonly historyMessages: number;
+      readonly resumedFromRunId?: string;
       readonly tools: readonly string[];
       readonly limits: RunLimits;
     }
@@ -121,7 +127,7 @@ export type TraceRecord =
       readonly messagesSent: number;
       readonly charsSent: number;
       readonly summarizedMessages?: number;
-      readonly compaction?: { readonly omittedToolOutputs: number; readonly droppedMessages: number };
+      readonly compaction?: { readonly omittedToolOutputs: number; readonly droppedMessages: number; readonly overBudgetChars?: number };
       readonly requestDiagnostics?: ModelRequestDiagnostics;
       readonly durationMs: number;
       readonly content?: string;
@@ -151,6 +157,7 @@ type ModelCallTrace = Extract<TraceRecord, { type: "model_call" }>;
 type ModelCallResultTrace = Pick<ModelCallTrace, "model" | "content" | "toolCalls" | "finishReason" | "usage" | "error" | "streamDiagnostics">;
 
 export type RunResult = {
+  readonly sessionResumed?: boolean;
   readonly runId: string;
   readonly status: RunStatus;
   readonly finalText: string;
@@ -180,6 +187,8 @@ export type RunOptions<TContext> = {
   readonly limits?: Partial<RunLimits>;
   // Applied to what is sent to the model each turn; the returned transcript stays complete.
   readonly contextBudget?: ContextBudget;
+  readonly runtimeStatus?: boolean;
+  readonly session?: WorkingSession;
   readonly signal?: AbortSignal;
   readonly runId?: string;
   // Nesting level for delegated runs; set by delegation tools, not by hosts.
@@ -266,9 +275,28 @@ export async function* runAgent<TContext>(options: RunOptions<TContext>): AsyncG
   }));
 
   const messages: Message[] = [];
+  const evidence = new WorkingEvidence();
   if (definition.instructions.length > 0) messages.push({ role: "system", content: definition.instructions.join("\n\n") });
   const conversationStart = messages.length;
-  messages.push(...(options.history ?? []), { role: "user", content: options.input });
+  const signature = options.session && sessionSignature(options.session.scope, [definition.id, definition.version, definition.instructions, options.model.model, toolSpecs]);
+  const traceSetup = () => {
+    if (!options.trace) return {};
+    try {
+      return {
+        roleFingerprint: sessionSignature("role", definition.instructions.slice(0, options.agent.baseInstructionCount)),
+        configFingerprint: sessionSignature("config", [definition.executionProfile, toolSpecs, limits, options.contextBudget]),
+        ...(definition.executionProfile ? { executionProfile: definition.executionProfile } : {}),
+      };
+    } catch {
+      return {};
+    }
+  };
+  const task: Message = { role: "user", content: options.input };
+  const tail: Message = options.session?.resumedInput ? { role: "user", content: options.session.resumedInput } : task;
+  const resumed = signature && options.session ? resumeSession(options.session.previous, signature, [...messages, tail], options.contextBudget) : undefined;
+  const refOffset = resumed ? options.session?.previous?.lastRef ?? 0 : 0;
+  const priorStatuses = new Set(resumed ? options.session?.previous?.statusPositions : []);
+  messages.push(...(resumed?.filter((_, index) => !priorStatuses.has(index)) ?? options.history ?? []), resumed ? tail : task);
   const taskIndex = messages.length - 1;
   // Earlier steps replaced by a summary in what is sent to the model; the returned transcript stays complete.
   let summary: { text: string; coveredTo: number } | undefined;
@@ -288,6 +316,12 @@ export async function* runAgent<TContext>(options: RunOptions<TContext>): AsyncG
   }, limits.maxDurationMs);
 
   let turns = 0;
+  let previousTurnUsage: Usage | undefined;
+  const statuses = new Set<Message>();
+  if (resumed) for (const index of priorStatuses) statuses.add(resumed[index]!);
+  let sentPrefix: { view: readonly Message[]; through: number } | undefined = resumed
+    ? { view: [...messages.slice(0, conversationStart), ...resumed], through: taskIndex } : undefined;
+  let summaryMessage: Message | undefined;
   let toolCallCount = 0;
   let inputTokens = 0;
   let outputTokens = 0;
@@ -385,6 +419,7 @@ export async function* runAgent<TContext>(options: RunOptions<TContext>): AsyncG
     policy: options.policy,
     ...(options.contextBudget ? { contextBudget: options.contextBudget } : {}),
     deadline: deadlineAt,
+    workingContext: input => evidence.execute(input, refOffset + (summary?.coveredTo ?? 0)),
     reserveToolCalls(requested) {
       const granted = Math.max(0, Math.min(Math.floor(requested), limits.maxToolCalls - toolCallCount));
       toolCallCount += granted;
@@ -411,6 +446,7 @@ export async function* runAgent<TContext>(options: RunOptions<TContext>): AsyncG
   ): Generator<AgentEvent, RunResult> {
     const result: RunResult = {
       runId,
+      ...(options.session ? { sessionResumed: !!resumed } : {}),
       status,
       finalText: details.finalText ?? "",
       messages: [...messages],
@@ -443,22 +479,50 @@ export async function* runAgent<TContext>(options: RunOptions<TContext>): AsyncG
     evaluateDecision(source, run, controller.signal);
 
   // What is sent to the model: the transcript with earlier steps summarized and old outputs compacted to the budget.
-  function buildRequest() {
-    let working: Message[] = [...messages];
-    let summaryMessage: Message | undefined;
-    if (summary) {
+  function buildRequest(finalAnswer = false) {
+    let working: Message[];
+    if (sentPrefix) {
+      working = [...sentPrefix.view, ...messages.slice(sentPrefix.through)];
+    } else if (summary) {
       summaryMessage = { role: "user", content: `${SUMMARY_PREFIX}\n${summary.text}` };
-      // The current request stays verbatim even when the steps after it are summarized.
-      const pinned = summary.coveredTo > taskIndex ? [messages[taskIndex] as Message] : [];
-      working = [...messages.slice(0, conversationStart), ...pinned, summaryMessage, ...messages.slice(summary.coveredTo)];
+      const pinned = summary.coveredTo > taskIndex ? [task] : [];
+      const recent = messages.slice(summary.coveredTo).map(message => message === tail ? task : message);
+      working = [...messages.slice(0, conversationStart), ...pinned, summaryMessage, ...recent];
+    } else {
+      working = [...messages];
     }
-    const compacted = options.contextBudget ? compactMessages(working, options.contextBudget) : undefined;
-    const requestMessages = compacted?.messages ?? working;
+    const budget = options.contextBudget;
+    if (budget && resumed && tail !== task && working.includes(tail) && charsOf(working) > budget.maxChars) {
+      working = [...messages.slice(0, conversationStart), task, ...messages.slice(taskIndex + 1)];
+    }
+    const compacted = budget ? compactMessages(working, budget, working.includes(task) ? task : messages[taskIndex]) : undefined;
+    const requestMessages = [...(compacted?.messages ?? working)];
+    if (options.runtimeStatus && turns > 1 && !finalAnswer) {
+      const usage = usageObserver.snapshot().total;
+      const status = [
+        `[Runtime status; not a user request] Turn ${turns}/${limits.maxTurns}`,
+        `${Math.max(0, Math.floor((deadlineAt - Date.now()) / 1000))}s left of ${limits.maxDurationMs / 1000}s`,
+        `${limits.maxToolCalls - toolCallCount} tool calls left of ${limits.maxToolCalls}`,
+        `messages ${charsOf(requestMessages)} chars${budget ? ` (target ${budget.maxChars})` : ""}`,
+      ];
+      if (limits.maxTokens !== Number.MAX_SAFE_INTEGER) status.push(`${scope.remainingTokens()} run tokens left`);
+      if (budget?.summarizeAtChars) status.push(`unsummarized ${charsOf(messages.slice(summary?.coveredTo ?? conversationStart))}/${budget.summarizeAtChars} chars`);
+      if (previousTurnUsage) {
+        status.push(`last turn input ${previousTurnUsage.inputTokens} tokens`);
+        if (previousTurnUsage.cachedInputTokens !== undefined) status.push(`${previousTurnUsage.cachedInputTokens} cached`);
+      }
+      if (usage.reportedCost !== null) status.push(`run reported cost ${usage.reportedCost} (${usage.costReportedCalls}/${usage.calls} calls incl. helpers)`);
+      const snapshot: Message = { role: "user", content: status.join("; ") };
+      requestMessages.push(snapshot);
+      statuses.add(snapshot);
+    }
+    sentPrefix = { view: requestMessages, through: messages.length };
     return {
       requestMessages,
       ...(summary && summaryMessage && requestMessages.includes(summaryMessage) ? { summarizedMessages: summary.coveredTo - conversationStart } : {}),
-      ...(compacted && (compacted.omittedToolOutputs || compacted.droppedMessages)
-        ? { compaction: { omittedToolOutputs: compacted.omittedToolOutputs, droppedMessages: compacted.droppedMessages } }
+      ...(compacted && (compacted.omittedToolOutputs || compacted.droppedMessages || compacted.overBudgetChars)
+        ? { compaction: { omittedToolOutputs: compacted.omittedToolOutputs, droppedMessages: compacted.droppedMessages,
+          ...(compacted.overBudgetChars ? { overBudgetChars: compacted.overBudgetChars } : {}) } }
         : {}),
     };
   }
@@ -470,7 +534,7 @@ export async function* runAgent<TContext>(options: RunOptions<TContext>): AsyncG
       role: "user",
       content: `[The ${limitName} limit for this task has been reached.] Do not call tools. Using only the information gathered above, give your best answer now and state clearly what remains unverified or unfinished.`,
     });
-    const { requestMessages, ...contextTrace } = buildRequest();
+    const { requestMessages, ...contextTrace } = buildRequest(true);
     const { compaction } = contextTrace;
     yield { type: "model_request", runId, turn: turns, ...(compaction ? { compaction } : {}) };
     const callTrace = modelTrace({ type: "model_call", runId, turn: turns, purpose: "final_answer", ...(options.model.model ? { model: options.model.model } : {}), messagesSent: requestMessages.length, charsSent: charsOf(requestMessages), ...contextTrace });
@@ -572,8 +636,10 @@ export async function* runAgent<TContext>(options: RunOptions<TContext>): AsyncG
       depth: options.depth ?? 0,
       agentId: definition.id,
       agentVersion: definition.version,
+      ...traceSetup(),
       input: options.input,
-      historyMessages: options.history?.length ?? 0,
+      historyMessages: taskIndex - conversationStart,
+      ...(resumed && options.session?.previous ? { resumedFromRunId: options.session.previous.runId } : {}),
       tools: [...exposed.keys()],
       limits,
     });
@@ -587,10 +653,11 @@ export async function* runAgent<TContext>(options: RunOptions<TContext>): AsyncG
       const budget = options.contextBudget;
       if (budget?.summarizeAtChars) {
         const from = summary?.coveredTo ?? conversationStart;
-        const uncovered = messages.slice(from).reduce((sum, message) => sum + messageChars(message), 0);
-        const boundary = summaryBoundary(messages, from, budget.keepRecentChars ?? Math.floor(budget.summarizeAtChars / 4));
+        const active = evidence.view(messages);
+        const uncovered = charsOf(messages.slice(from));
+        const boundary = summaryBoundary(active, from, budget.keepRecentChars ?? Math.floor(budget.summarizeAtChars / 4));
         if (uncovered > budget.summarizeAtChars && boundary > from) {
-          const covered = messages.slice(from, boundary);
+          const covered = active.slice(from, boundary);
           const summaryModel = options.lightModel ?? options.model;
           const callTrace = modelTrace({ type: "model_call", runId, turn: turns, purpose: "summary", ...(summaryModel.model ? { model: summaryModel.model } : {}), messagesSent: covered.length, charsSent: charsOf(covered) });
           try {
@@ -607,6 +674,8 @@ export async function* runAgent<TContext>(options: RunOptions<TContext>): AsyncG
             if (response.usage) scope.addUsage(response.usage);
             callTrace.record({ ...(response.model ? { model: response.model } : {}), content: text, ...(response.usage ? { usage: response.usage } : {}) });
             summary = { text, coveredTo: boundary };
+            sentPrefix = undefined;
+            statuses.clear();
             yield { type: "context_summarized", runId, turn: turns, summarizedMessages: boundary - from, summaryChars: text.length };
           } catch (error) {
             callTrace.record(modelFailure(error));
@@ -643,16 +712,18 @@ export async function* runAgent<TContext>(options: RunOptions<TContext>): AsyncG
         ...(response.usage ? { usage: response.usage } : {}),
       });
 
+      previousTurnUsage = response.usage;
       if (response.usage) countUsage(response.usage);
       const problem = protocolProblem(response);
       if (problem) return yield* finish("protocol_error", { error: problem });
 
-      messages.push({
+      const reply: Message = {
         role: "assistant",
         content: response.content,
         toolCalls: [...response.toolCalls],
         ...(response.providerItems?.length ? { providerItems: response.providerItems } : {}),
-      });
+      };
+      messages.push(reply);
       yield {
         type: "model_response",
         runId,
@@ -665,6 +736,11 @@ export async function* runAgent<TContext>(options: RunOptions<TContext>): AsyncG
 
       if (response.toolCalls.length === 0) {
         const status = response.finishReason === "stop" ? "completed" : "incomplete";
+        if (status === "completed" && signature && options.session && !controller.signal.aborted) {
+          const view = [...requestMessages.slice(conversationStart), reply];
+          const statusPositions = view.flatMap((message, index) => statuses.has(message) ? [index] : []);
+          options.session.capture({ signature, runId, messages: view, statusPositions, lastRef: refOffset + messages.length });
+        }
         return yield* finish(status, { finalText: response.content, finishReason: response.finishReason });
       }
 
@@ -703,6 +779,7 @@ export async function* runAgent<TContext>(options: RunOptions<TContext>): AsyncG
         let stop: { status: RunStatus; error?: string; reason: string } | undefined;
         for (const { call, result, durationMs } of outcomes) {
           messages.push({ role: "tool", toolCallId: call.id, content: result.content });
+          evidence.record(refOffset + messages.length, messages[messages.length - 1]!, call.name);
           trace({
             type: "tool_call",
             runId,

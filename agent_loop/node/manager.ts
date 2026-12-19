@@ -5,7 +5,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import {
   agentBranchesSource,
-  BubblewrapExecutor,
+  OciExecutor,
   failedRunsSource,
   callHostApi,
   createModelCycle,
@@ -157,6 +157,7 @@ function createHost(config: HostConfig, configFile: string, store: ManagerStore,
     store,
     settings: configSettingsSource(configFile),
     launcher: new ProcessWorkerLauncher({
+      cleanupRunner: pid => new OciExecutor(sandboxOptions(config)).cleanupOrphans(pid),
       command: process.execPath,
       args: [...NODE_FLAGS, MAIN, "run", "--config", configFile],
       cwd: AGENT_LOOP_ROOT,
@@ -180,7 +181,7 @@ function createHost(config: HostConfig, configFile: string, store: ManagerStore,
       model, lightModel, reporterModel, limits: manager.cycleLimits, contextBudget: localRunBehavior(config).contextBudget,
       traceDirectory: store.paths.cycles, environment: managerEnvironment(config, configFile),
       sandbox: {
-        executor: new BubblewrapExecutor({ ...sandboxOptions(config), homeInWorkspace: true }),
+        executor: new OciExecutor({ ...sandboxOptions(config), profile: "light" }),
         createWorkspace: async () => (await localWorkspaceManager(config)).manager.create("manager"),
       },
     }),
@@ -202,7 +203,7 @@ export async function serveManager(configFile: string, options: { readonly env: 
   const { env, log, signal } = options;
   const first = await readHostConfig(configFile);
   requireManager(first);
-  const diagnosis = await diagnoseHost(first, false, signal);
+  const diagnosis = await diagnoseHost(first, signal);
   if (!diagnosis.ok) throw new Error(`host preflight failed: ${diagnosis.checks.filter((check) => !check.ok).map((check) => `${check.name}: ${check.detail}`).join("; ")}`);
   while (!signal.aborted) {
     const config = await readHostConfig(configFile);

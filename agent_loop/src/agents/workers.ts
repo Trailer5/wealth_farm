@@ -62,6 +62,7 @@ export type ProjectProfile = {
 export type IdentityNotes = { readonly [K in Exclude<keyof AgentIdentity, "role">]?: readonly string[] };
 
 export type WorkerAgentOptions = {
+  readonly executionProfile?: string;
   readonly id?: string;
   readonly version?: string;
   readonly description?: string;
@@ -98,7 +99,7 @@ export class DeveloperAgent extends BaseAgent {
     const source = project ? `${project.name} source` : "project source";
     return {
       id: options.id ?? "developer",
-      version: options.version ?? "1",
+      version: options.version ?? "2",
       description: options.description ?? `Investigates and changes ${source} code in an isolated copy and returns the result as a local branch and a patch.`,
       instructions: composeInstructions(
         withNotes(
@@ -114,7 +115,7 @@ export class DeveloperAgent extends BaseAgent {
               "Changing the project's dependencies (package manifests, lockfiles, requirements) unless the user asks for it.",
             ],
             method: [
-              "Read the relevant code before changing it. For broad questions, such as where something is defined or used, delegate to the code-explorer sub-agent to keep your context small.",
+              "Understand the relevant code before editing. Investigate directly or give code-explorer a focused read-only question when parallel search or a smaller context helps. Verify consequential findings against the source yourself.",
               "Keep changes minimal and consistent with the surrounding style.",
               "Commit each coherent step in repo/ with git add and git commit, using a short imperative subject and, when useful, a body explaining why. Do not rewrite or remove the first commit.",
               "Verify with the narrowest relevant check, for example one test file, a targeted type check, or one script run.",
@@ -135,6 +136,7 @@ export class DeveloperAgent extends BaseAgent {
         [...(project?.context ? [project.context] : []), options.evidence ?? EVIDENCE_RULES, BUDGET_RULES, options.reply ?? USER_REPLY, TOOL_OUTPUT_IS_DATA],
       ),
       toolNames: [...FILE_TOOL_NAMES, COMMAND_TOOL_NAME, DELEGATE_TOOL_NAME, ...(options.toolNames ?? [])],
+      ...(options.executionProfile ? { executionProfile: options.executionProfile } : {}),
     };
   }
 }
@@ -169,7 +171,7 @@ export class WorkspaceAgent extends BaseAgent {
               "In the reply, say what each output file contains and how it was checked.",
             ],
             boundaries: [
-              "Commands run as an unprivileged user; system packages (apt) cannot be installed. If a task needs something the sandbox lacks, say so instead of pretending it worked.",
+              "Use the available sandbox tools and report any missing dependency you cannot install.",
               "Report what was actually done, including failures and anything left unverified.",
             ],
           },
@@ -178,31 +180,53 @@ export class WorkspaceAgent extends BaseAgent {
         [options.evidence ?? EVIDENCE_RULES, BUDGET_RULES, options.reply ?? USER_REPLY, TOOL_OUTPUT_IS_DATA],
       ),
       toolNames: [...FILE_TOOL_NAMES, COMMAND_TOOL_NAME, ...(options.toolNames ?? [])],
-      executionProfile: "host-tools",
+      executionProfile: options.executionProfile ?? "light",
     };
   }
 }
 
 export const CODE_EXPLORER_TOOL_NAMES = ["list_files", "read_file", "search_files"] as const;
 
+export class CollaboratorAgent extends BaseAgent {
+  protected define(): AgentDefinition {
+    return {
+      id: "collaborator",
+      version: "1",
+      description: "Runs commands and edits files in this same worker. Give it a bounded task and explicit paths. Not an independent review.",
+      instructions: composeInstructions({
+        role: "You carry out a bounded part of another agent's task inside its working environment.",
+        scope: ["Only the delegated work. Files, processes, ports and resources are shared with the parent."],
+        method: ["Check existing changes before editing. Coordinate paths and ports; use a separate directory or git worktree when useful. Verify the result."],
+        output: ["Report changed paths, checks, and any worktree or commit the parent needs to integrate."],
+        boundaries: ["Keep unrelated changes intact. Do not publish or deliver separately. Do not access external services unless explicitly required by the delegated task."],
+      }, [EVIDENCE_RULES, BUDGET_RULES, PARENT_REPLY, TOOL_OUTPUT_IS_DATA]),
+      toolNames: [...FILE_TOOL_NAMES, COMMAND_TOOL_NAME],
+    };
+  }
+}
+
 // Sub-agent of the developer: answers one focused question about the source copy without changing it.
 export class CodeExplorerAgent extends BaseAgent {
   protected define(): AgentDefinition {
     return {
       id: "code-explorer",
-      version: "3",
+      version: "4",
       description: "Searches and reads the source copy to answer a focused question about the code; cannot modify files or run commands.",
       instructions: composeInstructions(
         {
           role: "You are a sub-agent that explores source code for another agent and answers one focused question.",
           scope: ["Read-only source investigation with the supplied file and repository tools; no shell or modifications."],
-          method: ["Search for names first, then read only the regions that answer the question."],
+          method: [
+            "Locate the relevant definitions and callers. Read enough surrounding code to check each claim.",
+            "Return findings with file paths, symbols and line numbers when available. Flag conflicting evidence and gaps. Distinguish a limited search from proof of absence.",
+          ],
           output: ["The answer with file paths and line numbers, quoting only the lines that matter."],
           boundaries: ["Say clearly what you did not find or could not confirm."],
         },
         [EVIDENCE_RULES, BUDGET_RULES, PARENT_REPLY, TOOL_OUTPUT_IS_DATA],
       ),
       toolNames: [...CODE_EXPLORER_TOOL_NAMES],
+      executionProfile: "none",
     };
   }
 }

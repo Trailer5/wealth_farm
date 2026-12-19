@@ -56,7 +56,8 @@ def serve(listener, socket_path):
 
 
 def main():
-    if len(sys.argv) < 5 or sys.argv[3] != "--":
+    persistent = len(sys.argv) == 4 and sys.argv[3] == "--init"
+    if not persistent and (len(sys.argv) < 5 or sys.argv[3] != "--"):
         sys.stderr.write("usage: egress-forwarder.py SOCKET PORT -- COMMAND...\n")
         return 2
     socket_path, port, command = sys.argv[1], int(sys.argv[2]), sys.argv[4:]
@@ -64,6 +65,12 @@ def main():
     listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     listener.bind(("127.0.0.1", port))
     listener.listen(64)
+    if persistent:
+        signal.signal(signal.SIGCHLD, signal.SIG_IGN)
+        os.write(3, b"ready")
+        os.close(3)
+        serve(listener, socket_path)
+        return 0
     threading.Thread(target=serve, args=(listener, socket_path), daemon=True).start()
     child = subprocess.Popen(command)
     for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):

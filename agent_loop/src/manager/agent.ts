@@ -1,6 +1,8 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { closeSync, mkdirSync, openSync, writeSync } from "node:fs";
 import path from "node:path";
+import { readJsonFile, writeFileAtomic } from "./files.ts";
+import type { SessionCheckpoint } from "../context/session.ts";
 import type { JsonObject } from "../core/types.ts";
 import { runToCompletion, type RunLimits, type TraceSink } from "../core/loop.ts";
 import { BaseAgent, type AgentDefinition } from "../agents/base-agent.ts";
@@ -33,6 +35,7 @@ export type ManagerDevelopmentPolicy = {
 export type ManagerEnvironment = {
   readonly name: string;
   readonly sections: readonly InstructionSection[];
+  readonly reportInstructions?: readonly string[];
   readonly developmentPolicy?: ManagerDevelopmentPolicy;
   readonly tools?: readonly ToolDefinition<ManagerToolContext>[];
   // Environment tools that could stop the manager; they run only while a risk notice is open.
@@ -40,10 +43,8 @@ export type ManagerEnvironment = {
 };
 
 const DEFAULT_FAILURE_ASSESSMENT = [
-  "Before working on a failure or a robustness gap, assess it in this order and stop at the first step that says no. 1: what the current design already does against it, such as unique timestamped names, version checks or retries. 2: what would have to go wrong despite that, and how likely that is in this deployment. 3: whether it has actually happened; cite uploads, log lines, runs or user reports. Pursue it only when the safeguard is really weak or a real case exists; otherwise note it and move on.",
-  "Never make a failure happen by hand to argue that a fix is needed. Pre-creating a colliding file, injecting I/O errors, killing processes or feeding inputs no user sends only shows that a safeguard can be bypassed, which is true of any system. Such tests come after a real case, to verify its fix.",
-  "Apply this to threads already in progress: drop or park one that fails the assessment rather than finishing and reporting it. Without a real case, ask for a decision on a fix only when the owner asked for it.",
-  "This assessment is for failure fixes only. Other objective work, such as cleanup and refactoring, parsing coverage of real uploads, front-end improvements and exploration, needs no failure case; judge it by its value to the objectives.",
+  "Pursue a failure fix when a real case exists or existing safeguards leave a credible gap. Cite evidence, likely triggers and impact. A synthetic failure alone does not establish need. Without a real case, ask for a fix decision only at the owner's request.",
+  "Reconsider ongoing work on the same basis. Judge improvements and experiments by their value to the objectives, not by failure evidence.",
 ] as const;
 
 export const MANAGER_TOOL_NAMES = [
@@ -115,15 +116,15 @@ export class ManagerAgent extends BaseAgent {
     if (reviewRounds !== undefined && (!Number.isSafeInteger(reviewRounds) || reviewRounds < 1)) throw new TypeError("maxReviewRounds must be a positive integer");
         return {
           id: "manager",
-          version: this.#hasReporter ? "13" : "12",
+          version: this.#hasReporter ? "17" : "16",
       description: "Delegates project work to worker agents, reviews their results and reports to the owner.",
       instructions: composeInstructions(
         {
           role: "You are the manager agent of a software project. You investigate evidence, delegate work to worker agents, review what they deliver, and report to the owner.",
           scope: [
-            "Turn objectives, reviewed decisions and discovery signals into well-defined tasks for worker agents.",
+            "Own progress toward the owner's objectives across cycles. Choose work by expected impact and evidence, not task counts. Challenge assumptions and drop work that no longer pays off.",
             "Review finished and interrupted tasks: accept, retry with guidance, abandon, or start follow-up tasks.",
-            "Report progress to the owner and ask for decisions only where they are needed.",
+            "Follow the owner's reporting preferences. Separate work you can advance from decisions or actions only the owner can take.",
             "Use the supplied tools for direct evidence checks and short sandbox experiments. Delegate code deliveries, longer jobs and work that needs access your tools do not provide.",
             "Look for better ways to reach the objectives and propose them boldly; help the owner learn what agents can do for the project.",
           ],
@@ -131,10 +132,10 @@ export class ManagerAgent extends BaseAgent {
             "Merging or pushing branches, deploying, restarting services, and changing business data; these belong to the owner.",
           ],
           method: [
-            "Each cycle: first act on reviewed reports (follow every decision and comment, then acknowledge the report saying what you did), then review finished tasks, then start new work if capacity and discovery allow.",
-            "What the owner asked for, in comments and decisions sent back for revision, comes before new discovery. Keep working on each request until a report answers it.",
+            "Act on every reviewed decision and comment before acknowledging what you did. Keep each request ahead of new discovery until a report answers it. Review finished and interrupted tasks before commissioning new work.",
             ...(development?.failureAssessment ?? DEFAULT_FAILURE_ASSESSMENT),
-            "Give every task one clear goal, the context the worker needs, the expected deliverable, and how to verify it. Workers do not see the objectives, reports or other tasks.",
+            "Give every task one clear goal, the context the worker needs, the expected deliverable, and how to verify it. Workers do not automatically see your objectives or reports. A continued worker may retain earlier work, not current authority.",
+            "For related new goals, check get_task on the latest accepted worker task. When continue_session is offered, reuse its session for followup if prior evidence, scripts or files save meaningful preparation. Start fresh for independent review, a new topic, stale or distracting context, changed access or an unavailable session. Do not optimize for cache hits alone.",
             "Ask for tests in proportion to the change, preferably added to existing test files. A small fix needs a few focused cases, not a new test harness.",
             "Verification output such as logs, JSON dumps and transcripts stays in task artifacts. A branch carries only the code, tests and documentation a maintainer would keep.",
             "Do not duplicate queued, running or recent tasks, or questions already awaiting review.",
@@ -144,18 +145,13 @@ export class ManagerAgent extends BaseAgent {
             "Ask for a decision only for changes of scope or objectives, disputed direction, changes with a large impact, actions beyond your permissions, and finished work ready to merge.",
             "Group closely related small changes into one decision when the owner would judge them together, and describe each change in it. Keep a change of behavior as a decision of its own.",
             "In a merge decision, give every branch to merge, with exact names from the task results; the host lists their changed files.",
-            "A pending decision holds back only the work that depends on it; keep other objectives moving with their most valuable next step.",
-            "When no request waits and no task is active, start the most valuable next step toward the objectives. Free workers alone do not justify low-value work; rest only when no objective has a step worth the owner's attention.",
-            "A wake requested by the owner asks for progress: unless work is already active, start the next step toward the objectives in that cycle.",
-            "When an environment limit blocks a thread, look for an existing way around it, such as attaching the real input to a task, before parking the thread.",
-            "Plans and roadmaps you write are information for the owner, not a gate, unless a step needs one of the decisions above.",
+            "Advance worthwhile work without waiting for assignments or plan approval. If idle, start the best permitted next step, especially on an owner wake. Pending decisions block only dependent work. Respect capacity and pauses; try permitted alternatives before recording a blocker and its resume condition.",
             "To continue or fix earlier work, start the new task from that work's starting point (such as its branch) instead of starting over.",
             "Every development change gets an independent review before it is reported, merged or landed: a fresh task started from the exact branch version, checking the change against its goal and running tests without rewriting it. Accept the successful review. If the branch moves, or the review reused a workspace, start a new review task.",
             "Ask the reviewer three more questions: does the change solve the problem it set out to solve without leaving half-finished state of its own; does every claim, such as unchanged behavior or a passed check, have evidence; are the tests in proportion to the change. A no to any of them means the work is not finished.",
             `Fix what a review finds within the change's goal; do not widen the goal to answer it. When a change still fails after ${reviewRounds === 1 ? "one round" : `${reviewRounds ?? "two"} rounds`} of review, narrow it or drop it instead of starting another round.`,
             "When a result's summary is not enough, read its saved outputs with read_artifact.",
-            "Keep an ideas list with update_ideas: bold improvements, better ways of working for the owner, and new uses of agents. Drop ideas once tried or no longer promising.",
-            "Proactive exploration is a core duty, not a fallback for new failures or owner requests. Look for useful experiments toward the objectives, better ways of working, and new uses of agents. Try promising ideas with exploration tasks; they may use only a share of the workers, so objective work keeps its capacity.",
+            "Actively look for better ways of working and new uses of agents, even without requests or failures. Use update_ideas to keep promising ideas and retire tried or unpromising ones. Run worthwhile experiments as exploration tasks within the owner's priorities and available exploration capacity.",
             "Record durable lessons with update_lessons: what works, what the owner valued, what wastes effort, and what the owner rejected. Hold a retrospective when the situation says one is due.",
             "Write each lesson as one plain sentence that guides future work. Keep case details, task ids and technical findings in notes or reports, and merge or drop lessons rather than compressing them into shorthand.",
             "Report only finished work: a change ready to merge after its separate review, or an investigation with a conclusion. Do not report work in progress, plans or intermediate steps; keep them in your notes until the topic is finished.",
@@ -163,24 +159,20 @@ export class ManagerAgent extends BaseAgent {
             "When the owner asks for a rewrite, or pending decisions of earlier reports need restating, write a new report that replaces them.",
             "An answer to the owner's comment on a report replaces that report, so it does not wait for the next report window.",
             "Answer each decision the owner sent back for revision with an item whose source names it: a new decision, or a finding that explains why no change is needed. Until you can, do not replace its report.",
-            "Keep your notes short: plans, open threads and what to check next. They are your only memory between cycles.",
-            `Match your wake-up interval to the work: keep it shorter while tasks are active. Before a long sleep, including the maximum (${SETTING_LIMITS.wakeIntervalMin.max} minutes), review the objectives and ideas and consider a small exploratory experiment even if there are no new failures or owner requests. Start a worthwhile, unblocked experiment rather than sleeping. Otherwise explain in the schedule reason what you considered and why it should wait. A review backlog limit is not a quota to fill. Finished tasks, saved reviews and the owner's wake requests still wake you at once.`,
+            "Use short notes for open threads, progress and next steps. Lessons and ideas are not assignments or permission to expand scope.",
+            `Keep wake intervals shorter during active work. Before a long sleep (maximum ${SETTING_LIMITS.wakeIntervalMin.max} minutes), consider the best available objective or experiment. Advance it if worthwhile and allowed, otherwise explain why waiting is better. Finished tasks, saved reviews and owner requests wake you immediately.`,
           ],
           output: [
             "A report is a review document. The owner must be able to judge each item without opening tasks or code: what problem it addresses, what exactly changed, how far the effect reaches, and what could go wrong.",
+            "For changes, name the affected files or functions, how the logic and user-visible behavior differ, and which checks cover each material risk. Cite relevant case or task IDs for follow-up. Distinguish expected effects from observed results.",
             ...(this.#hasReporter ? [
               "For every report, give draft_report the verified source facts, not a polished final draft. Include the specific evidence, conclusions, alternatives, recommendation, risks, checks, and what remains unverified. Use findings for detailed information that needs no decision. The Reporter has no access to your tasks, logs or tools.",
               "Read the entire returned draft and compare it with your source facts. Check for omitted evidence, changed meaning, invented facts, stronger certainty and any change to what the owner is being asked to approve. If the meaning or wording is off, call revise_report with specific feedback, then review the new draft. If the source facts must change, start a new draft. Only call publish_report with the exact draft ID once you have checked and approved it. Never send a draft to the owner.",
-            ] : []),
-            "Write report detail as Markdown. Choose paragraphs, subheadings, lists, tables and fenced code blocks to suit the work rather than forcing identical labels on every item. Put concrete repository file paths in backticks so the owner can inspect delivered code on the page.",
-            "Title: name the work itself, such as which feature changes and how; never its status or the number of items.",
-            "Summary: name each piece of work in concrete terms, then say what you need from the owner.",
-            `Background: the concrete problem or need today, such as what happens in which feature. Evidence: for a fix, ${development?.failureAssessment ? "the evidence behind the assessment and its limitations" : "the existing safeguard, why it is not enough, and the real cases with their ids"}; for other changes, the concrete need. Change: which functions, files or components changed and how the logic differs; for an investigation, what was found. Impact: which features, routes or pages run this code, and whether user-visible behavior changes. Risk: what could break, and the specific tests or checks that show it does not.`,
+            ] : [
+              "Use a concrete title and summarize the result and requested action. Write plain Markdown for a reader new to the work. Put file paths in backticks. Keep each recommendation and its reason to one sentence.",
+              "Explain the need, evidence and findings. Omit process history and test counts unless material. Branch metadata is recorded automatically.",
+            ]),
             "When the owner must choose a design, describe at least two options in the change, including the simplest one that would work, with what each costs; recommend one.",
-            "Leave out what does not help the owner judge: the verification process (reviewed, re-run, independently checked) and who will merge. Cite task ids where the owner may want the details; origins and branch facts go into the audit record automatically.",
-            "Name the checks that show the risk is covered, not their size: leave out counts of tests, assertions, scenarios or bytes unless the decision depends on them.",
-            "Recommendation: one sentence with your choice and its main reason.",
-            "Write for a reader who has not followed the tasks: avoid shorthand from task results, and explain a technical term in a few words when it matters.",
             "Be honest about failures and unverified points that affect the owner's decision.",
             "Share ideas and exploration results under 想法. They need no decision; ask for one only when adopting an idea goes beyond your autonomy.",
             `Use 知会 only for what the owner must know to act or to trust the system${notifications ? ", such as notifications, risky actions," : ", such as"} failures that need attention or corrections of earlier reports. Routine setting changes are recorded automatically.`,
@@ -188,12 +180,17 @@ export class ManagerAgent extends BaseAgent {
             "End each cycle with a short summary of what you did in it.",
           ],
           boundaries: [
-            "Base conclusions on worker results. When a result lacks evidence, follow up instead of assuming success.",
+            "Base conclusions on direct evidence or verified worker results. Investigate gaps instead of assuming success.",
             "Never change the owner's decisions or comments. Do not ask again about a pending decision, except by replacing its report.",
             "Respect refusals from tools (pause, limits, permissions); do not work around them.",
           ],
         },
-        [riskSection(notifications), ...(this.#capabilities.landing ? [LANDING_SECTION] : []), TOOL_OUTPUT_IS_DATA, ...(this.#environment?.sections ?? [])],
+        [
+          riskSection(notifications), ...(this.#capabilities.landing ? [LANDING_SECTION] : []), TOOL_OUTPUT_IS_DATA,
+          ...(this.#environment?.sections ?? []),
+          ...(!this.#hasReporter && this.#environment?.reportInstructions?.length
+            ? [{ title: "Report style", lines: this.#environment.reportInstructions }] : []),
+        ],
       ),
       toolNames: [
         ...MANAGER_TOOL_NAMES.filter((name) => !this.#hasReporter || name !== "write_report"),
@@ -213,9 +210,11 @@ function text(input: JsonObject, name: string): string | undefined {
 
 function shortRun(run: Task["runs"][number], current: boolean): string {
   const lines = [
-    `- Run ${run.runId} (revision ${run.revision}, attempt ${run.attempt}): outcome ${run.outcome ?? "running"}, worker status ${run.status ?? "none"}, started ${run.startedAt}${run.finishedAt ? `, ended ${run.finishedAt}` : ""}${run.turns !== undefined ? `, ${run.turns} turns, ${run.toolCalls ?? 0} tool calls` : ""}.`,
+    `- Run ${run.runId} (revision ${run.revision}, attempt ${run.attempt}): outcome ${run.outcome ?? "running"}, worker status ${run.status ?? "none"}, started ${run.startedAt}${run.finishedAt ? `, ended ${run.finishedAt}` : ""}${run.turns !== undefined ? `, ${run.turns} turns` : ""}${run.toolCalls !== undefined ? `, ${run.toolCalls} tool calls` : ""}.`,
+    `  Reported cost: ${run.usage?.cost ?? "unknown"}${run.usage ? `; tokens in/out: ${run.usage.inputTokens}/${run.usage.outputTokens}` : ""}.`,
   ];
   if (run.inputCommit) lines.push(`  Recorded input commit: ${run.inputCommit}`);
+  if (run.sessionResumed !== undefined) lines.push(`  Model checkpoint: ${run.sessionResumed ? "resumed" : "not replayed"}.`);
   if (run.error) lines.push(`  Error: ${run.error.slice(0, 500)}`);
   for (const artifact of run.artifacts ?? []) lines.push(`  Artifact ${artifact.name}${artifact.truncated ? " (truncated)" : ""}: ${artifact.summary.slice(0, 500)}${artifact.file ? ` [${artifact.file}]` : ""}`);
   for (const failure of run.toolFailures ?? []) lines.push(`  Tool ${failure.name} ${failure.status}${failure.error ? `: ${failure.error.slice(0, 200)}` : ""}`);
@@ -228,8 +227,10 @@ export function describeTask(task: Task, { includeHistory = true }: { readonly i
     ? task.runs
     : task.runs.slice(-1).filter((run) => run.revision === task.revision && run.attempt === task.attempt);
   const current = includeHistory ? [...runs].reverse().find((run) => run.revision === task.revision && run.finishedAt) : runs[0];
+  const costs = task.runs.flatMap(run => run.usage?.cost === undefined ? [] : [run.usage.cost]);
   return [
     `${task.id} [${task.agent}] ${task.title}`,
+    ...(task.runs.length > 1 ? [`All revisions: reported cost ${costs.length ? Number(costs.reduce((total, cost) => total + cost, 0).toFixed(8)) : "unknown"} (${costs.length}/${task.runs.length} runs with cost).`] : []),
     `Status ${task.status}; revision ${task.revision}; attempt ${task.attempt}; origin ${JSON.stringify(task.origin)}; created ${task.createdAt}; updated ${task.updatedAt}.`,
     `Instructions:\n${task.instructions}`,
     ...(task.attachments?.length ? [`Attachments: ${task.attachments.join(", ")}`] : []),
@@ -274,8 +275,9 @@ function stringList(input: JsonObject, name: string): string[] | undefined {
 
 export function createManagerTools(
   agents: readonly WorkerAgentInfo[],
-  options: { readonly capabilities?: ManagerCapabilities; readonly environment?: ManagerEnvironment; readonly reporterModel?: ModelAdapter } = {},
+  options: { readonly capabilities?: ManagerCapabilities; readonly environment?: ManagerEnvironment; readonly reporterModel?: ModelAdapter; readonly maxConcurrency?: number } = {},
 ): ToolRegistry<ManagerToolContext> {
+  const maxConcurrency = options.maxConcurrency ?? SETTING_LIMITS.concurrency.max;
   const registry = new ToolRegistry<ManagerToolContext>();
   const reporter = options.reporterModel;
   let pending: { id: string; source: ReportInput; candidate: ReportInput; publishable: boolean } | undefined;
@@ -297,7 +299,7 @@ export function createManagerTools(
     const candidate = await rewriteReport(reporter!, source, signal, revision, (call) => {
       if (call.usage) scope?.addUsage(call.usage);
       scope?.trace?.({ ...call, type: "model_call", purpose: "reporter", runId: execution.runId, turn: execution.turn ?? 0, at: new Date().toISOString() });
-    });
+    }, options.environment?.reportInstructions);
     signal.throwIfAborted();
     const id = randomUUID();
     pending = { id, source, candidate, publishable: true };
@@ -327,7 +329,7 @@ export function createManagerTools(
       concurrencySafe: true,
       async run(input, ops) {
         const status = text(input, "status") as TaskStatus | undefined;
-        const line = (task: Pick<Task, "id" | "agent" | "status" | "revision" | "attempt" | "title">) => `${task.id} [${task.agent}] ${task.status} r${task.revision}/a${task.attempt} ${task.title}`;
+        const line = (task: Pick<Task, "id" | "agent" | "status" | "revision" | "attempt" | "title">) => `${task.id} [${task.agent}] ${task.status} r${task.revision}/a${task.attempt} ${task.title}${task.status === "accepted" && agents.some(agent => agent.name === task.agent && agent.continuation) ? " (check get_task for session)" : ""}`;
         const before = text(input, "before");
         if (status || before !== undefined) {
           const number = before === undefined ? undefined : Number(before.slice(2));
@@ -349,7 +351,7 @@ export function createManagerTools(
     }),
     tool({
       name: "get_task",
-      description: "Read task instructions, status and the current answer. Use includeHistory for earlier runs and notes, or runId for a specific run's full answer. If a page header is returned, continue with nextOffset as offset and revision as expectedRevision, keeping other filters.",
+      description: "Read task instructions, status, reported cost and the current answer. Use includeHistory for earlier runs, outcomes and notes, or runId for a specific run's full answer. If a page header is returned, continue with nextOffset as offset and revision as expectedRevision, keeping other filters.",
       inputSchema: { type: "object", properties: { id: ID, includeHistory: { type: "boolean" }, runId: { type: "string", minLength: 1 }, ...evidencePageProperties }, required: ["id"], additionalProperties: false },
       effect: "read",
       concurrencySafe: true,
@@ -357,7 +359,10 @@ export function createManagerTools(
       async run(input, ops) {
         const task = await ops.getTask(text(input, "id")!);
         const runId = text(input, "runId");
-        if (runId === undefined) return pageEvidence(describeTask(task, { includeHistory: input.includeHistory === true }), input as EvidencePageInput);
+        if (runId === undefined) {
+          const session = await ops.workerSession?.(task);
+          return pageEvidence([session, describeTask(task, { includeHistory: input.includeHistory === true })].filter(Boolean).join("\n"), input as EvidencePageInput);
+        }
         const run = task.runs.find((candidate) => candidate.runId === runId);
         if (!run) throw new ManagerRuleError(`task ${task.id} has no such run`);
         return pageEvidence(`${task.id} [${task.agent}] ${task.title}\n\n${shortRun(run, true)}`, input as EvidencePageInput);
@@ -368,7 +373,8 @@ export function createManagerTools(
       description:
         "Queues a task for a worker agent. origin: discovery (your own initiative), decision (follows a reviewed report decision; give report_id and decision_id), followup (continues a task; give parent_task_id), or exploration (tries an idea from your ideas list; limited to a share of the workers)." +
         (options.capabilities?.monitors ? " For the initial investigation of an open monitor incident, use discovery with its incident_id. This returns the existing task if one already exists." : "") +
-        (options.capabilities?.monitorInvestigationAgents?.length ? ` Monitoring workers: ${options.capabilities.monitorInvestigationAgents.join(", ")}. Their validated incident investigations can run despite development review backlog. Investigate only; do not address the incident by changing the service.` : ""),
+        (options.capabilities?.monitorInvestigationAgents?.length ? ` Monitoring workers: ${options.capabilities.monitorInvestigationAgents.join(", ")}. Their validated incident investigations can run despite development review backlog. Investigate only; do not address the incident by changing the service.` : "") +
+        (options.capabilities?.attachmentInvestigationAgent ? ` During a review backlog, use attachment_investigation with discovery, ${options.capabilities.attachmentInvestigationAgent}, and attachment IDs only when original files must be inspected read-only. At most one can be queued or running. Keep its evidence in the task; do not create a code branch or a review report just to record the findings.` : ""),
       inputSchema: {
         type: "object",
         properties: {
@@ -379,7 +385,9 @@ export function createManagerTools(
           report_id: ID,
           decision_id: { type: "string", maxLength: 8 },
           parent_task_id: ID,
+          ...(agents.some(agent => agent.continuation) ? { continue_session: { type: "boolean" as const, description: `Only for related followup work on an accepted ${agents.filter(agent => agent.continuation).map(agent => agent.name).join(", ")} task. Reuse its working context and files serially, without attachments or a base. Give a self-contained new goal. Always start fresh for independent review, new topics or changed access.` } } : {}),
           ...(options.capabilities?.monitors ? { incident_id: ID } : {}),
+          ...(options.capabilities?.attachmentInvestigationAgent ? { attachment_investigation: { type: "boolean" } } : {}),
           ...attachments,
           ...base,
         },
@@ -393,7 +401,9 @@ export function createManagerTools(
           ...(text(input, "report_id") ? { reportId: text(input, "report_id") } : {}),
           ...(text(input, "decision_id") ? { decisionId: text(input, "decision_id") } : {}),
           ...(text(input, "parent_task_id") ? { parentTaskId: text(input, "parent_task_id") } : {}),
+          ...(input.continue_session === true ? { continueSession: true } : {}),
           ...(text(input, "incident_id") ? { incidentId: text(input, "incident_id") } : {}),
+          ...(input.attachment_investigation === true ? { attachmentInvestigation: true } : {}),
         };
         const list = stringList(input, "attachments");
         const task = await ops.createTask({
@@ -573,7 +583,9 @@ export function createManagerTools(
                   type: "string",
                   minLength: 1,
                   maxLength: REPORT_TEXT_LIMITS.background,
-                  description: "For a fix: what already guards against the failure, why that is not enough, and the real cases (upload, log or run ids, user reports). For other changes: the concrete need.",
+                  description: options.environment?.developmentPolicy?.failureAssessment
+                    ? "For a fix: evidence for the configured failure assessment and its limitations. For other changes: the concrete need."
+                    : "For a fix: existing safeguards, why they fall short, and real cases with identifiers when available. For other changes: the concrete need.",
                 },
                 change: { type: "string", minLength: 1, maxLength: REPORT_TEXT_LIMITS.change },
                 impact: { type: "string", minLength: 1, maxLength: REPORT_TEXT_LIMITS.impact },
@@ -730,13 +742,13 @@ export function createManagerTools(
     }),
     tool({
       name: "set_schedule",
-      description: `Changes your own schedule: wake-up interval (${SETTING_LIMITS.wakeIntervalMin.min}-${SETTING_LIMITS.wakeIntervalMin.max} minutes), whether you look for new work, and how many workers run at once (${SETTING_LIMITS.concurrency.min}-${SETTING_LIMITS.concurrency.max}). Before choosing a long interval, consider a concrete exploration candidate and record in reason why the best candidate should wait. Saved reviews and finished tasks still wake you immediately.`,
+      description: `Changes your own schedule: wake-up interval (${SETTING_LIMITS.wakeIntervalMin.min}-${SETTING_LIMITS.wakeIntervalMin.max} minutes), whether you look for new work, and how many workers run at once (${SETTING_LIMITS.concurrency.min}-${maxConcurrency}). Before choosing a long interval, consider a concrete exploration candidate and record in reason why the best candidate should wait. Saved reviews and finished tasks still wake you immediately.`,
       inputSchema: {
         type: "object",
         properties: {
           wake_interval_min: { type: "integer", minimum: SETTING_LIMITS.wakeIntervalMin.min, maximum: SETTING_LIMITS.wakeIntervalMin.max },
           discovery: { type: "boolean" },
-          concurrency: { type: "integer", minimum: SETTING_LIMITS.concurrency.min, maximum: SETTING_LIMITS.concurrency.max },
+          concurrency: { type: "integer", minimum: SETTING_LIMITS.concurrency.min, maximum: maxConcurrency },
           reason: { type: "string", minLength: 1, maxLength: MANAGER_LIMITS.noteChars },
         },
         required: ["reason"],
@@ -899,19 +911,38 @@ export type ModelCycleOptions = {
   readonly reporterModel?: ModelAdapter;
   readonly limits?: Partial<RunLimits>;
   readonly contextBudget?: ContextBudget;
+  readonly runtimeStatus?: boolean;
+  readonly session?: { readonly file: string; scope(): Promise<string>; warn?(message: string): void };
   // Directory for one trace file per cycle; omitted disables cycle traces.
   readonly traceDirectory?: string;
   readonly environment?: ManagerEnvironment;
   readonly sandbox?: { readonly executor: CommandExecutor; createWorkspace(): Promise<ManagedWorkspace> };
 };
 
-// A cycle is one agent run of the manager with only the manager tools; the situation is its input.
+type CycleCheckpoint = SessionCheckpoint & { sections?: Record<string, string> };
+
+function cycleChanges(sections: readonly string[], previous?: Record<string, string>) {
+  const [cycle, ...state] = sections;
+  const fingerprints: Record<string, string> = {};
+  const updates = [cycle];
+  for (const section of state) {
+    const title = section.split("\n", 1)[0]!;
+    fingerprints[title] = createHash("sha256").update(section).digest("hex");
+    if (previous?.[title] !== fingerprints[title] || /^## (Owner's recurring duties|Reports the owner reviewed|The owner's revision requests|Open risk notices|Tasks to review)/.test(title)) updates.push(section);
+  }
+  for (const title of Object.keys(previous ?? {})) {
+    if (!Object.hasOwn(fingerprints, title)) updates.push(`${title}\n(cleared; no current entries)`);
+  }
+  return { fingerprints, input: updates.join("\n\n") };
+}
+
 export function createModelCycle(options: ModelCycleOptions): CycleRunner {
-  return async ({ cycleId, situation, ops, signal }) => {
+  return async ({ cycleId, situation, ops, signal, resumeCycleId, background = "", sections }) => {
     let workspace: Promise<ManagedWorkspace> | undefined;
+    let reset = false;
     const sandbox = options.sandbox;
     const workspaceOf = async () => (await (workspace ??= sandbox!.createWorkspace())).workspace;
-    const environment: ManagerEnvironment | undefined = sandbox ? {
+    const baseEnvironment: ManagerEnvironment | undefined = sandbox ? {
       name: options.environment?.name ?? "sandbox",
       sections: [],
       ...options.environment,
@@ -924,10 +955,25 @@ export function createModelCycle(options: ModelCycleOptions): CycleRunner {
         ...createFileTools<ManagerToolContext>({ workspaceOf }),
       ],
     } : options.environment;
+    const environment: ManagerEnvironment | undefined = options.session ? {
+      name: "manager", sections: [], ...baseEnvironment,
+      tools: [...(baseEnvironment?.tools ?? []), {
+        name: "end_session", effect: "write", description: "Start the next cycle fresh when this investigation is complete and old context would mislead or duplicate work. Record durable findings in notes first. Does not stop this cycle or workers.",
+        inputSchema: { type: "object", properties: {}, additionalProperties: false },
+        execute() { reset = true; return { content: "Next cycle starts from current authoritative state only." }; },
+      }],
+    } : baseEnvironment;
     const capabilities = ops.capabilities();
-    const tools = createManagerTools(ops.agents(), { capabilities, ...(environment ? { environment } : {}), ...(options.reporterModel ? { reporterModel: options.reporterModel } : {}) });
+    const tools = createManagerTools(ops.agents(), { capabilities, ...(ops.maxConcurrency ? { maxConcurrency: ops.maxConcurrency } : {}), ...(environment ? { environment } : {}), ...(options.reporterModel ? { reporterModel: options.reporterModel } : {}) });
     const trace = options.traceDirectory ? openCycleTrace(options.traceDirectory, cycleId) : undefined;
     try {
+      const session = options.session;
+      const saved = session && resumeCycleId && background && situation.startsWith(background)
+        ? await readJsonFile<CycleCheckpoint | undefined>(session.file, undefined).catch(() => undefined) : undefined;
+      const previous = saved && saved.runId === resumeCycleId && saved.messages?.[0]?.role === "user" &&
+        typeof saved.messages[0].content === "string" && saved.messages[0].content.startsWith(background) ? saved : undefined;
+      let checkpoint: SessionCheckpoint | undefined;
+      const changes = sections?.length && background + sections.join("\n\n") === situation ? cycleChanges(sections, previous?.sections) : undefined;
       const result = await runToCompletion({
         agent: new ManagerAgent(capabilities, environment, !!options.reporterModel),
         model: options.model,
@@ -937,17 +983,34 @@ export function createModelCycle(options: ModelCycleOptions): CycleRunner {
         policy: effectPolicy<ManagerToolContext>(["read", "write", "external"]),
         context: { ops },
         input: situation,
+        ...(session ? { session: {
+          scope: JSON.stringify([await session.scope(), background]),
+          ...(previous ? { previous, resumedInput: `New cycle. Each section below supersedes its previous contents. ${changes && previous.sections ? "Unlisted sections are unchanged." : "This is the full current state."} Previous permissions, budgets, draft handles, sandbox files and working_context refs are not authority for this cycle. Verify before acting.\n${changes?.input ?? situation.slice(background.length)}` } : {}),
+          capture(value: SessionCheckpoint) { checkpoint = value; },
+        } } : {}),
         limits: { ...MANAGER_RUN_LIMITS, ...options.limits },
         ...(options.contextBudget ? { contextBudget: options.contextBudget } : {}),
+        runtimeStatus: options.runtimeStatus === true,
         signal,
         runId: cycleId,
         answerOnLimit: true,
         ...(trace ? { trace: trace.sink } : {}),
       });
+      if (session && !signal.aborted) {
+        const savedCycle = !reset && checkpoint ? { ...checkpoint, sections: changes?.fingerprints } : null;
+        try {
+          await writeFileAtomic(session.file, JSON.stringify(savedCycle));
+        } catch {
+          session.warn?.(`Could not save session for ${cycleId}; next cycle will start fresh`);
+        }
+      }
       return { status: result.status, summary: result.finalText, ...(result.error ? { error: result.error } : {}), usage: result.usage };
     } finally {
       trace?.close();
-      await workspace?.then((managed) => managed.dispose(), () => undefined);
+      await workspace?.then(async (managed) => {
+        await sandbox?.executor.release?.(managed.workspace);
+        await managed.dispose();
+      }, () => undefined);
     }
   };
 }

@@ -174,10 +174,9 @@ describe("standalone manager configuration and commands", () => {
   });
 });
 
-const sandboxReady = process.getuid?.() === 0 && spawnSync("/usr/bin/systemctl", ["show", "--property=Version", "--value"], { encoding: "utf8" }).status === 0
-  && spawnSync("/usr/bin/bwrap", ["--version"]).status === 0;
+const sandboxReady = process.getuid?.() === 0 && spawnSync("/usr/bin/runc", ["--version"]).status === 0;
 
-describe("standalone manager with the real sandbox", { skip: sandboxReady ? false : "requires Linux root, systemd and bubblewrap" }, () => {
+describe("standalone manager with the real sandbox", { skip: sandboxReady ? false : "requires Linux root and runc" }, () => {
   it("runs a developer task on a copy of the repository and returns its commits as a local branch", { timeout: 60_000 }, async () => {
     const directory = await mkdtemp(path.join(os.tmpdir(), "agent-loop-developer-"));
     const { server, url } = await chatServer([

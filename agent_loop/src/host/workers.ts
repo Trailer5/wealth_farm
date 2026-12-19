@@ -1,7 +1,8 @@
 import { extendAgent, type BaseAgent } from "../agents/base-agent.ts";
 import { renderSection, type InstructionSection } from "../agents/identity.ts";
-import { CodeExplorerAgent, DeveloperAgent, WorkspaceAgent } from "../agents/workers.ts";
-import { createDelegateTool } from "../builtin-tools/delegate.ts";
+import { CODE_EXPLORER_TOOL_NAMES, CodeExplorerAgent, CollaboratorAgent, DeveloperAgent, WorkspaceAgent } from "../agents/workers.ts";
+import { FILE_TOOL_NAMES } from "../builtin-tools/files.ts";
+import { createDelegateTool, DELEGATE_TOOL_NAME } from "../builtin-tools/delegate.ts";
 import { createWorkspaceTools, type WorkspaceContext, type WorkspaceToolsOptions } from "../builtin-tools/workspace-tools.ts";
 import type { CommandExecutor } from "../executors/executor.ts";
 import { runAgent, type RunOptions, type RunResult } from "../core/loop.ts";
@@ -27,6 +28,7 @@ export type WorkspaceWorkerOptions<Context extends WorkspaceContext> = {
   readonly run: Omit<RunOptions<Context>, "agent" | "tools" | "context" | "allowedTools">;
   readonly agent?: BaseAgent;
   readonly toolOptions?: WorkspaceToolsOptions;
+  readonly commandFirst?: boolean;
   readonly skills?: readonly Skill[];
   readonly skillsPath?: string;
   readonly artifactDirectory?: string;
@@ -45,6 +47,7 @@ export type DeveloperWorkerOptions<Context extends WorkspaceContext> = Workspace
 };
 
 type WorkerDelivery = {
+  readonly explorer?: BaseAgent;
   readonly inputCommit?: string;
   readonly toolNames?: readonly string[];
   artifacts(signal: AbortSignal): Promise<RunArtifact[]>;
@@ -88,6 +91,12 @@ async function startWorker<Context extends WorkspaceContext>(
   prepareDelivery: (executor: CommandExecutor, tools: ReturnType<typeof createWorkspaceTools<Context>>) => WorkerDelivery | Promise<WorkerDelivery>,
 ): Promise<HostedRun> {
   const { managed, run, context } = options;
+  let active = typeof options.executor === "function" ? undefined : options.executor;
+  const release = () => active?.release?.(managed.workspace);
+  const dispose = async () => {
+    await release();
+    await managed.dispose();
+  };
   try {
     run.signal?.throwIfAborted();
     const skills = options.skills ?? [];
@@ -95,21 +104,38 @@ async function startWorker<Context extends WorkspaceContext>(
     const report = await materializeInputs(managed.workspace, [...(inputs?.files ?? []), ...skillInputs(skills)]);
     options.onInputs?.(report);
     const executor = typeof options.executor === "function" ? await options.executor() : options.executor;
+    active = executor;
     const tools = createWorkspaceTools<Context>(executor, options.toolOptions);
     const delivery = await prepareDelivery(executor, tools);
-    const allowedTools = options.configureTools?.(tools) ?? tools.names();
+    const base = options.agent ?? defaultAgent();
+    const shared = base.getDefinition().executionProfile === "full";
+    const delegates: BaseAgent[] = delivery.explorer ? [delivery.explorer] : [];
+    if (shared) delegates.push(new CollaboratorAgent());
+    if (delegates.length) tools.register(createDelegateTool<Context>({
+      agents: delegates, concurrencySafe: !shared, maxTurns: 40, defaultToolCalls: 100, timeoutMs: 30 * 60_000,
+    }));
+    const granted = options.configureTools?.(tools) ?? tools.names();
+    const allowedTools = options.commandFirst ? [...granted].filter(name =>
+      !(FILE_TOOL_NAMES as readonly string[]).includes(name) ||
+      (delivery.explorer && (CODE_EXPLORER_TOOL_NAMES as readonly string[]).includes(name)),
+    ) : granted;
     const section = skills.length ? skillsSection(skills, { workspacePath: options.skillsPath ?? "skills" }) : undefined;
     const attached = inputs?.sections ?? [];
     const instructions = options.instructions?.(section, attached) ?? [...(section ? [section] : []), ...attached].map(renderSection);
-    const base = options.agent ?? defaultAgent();
-    const agent = instructions.length || delivery.toolNames?.length ? extendAgent(base, { instructions, toolNames: delivery.toolNames }) : base;
+    const toolNames = [...(delivery.toolNames ?? [])];
+    if (shared && !base.getDefinition().toolNames.includes(DELEGATE_TOOL_NAME)) toolNames.push(DELEGATE_TOOL_NAME);
+    const agent = instructions.length || toolNames.length ? extendAgent(base, { instructions, toolNames }) : base;
     return managedRun({ ...run, agent, tools, allowedTools, context }, {
       ...delivery,
-      dispose: () => managed.dispose(),
+      async artifacts(signal) {
+        await release();
+        return delivery.artifacts(signal);
+      },
+      dispose,
       persist: options.persist,
     });
   } catch (error) {
-    await managed.dispose();
+    await dispose();
     throw error;
   }
 }
@@ -127,10 +153,8 @@ export async function startDeveloperWorker<Context extends WorkspaceContext>(opt
     const repoTools = options.repositoryRead ? createRepositoryReadTools<Context>({ ...options.repositoryRead, commit: workspace.inputCommit ?? workspace.baseCommit }) : [];
     const toolNames = repoTools.map(({ name }) => name);
     for (const tool of repoTools) tools.register(tool);
-    tools.register(createDelegateTool<Context>({
-      agents: [extendAgent(new CodeExplorerAgent(), { toolNames })], concurrencySafe: true, maxTurns: 40, defaultToolCalls: 100, timeoutMs: 30 * 60_000,
-    }));
     return {
+      explorer: extendAgent(new CodeExplorerAgent(), { toolNames }),
       inputCommit: workspace.inputCommit,
       toolNames,
       async artifacts(finishSignal) {
@@ -138,6 +162,7 @@ export async function startDeveloperWorker<Context extends WorkspaceContext>(opt
         const changes = options.collectChanges ? await options.collectChanges(workspace, finishSignal) : await collectChanges(workspace, executor, finishSignal);
         let delivery: RunArtifact[];
         try {
+          await executor.release?.(workspace.workspace);
           if (finishSignal.aborted) return [];
           delivery = await developerArtifacts(changes, workspace.baseCommit, (series) => options.importBranch(workspace, series, options.run.runId ?? randomUUID(), finishSignal), finishSignal);
         } finally {

@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
+import { spawnSync } from "node:child_process";
+import { existsSync } from "node:fs";
+import { mkdir, mkdtemp, readFile, readdir, rename, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { after, before, describe, it } from "node:test";
@@ -13,7 +15,107 @@ before(async () => {
 });
 after(() => rm(base, { recursive: true, force: true }));
 
+const skipVolumes = process.getuid?.() !== 0 || !existsSync("/dev/loop-control") || !existsSync("/usr/bin/runc");
+
+function runInPrivateMounts(script: string) {
+  const child = spawnSync("/usr/bin/unshare", ["--mount", "--propagation", "private", "--", process.execPath, "--experimental-strip-types", "--input-type=module", "-e", `
+    import assert from "node:assert/strict";
+    import { chmod, mkdtemp, readdir, readFile, rm, statfs, writeFile } from "node:fs/promises";
+    import { OciExecutor, WorkspaceManager } from ${JSON.stringify(new URL("../src/index.ts", import.meta.url).href)};
+    const options = { root: process.argv[1], owner: { uid: 65534, gid: 65534 } };
+    const manager = new WorkspaceManager({ ...options, volumeBytes: 32 * 1024 ** 2 });
+    const legacy = new WorkspaceManager(options);
+    ${script}
+  `, path.join(base, "volumes")], { encoding: "utf8", timeout: 20000 });
+  assert.equal(child.status, 0, child.stderr);
+}
+
 describe("persistent workspaces", () => {
+  it("preserves session metadata while the workspace directory is unavailable", async () => {
+    const manager = new WorkspaceManager({ root: path.join(base, "restore") });
+    const first = await manager.openPersistent("session");
+    await first.setData({ baseCommit: "abc" });
+    await first.dispose();
+    const directory = first.workspace.root;
+    await rename(directory, `${directory}.offline`);
+    await assert.rejects(manager.openPersistent("session"), /workspace directory is missing/i);
+    assert.equal(existsSync(directory), false);
+    await rename(`${directory}.offline`, directory);
+    const restored = await manager.openPersistent("session");
+    assert.equal(restored.created, false);
+    assert.deepEqual(restored.data, { baseCommit: "abc" });
+    await restored.dispose();
+  });
+
+  it("bounds the private system separately and releases it on reset and template failure", { skip: skipVolumes }, () => {
+    runInPrivateMounts(`
+      const template = await mkdtemp("/var/tmp/oci-template-");
+      const managed = await manager.create();
+      const executor = new OciExecutor({
+        rootfsTemplate: template, rootfsMb: 32,
+        readOnlyBinds: ["/bin", "/usr", "/lib", "/lib64"].map(source => ({ source, target: source })),
+      });
+      const run = script => executor.run(managed.workspace, {
+        argv: ["sh", "-ec", script], cwd: managed.workspace.root, timeoutMs: 5000, maxOutputBytes: 2048,
+      }, new AbortController().signal);
+      try {
+        await chmod(template, 0o755);
+        await writeFile(template + "/marker", "original");
+        const full = await run("echo modified > /marker; dd if=/dev/zero of=/large bs=1M count=40");
+        assert.match(full.stderr, /No space left on device/);
+        assert.equal((await run("touch kept; cat /marker")).stdout, "modified\\n");
+        await executor.release(managed.workspace);
+        assert.equal((await run("test -f kept; test ! -e /large; cat /marker")).stdout, "original");
+        await executor.release(managed.workspace);
+        await writeFile(template + "/oversized", Buffer.alloc(34 * 1024 ** 2, 1));
+        await assert.rejects(run("true"), /No space left on device/);
+        const prefix = "agent-loop-oci-p" + process.pid + "-";
+        assert.equal((await readFile("/proc/self/mountinfo", "utf8")).includes(prefix), false);
+        assert.deepEqual((await readdir("/var/lib/agent-loop-oci")).filter(name => name.startsWith(prefix)), []);
+      } finally {
+        await executor.release(managed.workspace);
+        await managed.dispose();
+        await rm(template, { recursive: true, force: true });
+      }
+    `);
+  });
+
+  it("bounds OCI and host writes, survives runner loss and keeps legacy data separate", { skip: skipVolumes }, () => {
+    runInPrivateMounts(`
+      const first = await manager.openPersistent("session");
+      const root = first.workspace.root;
+      await writeFile(root + "/note", "kept");
+      const stats = await statfs(root);
+      assert(stats.files > 0 && stats.files < 32768);
+      const executor = new OciExecutor();
+      try {
+        const result = await executor.run(first.workspace, { argv: ["sh", "-ec", "dd if=/dev/zero of=one bs=1M count=16; dd if=/dev/zero of=two bs=1M count=16"], cwd: root, timeoutMs: 5000, maxOutputBytes: 2048 }, new AbortController().signal);
+        assert.match(result.stderr, /No space left on device/);
+        await assert.rejects(writeFile(root + "/more", Buffer.alloc(1024 ** 2)), { code: "ENOSPC" });
+      } finally {
+        await executor.release(first.workspace);
+      }
+      const other = await manager.create();
+      await writeFile(other.workspace.root + "/note", "independent");
+      await other.dispose();
+    `);
+    runInPrivateMounts(`
+      await assert.rejects(legacy.openPersistent("session"), /storage configuration changed/);
+      const second = await manager.openPersistent("session");
+      assert.equal(await readFile(second.workspace.root + "/note", "utf8"), "kept");
+      await second.dispose();
+      assert.deepEqual(await manager.cleanupPersistent({ maxIdleMs: 86400000, maxTotalBytes: 1024 }), [second.id]);
+      const old = await legacy.openPersistent("old");
+      await writeFile(old.workspace.root + "/note", "original");
+      await old.dispose();
+      await assert.rejects(manager.openPersistent("old"), /storage configuration changed/);
+      const resumed = await legacy.openPersistent("old");
+      assert.equal(resumed.created, false);
+      assert.equal(await readFile(resumed.workspace.root + "/note", "utf8"), "original");
+      await resumed.dispose();
+    `);
+  });
+
   it("keeps files and host notes across runs, allows one run at a time, and enforces the size quota", async () => {
     const manager = new WorkspaceManager({ root: path.join(base, "a"), maxPersistentBytes: 1000 });
     const first = await manager.openPersistent("user-1:conversation-1");

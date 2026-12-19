@@ -6,6 +6,7 @@
   <title>Agent Chat · Agent Loop</title>
   <link rel="icon" href="./icons.svg#workflow" type="image/svg+xml">
   <link rel="stylesheet" href="./style.css">
+  <script src="./markdown-it.min.js" defer></script>
   <script type="module" src="./chat.js"></script>
 </head>
 <body>
@@ -36,10 +37,7 @@
           <div class="empty-chat" id="empty-chat">
             <span class="workspace-mark"><svg aria-hidden="true"><use href="./icons.svg#chat"/></svg></span>
             <h2>Start a conversation</h2>
-            <div class="starters">
-              <button type="button" data-prompt="Draft a short project handoff with current work, open decisions and next steps.">Draft a handoff<svg aria-hidden="true"><use href="./icons.svg#chevron"/></svg></button>
-              <button type="button" data-prompt="Outline a focused review for a new project integration.">Outline a review<svg aria-hidden="true"><use href="./icons.svg#chevron"/></svg></button>
-            </div>
+            <div class="starters" id="starters"></div>
           </div>
           <div id="messages" class="messages" role="log" aria-label="Messages"></div>
         </div>
@@ -62,6 +60,7 @@
         </aside>
         <aside class="rail activity-rail" aria-labelledby="activity-heading">
           <div class="panel-head"><h2 id="activity-heading"><svg aria-hidden="true"><use href="./icons.svg#activity"/></svg>Run activity</h2></div>
+          <div id="run-summary" class="run-summary" hidden></div>
           <div class="rail-list" id="activity-list"><p class="muted empty-list">No runs yet</p></div>
           <div class="attachment-panel" id="artifact-panel" hidden><h3>Artifacts</h3><div id="artifacts"></div></div>
         </aside>

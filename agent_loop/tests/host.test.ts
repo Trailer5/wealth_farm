@@ -12,6 +12,7 @@ import { describe, it, type TestContext } from "node:test";
 import { createLocalAgentBackend, parseHostConfig } from "../node/backend.ts";
 import { runAgent } from "../src/core/loop.ts";
 import { createSQLiteConversationStore } from "../src/host/conversations/sqlite.ts";
+
 import { STALE_CLAIM_MS } from "../src/host/conversations/store.ts";
 import { executeHostedRun } from "../src/host/execute.ts";
 import { RunRegistry, runStream, type HostedRun, type RunStreamLine } from "../src/host/runs.ts";
@@ -21,6 +22,30 @@ import { allow } from "../src/policy/policy.ts";
 import type { ModelAdapter, ModelResponse } from "../src/providers/model.ts";
 import { ToolRegistry } from "../src/tools/registry.ts";
 import { answer, call, callTools, ScriptedModel, TestAgent } from "./helpers.ts";
+
+it("worker checkpoints follow successful claims and never appear in conversation details", async context => {
+  const root = await mkdtemp(join(tmpdir(), "worker-checkpoint-"));
+  context.after(() => rm(root, { recursive: true, force: true }));
+  const file = join(root, "worker.sqlite");
+  const store = createSQLiteConversationStore(file);
+  const claim = { conversationId: "private", userId: "one", agent: "worker", runId: "first", now: new Date(), sessionScope: "group" };
+  await store.claim(claim);
+  const exchange = { ...claim, input: "input", answer: "ok", run: { runId: "first", status: "completed", startedAt: claim.now, finishedAt: claim.now, artifacts: [] } };
+  const checkpoint = { runId: "first", signature: "scope", messages: [{ role: "user" as const, content: "private evidence" }] };
+  await store.complete({ ...exchange, checkpoint });
+  assert.doesNotMatch(JSON.stringify(await store.get("one", "private")), /private evidence/);
+  const reopened = createSQLiteConversationStore(file);
+  assert.equal(reopened.inspectSession("private", "one", "changed", "first").available, false);
+  assert.match(reopened.inspectSession("private", "one", "group", "first").detail, /16 chars/);
+  await assert.rejects(reopened.claim({ ...claim, userId: "other" }), /not found/);
+  await assert.rejects(reopened.claim({ ...claim, sessionScope: "changed" }), /access changed/);
+  await assert.rejects(reopened.claim({ ...claim, expectedRunId: "old" }), /unavailable/);
+  assert.deepEqual((await reopened.claim({ ...claim, runId: "second", expectedRunId: "first" })).checkpoint, checkpoint);
+  assert.equal(reopened.inspectSession("private", "one", "group", "first").available, false);
+  await assert.rejects(store.claim({ ...claim, runId: "third" }), /another run/);
+  await reopened.complete({ ...exchange, runId: "second", run: { ...exchange.run, runId: "second", status: "failed" } });
+  assert.equal((await store.claim({ ...claim, runId: "third" })).checkpoint, undefined);
+});
 
 const echoTools = () =>
   new ToolRegistry().register({
@@ -102,7 +127,7 @@ it("keeps child stdout on protocol and runs cleanup on SIGTERM", { timeout: 5000
 });
 
 async function preview(test: TestContext, ...args: string[]) {
-  const child = spawn(process.execPath, ["--experimental-strip-types", "--disable-warning=ExperimentalWarning", "web/server.ts", "--port", "0", ...args], {
+  const child = spawn(process.execPath, ["--experimental-strip-types", "--disable-warning=ExperimentalWarning", "onboarding/web/server.ts", "--port", "0", ...args], {
     cwd: new URL("../", import.meta.url), env: {}, stdio: ["ignore", "pipe", "pipe"],
   });
   const exited = once(child, "close");
@@ -129,6 +154,9 @@ it("serves standalone Chat and Manager against the public backend without model 
     assert.ok((await response.text()).includes(`<h1>${title}</h1>`));
   }
   assert.equal((await request("/server.ts")).status, 404);
+  assert.equal((await request("/instructions.ts")).status, 404);
+  assert.equal((await request("/node_modules/markdown-it/package.json")).status, 404);
+  assert.equal((await request("/markdown-it.min.js")).status, 200);
   assert.equal((await request("/api/runs", { ...post({ input: "test" }), headers: { ...post({}).headers, origin: "https://example.test" } })).status, 403);
   const conversationId = randomUUID();
   const response = await request("/api/runs", post({ input: "test fixture", conversationId }));
@@ -157,6 +185,15 @@ it("serves standalone Chat and Manager against the public backend without model 
   assert.equal(JSON.parse((wire + decoder.decode()).trim().split("\n").at(-1)!).status, "cancelled");
   const overview = await (await request("/api/manager")).json() as { reports: { attention: { id: string }[] } };
   const reportPath = `/api/manager/reports/${overview.reports.attention[0].id}`;
+  const query = new URLSearchParams({ report: overview.reports.attention[0].id });
+  const code = () => request(`/api/manager/code?${query}`);
+  const { deliveries } = await (await code()).json() as { deliveries: { name: string }[] };
+  query.set("branch", deliveries[0]!.name);
+  query.set("file", "handoff.md");
+  const { file } = await (await code()).json() as { file: { original: string; modified: string } };
+  assert.notEqual(file.original, file.modified);
+  query.set("file", "server.ts");
+  assert.equal((await code()).status, 404);
   const report = await (await request(reportPath)).json() as { tag: string; body: string; meta: { tasks: string[] } };
   const detail = "\u6d4b".repeat(100_000);
   const approved = await request(reportPath, post({ tag: report.tag, body: `${report.body}\n\n${detail}\n`, decisions: { D1: { decision: "approve" } } }));
@@ -202,7 +239,20 @@ it("uses configured Workspace workers without granting browser file or repositor
   }
   assert.equal(requests.length, 2);
   assert.ok(requests[0].tools.some((tool) => tool.function.name === "run_command"));
+  assert.ok(!requests[0].messages.some(({ content }) => content.includes("This is text-only chat")));
   assert.ok(requests[1].messages.some((message) => message.role === "user" && message.content === "first browser turn"));
+  const input = "Review the supplied revision notes.";
+  const chat = await request("/api/runs", post({ agent: "chat", input, instructions: ["browser override"] }));
+  assert.equal(JSON.parse((await chat.text()).trim().split("\n").at(-1)!).status, "completed");
+  const sent = requests.at(-1)!;
+  const system = sent.messages.filter(({ role }) => role === "system").map(({ content }) => content).join("\n");
+  for (const heading of ["Role", "Scope", "Out of scope", "Method", "Output", "Boundaries", "Project context", "Evidence", "Reply"]) {
+    assert.ok(system.includes(`## ${heading}\n`), heading);
+  }
+  assert.match(system, /This is text-only chat/);
+  assert.doesNotMatch(system, /browser override/);
+  assert.deepEqual(sent.messages.filter(({ role }) => role === "user").map(({ content }) => content), [input]);
+  assert.equal(sent.tools?.length ?? 0, 0);
   const detail = await (await request(`/api/conversations/${conversationId}`)).json() as { conversation: { agent: string; messages: unknown[] } };
   assert.equal(detail.conversation.agent, "workspace");
   assert.equal(detail.conversation.messages.length, 4);

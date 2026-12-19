@@ -1,4 +1,5 @@
 import { closeSync, openSync } from "node:fs";
+import { messageChars } from "../../context/compact.ts";
 import {
   ConversationError,
   MAX_CONVERSATION_MESSAGES,
@@ -10,6 +11,8 @@ import {
 } from "./store.ts";
 
 export type WorkerConversation = {
+  sessionScope?: string;
+  checkpoint?: import("../../context/session.ts").SessionCheckpoint;
   id: string;
   userId: string;
   agent: string;
@@ -56,6 +59,7 @@ function summary(conversation: WorkerConversation, now: Date): ConversationSumma
 
 export function createSQLiteConversationStore(file: string, { maxMessages = MAX_CONVERSATION_MESSAGES } = {}): ConversationStore & {
   hasConversation(id: string, userId: string): boolean;
+  inspectSession(id: string, userId: string, scope: string, runId: string): { available: boolean; detail: string };
   importConversations(conversations: readonly WorkerConversation[]): void;
 } {
   if (!Number.isSafeInteger(maxMessages) || maxMessages < 2 || maxMessages % 2 !== 0) throw new RangeError("maxMessages must be a positive even integer");
@@ -76,26 +80,47 @@ export function createSQLiteConversationStore(file: string, { maxMessages = MAX_
   };
 
   return {
+    inspectSession(id, userId, scope, runId) {
+      return transaction(db => {
+        const saved = readConversation(db, id);
+        if (!saved || saved.userId !== userId || saved.sessionScope !== scope || saved.checkpoint?.runId !== runId || saved.runs.at(-1)?.runId !== runId) {
+          return { available: false, detail: "no matching authorized checkpoint" };
+        }
+        if (activeAt(saved, new Date())) return { available: false, detail: "session busy" };
+        if (saved.messages.length + 2 > maxMessages) return { available: false, detail: "session full" };
+        const chars = saved.checkpoint.messages.reduce((total, message) => total + messageChars(message), 0);
+        return { available: true, detail: `checkpoint ${chars} chars; last run ended ${saved.runs.at(-1)!.finishedAt}` };
+      });
+    },
+
     hasConversation(id, userId) {
       return transaction((db) => readConversation(db, id)?.userId === userId);
     },
 
-    async claim({ conversationId, userId, agent, runId, now }) {
+    async claim({ conversationId, userId, agent, runId, now, sessionScope, expectedRunId }) {
       return transaction((db) => {
         const existing = readConversation(db, conversationId);
         if (existing && existing.userId !== userId) throw new ConversationError(404, "conversation not found");
         if (existing && existing.agent !== agent) throw new ConversationError(400, `this conversation belongs to the ${existing.agent} agent`);
+        if (existing && existing.sessionScope !== sessionScope) throw new ConversationError(409, "session access changed; start a new conversation");
+        if (expectedRunId && (existing?.checkpoint?.runId !== expectedRunId || existing.runs.at(-1)?.runId !== expectedRunId)) {
+          throw new ConversationError(409, "previous completed session unavailable; start a fresh task");
+        }
         if (existing && existing.messages.length + 2 > maxMessages) throw new ConversationError(409, "conversation is full; start a new one");
         if (existing && activeAt(existing, now)) {
           throw new ConversationError(409, "another run is still adding to this conversation");
         }
         writeConversation(db, {
           ...(existing ?? { id: conversationId, userId, agent, title: "", messages: [], runs: [], createdAt: now }),
+          ...(sessionScope ? { sessionScope } : {}),
           activeRunId: runId,
           activeSince: now,
           updatedAt: now,
         });
-        return { messages: (existing?.messages ?? []).map((message) => ({ ...message, at: new Date(message.at) })) };
+        return {
+          messages: (existing?.messages ?? []).map((message) => ({ ...message, at: new Date(message.at) })),
+          ...(existing?.checkpoint && existing.checkpoint.runId === existing.runs.at(-1)?.runId ? { checkpoint: existing.checkpoint } : {}),
+        };
       });
     },
 
@@ -108,12 +133,14 @@ export function createSQLiteConversationStore(file: string, { maxMessages = MAX_
       });
     },
 
-    async complete({ conversationId, userId, runId, input, answer, run, title }) {
+    async complete({ conversationId, userId, runId, input, answer, run, title, checkpoint }) {
       transaction((db) => {
         const existing = readConversation(db, conversationId);
         if (existing?.userId !== userId || existing.activeRunId !== runId) return;
+        delete existing.checkpoint;
         writeConversation(db, {
           ...existing,
+          ...(run.status === "completed" && checkpoint?.runId === runId ? { checkpoint } : {}),
           activeRunId: null,
           activeSince: null,
           ...(title ? { title } : {}),

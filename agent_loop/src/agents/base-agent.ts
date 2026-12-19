@@ -19,6 +19,7 @@ const AGENT_ID_PATTERN = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 const PROFILE_PATTERN = /^[a-z][a-z0-9-]{0,31}$/;
 
 export abstract class BaseAgent {
+  readonly baseInstructionCount?: number;
   protected abstract define(): AgentDefinition;
 
   getDefinition(): AgentDefinition {
@@ -54,6 +55,8 @@ export abstract class BaseAgent {
 export function extendAgent(agent: BaseAgent, extra: { readonly instructions?: readonly string[]; readonly toolNames?: readonly string[] }): BaseAgent {
   const base = agent.getDefinition();
   return new (class extends BaseAgent {
+    override readonly baseInstructionCount = agent.baseInstructionCount ?? base.instructions.length;
+
     protected define(): AgentDefinition {
       return {
         ...base,

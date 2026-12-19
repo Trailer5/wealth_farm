@@ -11,12 +11,14 @@ export type TaskReviewVerdict = (typeof TASK_REVIEW_VERDICTS)[number];
 export type TaskReviewInput = { readonly verdict: TaskReviewVerdict; readonly note: string; readonly guidance?: string };
 
 export type TaskOrigin = {
+  readonly continueSession?: boolean;
   // exploration: trying out one of the manager's own ideas, within the exploration share of the workers.
   readonly kind: "discovery" | "decision" | "followup" | "exploration";
   readonly reportId?: string;
   readonly decisionId?: string;
   readonly parentTaskId?: string;
   readonly incidentId?: string;
+  readonly attachmentInvestigation?: boolean;
 };
 
 export type RunOutcome = "completed" | "failed" | "cancelled" | "superseded" | "interrupted" | "timed_out";
@@ -35,6 +37,7 @@ export type TaskRun = {
   // The worker's own final status, for example completed, max_tool_calls or model_error.
   status?: string;
   inputCommit?: string;
+  sessionResumed?: boolean;
   answer?: string;
   error?: string;
   turns?: number;
@@ -56,6 +59,7 @@ export type Task = {
   revision: number;
   attempt: number;
   readonly origin: TaskOrigin;
+  continuedFromRunId?: string;
   // Ids of material the deployment hands to the worker, such as log ids; only for workers that accept attachments.
   attachments?: string[];
   // Starting point the worker builds on instead of the default, such as an earlier task's branch; only for workers that accept one.
@@ -120,6 +124,7 @@ export type ReportSummary = ReportMeta & { readonly pendingDecisions: number; re
 
 // Owner-controlled values plus the few the manager may tune itself.
 export type ManagerSettings = {
+  readonly maxConcurrency?: number;
   readonly run: boolean;
   readonly wakeIntervalMin: number;
   readonly discovery: boolean;
@@ -177,6 +182,7 @@ export type RiskNotice = {
 };
 
 export type ManagerState = {
+  sessionCycleId?: string;
   lastCycle?: CycleRecord;
   monitorHandled?: Record<string, string>;
   nextWakeAt?: string;

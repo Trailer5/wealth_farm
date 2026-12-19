@@ -39,6 +39,7 @@ export type RunStreamLine =
       readonly status: string;
       readonly finalText: string;
       readonly inputCommit?: string;
+      readonly sessionResumed?: boolean;
       readonly usage?: RunResult["usage"];
       readonly observations?: RunResult["observations"];
       readonly turns?: number;
@@ -93,6 +94,7 @@ export async function* runStream(run: HostedRun, runId: string, options: RunStre
       status,
       finalText: result.finalText,
       ...(run.inputCommit ? { inputCommit: run.inputCommit } : {}),
+      ...(result.sessionResumed !== undefined ? { sessionResumed: result.sessionResumed } : {}),
       usage: result.usage,
       ...(result.observations ? { observations: result.observations } : {}),
       turns: result.turns,

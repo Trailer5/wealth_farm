@@ -18,6 +18,7 @@ export type RunScope<TContext> = {
   readonly exposedTools: readonly string[];
   readonly policy: ToolPolicy<TContext>;
   readonly contextBudget?: ContextBudget;
+  workingContext?(input: JsonObject): string;
   // Epoch milliseconds when the run times out.
   readonly deadline: number;
   // Takes up to `requested` tool calls from the run's remaining budget; returns how many were granted.

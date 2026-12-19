@@ -2,7 +2,7 @@ import { spawn } from "node:child_process";
 import { chown, copyFile, lchown, lstat, mkdtemp, open, rm, symlink, type FileHandle } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { BubblewrapExecutor, type BubblewrapExecutorOptions, type ReadOnlyBind } from "../executors/bubblewrap.ts";
+import { OciExecutor, type OciExecutorOptions, type ReadOnlyBind } from "../executors/oci.ts";
 import type { CommandExecutor } from "../executors/executor.ts";
 import type { SandboxEgress } from "../network/sandbox-network.ts";
 import type { FileOwner, ManagedWorkspace, PersistentWorkspace, Workspace, WorkspaceManager } from "../workspace/workspace.ts";
@@ -77,26 +77,21 @@ export async function exportCommittedFiles(projectRoot: string, commit: string, 
   });
 }
 
-// Bubblewrap for developer work: larger limits, the dependencies read-only, and the Node distribution behind nodePath.
 export function createDeveloperExecutor(options: {
   readonly owner: FileOwner;
   readonly dependencies?: readonly RepoDependency[];
   // A Node distribution outside /usr that sandbox commands need at the same path, such as the host's own.
   readonly nodeDistribution?: string;
   readonly egress?: SandboxEgress;
-  readonly bubblewrap?: Partial<BubblewrapExecutorOptions>;
+  readonly sandbox?: Omit<OciExecutorOptions, "profile" | "user" | "egress">;
 }): CommandExecutor {
   const binds: ReadOnlyBind[] = (options.dependencies ?? []).map(({ source, target }) => ({ source, target }));
   if (options.nodeDistribution && !options.nodeDistribution.startsWith("/usr/")) binds.push({ source: options.nodeDistribution, target: options.nodeDistribution });
-  return new BubblewrapExecutor({
+  return new OciExecutor({
+    ...options.sandbox,
+    profile: "full",
     user: options.owner,
-    memoryMb: 8192,
-    tasksMax: 1024,
-    cpuQuotaPercent: 400,
-    tmpfsMb: 2048,
-    homeInWorkspace: true,
-    ...options.bubblewrap,
-    readOnlyBinds: [...(options.bubblewrap?.readOnlyBinds ?? []), ...binds],
+    readOnlyBinds: [...(options.sandbox?.readOnlyBinds ?? []), ...binds],
     ...(options.egress ? { egress: options.egress } : {}),
   });
 }
@@ -128,6 +123,7 @@ async function copySnapshot(workspace: Workspace, source: string, files: readonl
   for (const dependency of options.dependencies ?? []) {
     if (!dependency.link) continue;
     const link = path.join(repo, dependency.link);
+    await workspace.ensureDirectory(path.dirname(link));
     await symlink(dependency.target, link);
     await lchown(link, options.owner.uid, options.owner.gid);
   }
@@ -219,6 +215,7 @@ export async function prepareDeveloperWorkspace(
     const repo = await prepareDeveloperRepo(managed.workspace, options);
     return { ...managed, ...repo, inputCommit: repo.baseCommit };
   } catch (error) {
+    await options.executor.release?.(managed.workspace);
     await managed.dispose();
     throw error;
   }

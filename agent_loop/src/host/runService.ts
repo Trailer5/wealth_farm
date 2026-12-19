@@ -1,12 +1,19 @@
 import { spawn } from "node:child_process";
 import { createInterface } from "node:readline";
+import { cleanupOnExit } from "../core/ownership.ts";
 import type { RunRegistry, RunTicket } from "./runs.ts";
 import { RunRequestError } from "./runs.ts";
 import { jsonResponse, ndjsonResponse, readJsonRequest, RequestBodyError } from "./web.ts";
 
 export type RunnerLine = { readonly kind: string; readonly [key: string]: unknown };
 export type RunnerLauncher = (request: Record<string, unknown>, signal: AbortSignal) => AsyncGenerator<RunnerLine>;
-export type RunnerCommand = { readonly command: string; readonly args: readonly string[]; readonly cwd?: string; readonly env?: NodeJS.ProcessEnv };
+export type RunnerCommand = {
+  readonly command: string;
+  readonly args: readonly string[];
+  readonly cwd?: string;
+  readonly env?: NodeJS.ProcessEnv;
+  readonly cleanupRunner?: (pid: number) => Promise<unknown>;
+};
 
 const KILL_GRACE_MS = 15_000;
 const STDERR_TAIL_BYTES = 4_096;
@@ -14,6 +21,7 @@ const STDERR_TAIL_BYTES = 4_096;
 export function createProcessLauncher(command: RunnerCommand): RunnerLauncher {
   return async function* launch(request, signal) {
     const child = spawn(command.command, command.args, { cwd: command.cwd, stdio: ["pipe", "pipe", "pipe"], env: command.env });
+    const cleanup = cleanupOnExit(child, command.cleanupRunner);
     let stderrTail = "";
     child.stderr.setEncoding("utf8");
     child.stderr.on("data", (chunk: string) => {
@@ -50,6 +58,7 @@ export function createProcessLauncher(command: RunnerCommand): RunnerLauncher {
         yield line;
       }
       const exit = await exited;
+      await cleanup;
       if (!ended) {
         console.error(`[agent] runner exited without a result (code ${exit.code}, signal ${exit.signal}):`, stderrTail.slice(-1_000));
         yield { kind: "result", status: signal.aborted ? "cancelled" : "model_error", finalText: "", error: "agent runner stopped unexpectedly" };

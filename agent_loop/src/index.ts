@@ -106,10 +106,12 @@ export { EGRESS_PORT, egressEnv, type SandboxEgress } from "./network/sandbox-ne
 export { createFileTools, FILE_TOOL_NAMES, type FileToolsOptions } from "./builtin-tools/files.ts";
 export { COMMAND_TOOL_NAME, createCommandTool, type CommandToolOptions } from "./builtin-tools/command.ts";
 export { createDelegateTool, DELEGATE_TOOL_NAME, type DelegateToolOptions } from "./builtin-tools/delegate.ts";
+export { createWorkingContextTool } from "./context/working.ts";
+export type { WorkingSession, SessionCheckpoint } from "./context/session.ts";
 export { BoundedOutput, type CommandExecutor, type CommandRequest, type CommandResult } from "./executors/executor.ts";
 export { isOrphanName, isProcessAlive, ownedName, ownerPidFromName } from "./core/ownership.ts";
 export { DOCKER_SANDBOX_PREFIX, DockerExecutor, type DockerExecutorOptions } from "./executors/docker.ts";
-export { BWRAP_SANDBOX_PREFIX, DEFAULT_SANDBOX_USER, BubblewrapExecutor, type BubblewrapExecutorOptions, type ReadOnlyBind } from "./executors/bubblewrap.ts";
+export { DEFAULT_SANDBOX_USER, OciExecutor, type OciExecutorOptions, type ReadOnlyBind } from "./executors/oci.ts";
 export {
   RunRegistry,
   RunRequestError,

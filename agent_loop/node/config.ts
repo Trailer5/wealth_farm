@@ -1,7 +1,7 @@
 import { lstat, readFile, realpath } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { assertContextBudget, DEFAULT_SANDBOX_USER, parseRunLimits, validateHealthSource, validateTunables, type BubblewrapExecutorOptions, type ContextBudget, type EgressProxyOptions, type HealthSource, type HistoryLimits, type ManagerDevelopmentPolicy, type ManagerSettings, type ProjectProfile, type RepoDependency, type RepoSnapshotOptions, type RunLimits } from "../src/index.ts";
+import { assertContextBudget, DEFAULT_SANDBOX_USER, parseRunLimits, validateHealthSource, validateTunables, type ContextBudget, type EgressProxyOptions, type HealthSource, type HistoryLimits, type ManagerDevelopmentPolicy, type ManagerSettings, type OciExecutorOptions, type ProjectProfile, type RepoDependency, type RepoSnapshotOptions, type RunLimits } from "../src/index.ts";
 
 // The git repository developer workers copy, and where their result branches go.
 export type RepositoryConfig = Pick<RepoSnapshotOptions, "identity" | "maxFileBytes" | "maxTotalBytes"> & {
@@ -42,10 +42,10 @@ export type ModelConfig = {
   readonly maxOutputTokens?: number;
 };
 
-const SANDBOX_BINARIES = { bwrapBinary: "/usr/bin/bwrap", systemdRunBinary: "/usr/bin/systemd-run", systemctlBinary: "/usr/bin/systemctl" };
+const SANDBOX_BINARIES = { runcBinary: "/usr/bin/runc" };
 const SANDBOX_BINARY_FIELDS = Object.keys(SANDBOX_BINARIES) as (keyof typeof SANDBOX_BINARIES)[];
 const SANDBOX_RESOURCES = ["memoryMb", "tasksMax", "cpuQuotaPercent", "tmpfsMb", "maxFileMb"] as const;
-type SandboxConfig = Pick<BubblewrapExecutorOptions, keyof typeof SANDBOX_BINARIES | (typeof SANDBOX_RESOURCES)[number]> & { readonly user: typeof DEFAULT_SANDBOX_USER };
+type SandboxConfig = Pick<OciExecutorOptions, keyof typeof SANDBOX_BINARIES | (typeof SANDBOX_RESOURCES)[number]> & { readonly user: typeof DEFAULT_SANDBOX_USER };
 type EgressConfig = Pick<EgressProxyOptions, "denyCidrs" | "connectTimeoutMs" | "idleTimeoutMs">;
 
 export type HostConfig = {
@@ -99,7 +99,7 @@ function envName(value: unknown, label: string): string {
 
 function linuxPath(value: unknown, base: string, label: string): string {
   const input = text(value, label);
-  if (input.includes("\\") || /^[A-Za-z]:/.test(input)) throw new TypeError(`${label} must use a Linux path inside WSL2`);
+  if (input.includes("\\") || /^[A-Za-z]:/.test(input)) throw new TypeError(`${label} must use a Linux path`);
   return path.resolve(base, input);
 }
 
@@ -136,7 +136,7 @@ export function parseHostConfig(value: unknown, configDirectory: string): HostCo
   keys(config, ["model", "lightModel", "reporterModel", "dataDir", "skills", "network", "sandbox", "egress", "instructions", "contextBudget", "historyLimits", "maxStoredAnswerChars", "maxConversationMessages", "repository", "manager"], "config");
   const model = parseModelConfig(config.model, "model");
   const dataDir = linuxPath(config.dataDir ?? ".agent-loop", configDirectory, "dataDir");
-  if (/^\/mnt\/[a-z](?:\/|$)/i.test(dataDir)) throw new TypeError("dataDir must be on the WSL2 Linux filesystem, not a Windows drive under /mnt");
+  if (/^\/mnt\/[a-z](?:\/|$)/i.test(dataDir)) throw new TypeError("dataDir must be on a local Linux filesystem");
   if (config.skills !== undefined && !Array.isArray(config.skills)) throw new TypeError("skills must be an array of Linux paths");
   if (config.network !== undefined && typeof config.network !== "boolean") throw new TypeError("network must be a boolean");
   if (config.instructions !== undefined && typeof config.instructions !== "string") throw new TypeError("instructions must be a string");
@@ -168,6 +168,9 @@ export function sandboxOptions(config?: HostConfig): SandboxConfig {
 
 function parseSandbox(value: unknown, directory: string): SandboxConfig {
   const raw = record(value, "sandbox");
+  if (["bwrapBinary", "systemdRunBinary", "systemctlBinary"].some(key => key in raw)) {
+    throw new TypeError("Remove legacy sandbox binary overrides and set sandbox.runcBinary if runc is outside /usr/bin");
+  }
   keys(raw, [...SANDBOX_BINARY_FIELDS, ...SANDBOX_RESOURCES, "uid", "gid"], "sandbox");
   const user = { ...DEFAULT_SANDBOX_USER, ...integers(raw, ["uid", "gid"], "sandbox") };
   if (user.uid >= 0xffffffff || user.gid >= 0xffffffff) throw new TypeError("sandbox uid and gid must be valid unprivileged Linux IDs");

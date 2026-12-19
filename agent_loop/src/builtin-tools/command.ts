@@ -30,10 +30,12 @@ export function createCommandTool<TContext>(options: CommandToolOptions<TContext
     name: COMMAND_TOOL_NAME,
     description: [
       "Run a shell command with sh -c in an isolated sandbox whose working directory is the workspace.",
-      "Files written in the workspace persist for the session; everything outside the workspace and /tmp is read-only.",
-      "Use /tmp only for the current run_command call; write files needed by later calls to the workspace.",
+      ...(options.executor.environmentNotes ?? [
+        "Files written in the workspace persist for the session; everything outside the workspace and /tmp is read-only.",
+        "Use /tmp only for the current run_command call; write files needed by later calls to the workspace.",
+        "Background processes do not survive after the command returns.",
+      ]),
       "For long stdout and stderr, set outputFile to a new file under the workspace root, then page it with read_file. The parent directory must already exist.",
-      "Background processes do not survive after the command returns.",
       ...(options.environmentNotes ?? []),
     ].join(" "),
     effect: options.effect ?? "write",

@@ -459,6 +459,35 @@ export class ManagerStore {
     else await appendFile(this.paths.events, `${JSON.stringify(event)}\n`, { mode: 0o600 });
   }
 
+  async fileCycleCostsSince(since: number) {
+    let managerCost = 0;
+    let managerCostCycles = 0;
+    const file = await open(this.paths.events, "r").catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== "ENOENT") throw error;
+      return undefined;
+    });
+    if (file) {
+      try {
+        for await (const line of file.readLines()) {
+          let event: ManagerEvent;
+          try {
+            event = JSON.parse(line) as ManagerEvent;
+          } catch {
+            continue;
+          }
+          if (event?.type !== "cycle_finished" || !(Date.parse(event.at) >= since)) continue;
+          const cost = (event.usage as { cost?: number } | undefined)?.cost;
+          if (typeof cost !== "number" || !Number.isFinite(cost)) continue;
+          managerCost += cost;
+          managerCostCycles++;
+        }
+      } finally {
+        await file.close();
+      }
+    }
+    return { managerCost, managerCostCycles };
+  }
+
   async recentEvents(limit: number): Promise<ManagerEvent[]> {
     const db = this.database;
     if (db) return db.recentEvents(limit);

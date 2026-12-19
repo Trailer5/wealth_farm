@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import childProcess, { execFile, spawn, spawnSync, type SpawnOptions } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { once } from "node:events";
-import { watch, writeFileSync } from "node:fs";
+import { unwatchFile, watchFile, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
@@ -48,7 +48,7 @@ describe("standalone host configuration", () => {
 
   it("requires Linux state paths and rejects accidental or unsafe configuration", () => {
     for (const dataDir of ["C:\\agent\\state", "C:/agent/state", "\\\\wsl.localhost\\Ubuntu\\home\\agent", "/mnt/c/agent/state"]) {
-      assert.throws(() => parseHostConfig({ model, dataDir }, "/home/agent"), /Linux|WSL2/);
+      assert.throws(() => parseHostConfig({ model, dataDir }, "/home/agent"), /Linux/);
     }
     for (const bad of [
       { model: { ...model, api: "other" } },
@@ -72,13 +72,13 @@ describe("standalone host configuration", () => {
   });
 
   it("preserves default sandbox and snapshot restrictions with partial overrides", () => {
-    const config = parseHostConfig({ model, sandbox: { gid: 65533, bwrapBinary: "bin/bwrap", memoryMb: 512 },
+    const config = parseHostConfig({ model, sandbox: { gid: 65533, runcBinary: "bin/runc", memoryMb: 512 },
       repository: { path: "repo", maxFileBytes: 120, identity: { name: "Fixture", email: "fixture@example.test" } },
     }, "/home/agent");
     const sandbox = sandboxOptions(config);
     assert.deepEqual(sandbox.user, { uid: 65534, gid: 65533 });
-    assert.equal(sandbox.bwrapBinary, "/home/agent/bin/bwrap");
-    assert.equal(sandbox.systemctlBinary, "/usr/bin/systemctl");
+    assert.equal(sandbox.runcBinary, "/home/agent/bin/runc");
+    assert.throws(() => parseHostConfig({ model, sandbox: { bwrapBinary: "bin/bwrap" } }, "/home/agent"), /sandbox.runcBinary/);
     assert.equal(sandbox.memoryMb, 512);
     const snapshot = snapshotOptions(config.repository!, sandbox.user);
     assert.equal(snapshot.maxFileBytes, 120);
@@ -123,8 +123,8 @@ describe("standalone host configuration", () => {
       await assert.rejects(stat(path.join(runtime, "missing")), { code: "ENOENT" });
       await writeFile(external, JSON.stringify({ model, dataDir: "state", skills: ["agent_loop/skills"] }));
       assert.equal((await inspectUpgradeLayout(external, runtime)).ok, true);
-      await writeFile(external, JSON.stringify({ model, sandbox: { bwrapBinary: "agent_loop/custom-bwrap" } }));
-      assert.deepEqual((await inspectUpgradeLayout(external, runtime)).issues.map((issue) => issue.field), ["sandbox.bwrapBinary"]);
+      await writeFile(external, JSON.stringify({ model, sandbox: { runcBinary: "agent_loop/custom-runc" } }));
+      assert.deepEqual((await inspectUpgradeLayout(external, runtime)).issues.map((issue) => issue.field), ["sandbox.runcBinary"]);
       await assert.rejects(stat(path.join(directory, "state")), { code: "ENOENT" });
     } finally {
       await rm(directory, { recursive: true, force: true });
@@ -508,7 +508,7 @@ describe("standalone runs", () => {
   }
 });
 
-describe("WSL2 entry and preflight", () => {
+describe("Linux CLI and preflight", () => {
   it("reads host and manager usage observations without credentials or sandbox preflight", async () => {
     const directory = await mkdtemp(path.join(os.tmpdir(), "agent-observe-cli-"));
     try {
@@ -536,32 +536,29 @@ describe("WSL2 entry and preflight", () => {
     }
   });
 
-  const linux = { platform: "linux", release: "6.8.0-generic", node: "22.6.0", uid: 0 };
+  const linux = { platform: "linux", node: "22.6.0", uid: 0 };
 
-  it("accepts native Linux or WSL2, but never WSL1 or Windows Node", () => {
-    assert.ok(platformChecks(linux, false).every((check) => check.ok));
-    assert.ok(platformChecks({ ...linux, release: "5.15.167.4-microsoft-standard-WSL2" }, true).every((check) => check.ok));
-    for (const host of [{ ...linux, platform: "win32" }, { ...linux, release: "4.4.0-19041-Microsoft" }, { ...linux, node: "22.5.0" }, { ...linux, uid: 1000 }]) {
-      assert.ok(platformChecks(host, false).some((check) => !check.ok));
+  it("requires Linux, supported Node and root", () => {
+    assert.ok(platformChecks(linux).every((check) => check.ok));
+    for (const host of [{ ...linux, platform: "win32" }, { ...linux, node: "22.5.0" }, { ...linux, uid: 1000 }]) {
+      assert.ok(platformChecks(host).some((check) => !check.ok));
     }
-    assert.ok(platformChecks(linux, true).some((check) => !check.ok));
   });
 
   it("parses explicit commands without shell interpolation or silently ignored options", () => {
-    assert.deepEqual(parseArguments(["run", "--config", "/home/me/a config.json", "--request", "/home/me/task.json", "--wsl2"]), {
-      command: "run", config: "/home/me/a config.json", request: "/home/me/task.json", wsl2: true,
+    assert.deepEqual(parseArguments(["run", "--config", "/home/me/a config.json", "--request", "/home/me/task.json"]), {
+      command: "run", config: "/home/me/a config.json", request: "/home/me/task.json",
     });
     assert.equal(parseArguments(["--help"]).command, "help");
-    for (const args of [["other"], ["run"], ["doctor", "--request", "task.json"], ["doctor", "--config"], ["doctor", "--wsl2", "--wsl2"], ["doctor", "--config", "a", "--config", "b"]]) {
+    for (const args of [["other"], ["run"], ["doctor", "--request", "task.json"], ["doctor", "--config"], ["doctor", "--unknown"], ["doctor", "--config", "a", "--config", "b"]]) {
       assert.throws(() => parseArguments(args), TypeError);
     }
   });
 });
 
-const sandboxReady = process.getuid?.() === 0 && spawnSync("/usr/bin/systemctl", ["show", "--property=Version", "--value"], { encoding: "utf8" }).status === 0
-  && spawnSync("/usr/bin/bwrap", ["--version"]).status === 0;
+const sandboxReady = process.getuid?.() === 0 && spawnSync("/usr/bin/runc", ["--version"]).status === 0;
 
-describe("standalone CLI integration", { skip: sandboxReady ? false : "requires Linux root, systemd and bubblewrap" }, () => {
+describe("standalone CLI integration", { skip: sandboxReady ? false : "requires Linux root and runc" }, () => {
   it("runs a streamed local model through the real sandbox without disclosing credentials", { timeout: 20_000 }, async () => {
     const directory = await mkdtemp(path.join(os.tmpdir(), "agent-loop-cli-"));
     let calls = 0;
@@ -598,7 +595,7 @@ describe("standalone CLI integration", { skip: sandboxReady ? false : "requires 
       await writeFile(source, "synthetic input");
       await writeFile(configFile, JSON.stringify({
         model: { api: "chat", baseUrl: `http://127.0.0.1:${address.port}/v1`, model: "synthetic", apiKeyEnv: "LOCAL_MODEL_KEY", maxOutputTokens: 128, requestTimeoutMs: 2000, maxRetries: 0 },
-        dataDir: "state", sandbox: { uid: 65532, gid: 65533, bwrapBinary: "/usr/bin/bwrap" },
+        dataDir: "state", sandbox: { uid: 65532, gid: 65533, runcBinary: "/usr/bin/runc" },
       }));
       await writeFile(requestFile, JSON.stringify({ input: "test local execution", files: [{ source, target: "sample.txt" }] }));
       const cli = (...args: string[]) => new Promise<{ stdout: string; stderr: string }>((resolve, reject) => {
@@ -626,13 +623,13 @@ describe("standalone CLI integration", { skip: sandboxReady ? false : "requires 
   it("handles SIGTERM by cancelling the whole sandbox before releasing the session", { timeout: 20_000 }, async () => {
     const directory = await mkdtemp(path.join(os.tmpdir(), "agent-loop-cli-cancel-"));
     const workspacePath = path.join(directory, "state", "workspaces", "persistent", WorkspaceManager.persistentId("cancel"));
-    let watcher: ReturnType<typeof watch> | undefined;
+    const marker = path.join(workspacePath, "running");
     let cancel: () => void = () => {};
     const server = createServer(async (request, response) => {
       for await (const chunk of request) void chunk;
-      watcher = watch(workspacePath, (_event, file) => {
-        if (file !== "running") return;
-        watcher?.close();
+      watchFile(marker, { interval: 50 }, current => {
+        if (!current.isFile()) return;
+        unwatchFile(marker);
         cancel();
       });
       const delta = { tool_calls: [{ index: 0, id: "waiting-command", type: "function", function: { name: "run_command", arguments: JSON.stringify({
@@ -665,13 +662,14 @@ describe("standalone CLI integration", { skip: sandboxReady ? false : "requires 
       assert.equal(trace[0].origin, "cli");
       assert.equal(trace.at(-1).type, "run_terminal");
       assert.equal(trace.at(-1).status, "cancelled");
-      const scopes = spawnSync("/usr/bin/systemctl", ["list-units", "--type=scope", "--plain", "--no-legend", `agent-loop-bwrap-p${child.pid}-*`], { encoding: "utf8" });
-      assert.equal(scopes.stdout.trim(), "");
+      const containers = spawnSync("/usr/bin/runc", ["--root", "/run/agent-loop-oci/state", "list", "--quiet"], { encoding: "utf8" });
+      assert.equal(containers.status, 0, containers.stderr);
+      assert.ok(!containers.stdout.includes(`agent-loop-oci-p${child.pid}-`));
       const managed = await new WorkspaceManager({ root: path.join(directory, "state", "workspaces") }).openPersistent("cancel");
       await managed.dispose();
     } finally {
       child?.kill("SIGKILL");
-      watcher?.close();
+      unwatchFile(marker);
       server.closeAllConnections();
       await new Promise<void>((resolve) => server.close(() => resolve()));
       await rm(directory, { recursive: true, force: true });

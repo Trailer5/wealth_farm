@@ -2,6 +2,33 @@ import { json } from "./client.js";
 
 export const byId = (id) => document.getElementById(id);
 
+const parser = globalThis.markdownit?.({ html: false, breaks: true }).disable("image");
+if (parser) parser.validateLink = url => /^https?:\/\//i.test(url);
+
+export function markdown(text) {
+  const content = element("div", "prose", text);
+  if (parser) {
+    content.classList.add("markdown");
+    content.innerHTML = parser.render(text);
+    for (const link of content.querySelectorAll("a")) {
+      link.target = "_blank";
+      link.rel = "noopener noreferrer";
+    }
+  }
+  return content;
+}
+
+export function usageLabel(usage, missing = 0) {
+  if (usage?.inputTokens == null) return "";
+  if (missing && !usage.inputTokens && !usage.outputTokens) return "Usage unavailable";
+  const parts = [`${usage.inputTokens.toLocaleString()} in`];
+  if (usage.outputTokens != null) parts.push(`${usage.outputTokens.toLocaleString()} out`);
+  const reported = usage.cacheReportedInputTokens ?? usage.inputTokens;
+  if (reported > 0 && usage.cachedInputTokens != null) parts.push(`${(100 * usage.cachedInputTokens / reported).toFixed(1)}% cached`);
+  if (missing || reported < usage.inputTokens) parts.push("partial coverage");
+  return parts.join(" · ");
+}
+
 export function element(tag, className, text) {
   const node = document.createElement(tag);
   if (className) node.className = className;

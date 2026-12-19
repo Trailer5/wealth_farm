@@ -6,6 +6,7 @@
   <title>Manager · Agent Loop</title>
   <link rel="icon" href="./icons.svg#workflow" type="image/svg+xml">
   <link rel="stylesheet" href="./style.css">
+  <script src="./markdown-it.min.js" defer></script>
   <script type="module" src="./manager.js"></script>
 </head>
 <body>
@@ -37,19 +38,39 @@
             <div><p class="metric-label">Needs review</p><strong class="metric" id="pending-count">—</strong></div>
             <div><p class="metric-label">Active tasks</p><strong class="metric" id="active-count">—</strong></div>
           </div>
+          <details class="stats"><summary>Activity &amp; decisions</summary><div id="statistics" class="muted"></div></details>
         </section>
         <aside class="rail manager-rail" aria-label="Reports and tasks">
           <div class="section-tabs" role="group" aria-label="Record type">
             <button type="button" class="section-tab" data-tab="report" aria-pressed="true"><svg aria-hidden="true"><use href="./icons.svg#file"/></svg>Reports</button>
             <button type="button" class="section-tab" data-tab="task" aria-pressed="false"><svg aria-hidden="true"><use href="./icons.svg#manager"/></svg>Tasks</button>
           </div>
-          <form id="record-search" class="search-form"><label class="search"><svg aria-hidden="true"><use href="./icons.svg#search"/></svg><input id="search-records" type="search" placeholder="Find a report" aria-label="Find records"></label></form>
+          <form id="record-search" class="search-form">
+            <label class="search"><svg aria-hidden="true"><use href="./icons.svg#search"/></svg><input id="search-records" type="search" placeholder="Find a report" aria-label="Find records"></label>
+            <select id="report-kind" aria-label="Report category"><option value="">All reports</option><option value="development">Development</option><option value="monitoring">Monitoring</option></select>
+          </form>
           <div class="rail-list" id="records"><p class="muted empty-list">Loading records…</p></div>
           <button type="button" class="button more-records" id="more-records" hidden>Show more</button>
         </aside>
       </div>
-      <section class="detail" id="record-detail" aria-label="Record details"><p class="muted empty-record">Loading details…</p></section>
+      <div class="review-panes">
+        <section class="detail" id="report-detail" aria-label="Report details" hidden></section>
+        <section class="detail" id="task-detail" aria-label="Task details" hidden></section>
+        <p class="muted empty-record" id="empty-detail">Loading details…</p>
+      </div>
     </div>
   </main>
+  <dialog id="code-dialog" aria-labelledby="code-title">
+    <header class="panel-head">
+      <h2 id="code-title">Code changes</h2>
+      <form method="dialog"><button class="icon-button close-pane" title="Close code" aria-label="Close code"><svg aria-hidden="true"><use href="./icons.svg#plus"/></svg></button></form>
+    </header>
+    <div class="code-toolbar">
+      <select id="delivery" aria-label="Delivery"></select>
+      <select id="changed-file" aria-label="Changed file"></select>
+    </div>
+    <p id="code-info" role="status"></p>
+    <div id="code-versions"></div>
+  </dialog>
 </body>
 </html>

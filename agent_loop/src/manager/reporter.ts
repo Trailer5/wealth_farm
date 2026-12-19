@@ -62,14 +62,18 @@ export async function rewriteReport(
   signal: AbortSignal,
   revision?: { readonly previous: ReportInput; readonly feedback: string },
   onCall?: (call: ReporterCall) => void,
+  reportInstructions: readonly string[] = [],
 ): Promise<ReportInput> {
   signal.throwIfAborted();
+  const instructions = reportInstructions.length
+    ? [INSTRUCTIONS, "Report style only. Examples are not source facts:", ...reportInstructions].join("\n")
+    : INSTRUCTIONS;
   const input = JSON.stringify({ source: editorialSource(source), ...(revision ? { previous: editorialSource(revision.previous), feedback: revision.feedback } : {}) });
   const started = performance.now();
-  const call = () => ({ messagesSent: 2, charsSent: INSTRUCTIONS.length + input.length, durationMs: Math.round(performance.now() - started) });
+  const call = () => ({ messagesSent: 2, charsSent: instructions.length + input.length, durationMs: Math.round(performance.now() - started) });
   let response;
   try {
-    response = await model.generate({ messages: [{ role: "system", content: INSTRUCTIONS }, { role: "user", content: input }], tools: [] }, signal);
+    response = await model.generate({ messages: [{ role: "system", content: instructions }, { role: "user", content: input }], tools: [] }, signal);
   } catch (error) {
     onCall?.({ ...call(), error: "Reporter model request failed" });
     throw error;

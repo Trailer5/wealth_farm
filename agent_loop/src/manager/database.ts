@@ -45,7 +45,7 @@ export type ManagerOverviewQuery = {
   readonly recentAfter: string;
 };
 type Statistics = {
-  week: { runs: number; completedRuns: number; workerCost: number; managerCost: number; outcomes: Record<string, number>; exploration: number; decisions: Record<string, number> };
+  week: { runs: number; completedRuns: number; workerCost: number; managerCost: number; workerCostRuns: number; managerCostCycles: number; outcomes: Record<string, number>; exploration: number; decisions: Record<string, number> };
   month: { decisions: Record<string, number>; branches: { produced: number; merged: number; open: number; gone: number } };
 };
 const DAY_MS = 86_400_000;
@@ -308,15 +308,18 @@ export class ManagerDatabase {
   statistics(now: number): Statistics {
     return this.open(true, (db) => {
       db.exec("BEGIN");
-      const range = db.prepare(`SELECT key, sum(total) AS total FROM (
-        SELECT key, total FROM statistics_daily WHERE kind = ? AND day >= ?
-        UNION ALL SELECT key, value AS total FROM statistics WHERE kind = ? AND at >= ? AND at < ?
+      const range = db.prepare(`SELECT key, sum(total) AS total, sum(entries) AS entries FROM (
+        SELECT key, total, entries FROM statistics_daily WHERE kind = ? AND day >= ?
+        UNION ALL SELECT key, value AS total, 1 AS entries FROM statistics WHERE kind = ? AND at >= ? AND at < ?
       ) GROUP BY key`);
-      const grouped = (kind: string, days: number) => {
+      const rows = (kind: string, days: number) => {
         const from = now - days * DAY_MS;
         const firstFullDay = Math.ceil(from / DAY_MS) * DAY_MS;
-        return Object.fromEntries(range.all(kind, firstFullDay, kind, from, firstFullDay).map((row) => [String(row.key), Number(row.total)]));
+        return range.all(kind, firstFullDay, kind, from, firstFullDay);
       };
+      const grouped = (kind: string, days: number) => Object.fromEntries(rows(kind, days).map(row => [String(row.key), Number(row.total)]));
+      const workerCosts = rows("workerCost", 7)[0];
+      const managerCosts = rows("managerCost", 7)[0];
       const scalar = (kind: string) => grouped(kind, 7)[""] ?? 0;
       const outcomes = grouped("runs", 7);
       const branches = { produced: 0, merged: 0, open: 0, gone: 0 };
@@ -328,7 +331,12 @@ export class ManagerDatabase {
         branches.produced += total;
       }
       return {
-        week: { runs: Object.values(outcomes).reduce((sum, count) => sum + count, 0), completedRuns: scalar("completed"), workerCost: scalar("workerCost"), managerCost: scalar("managerCost"), outcomes, exploration: scalar("exploration"), decisions: grouped("reviewed", 7) },
+        week: {
+          runs: Object.values(outcomes).reduce((sum, count) => sum + count, 0), completedRuns: scalar("completed"),
+          workerCost: Number(workerCosts?.total ?? 0), workerCostRuns: Number(workerCosts?.entries ?? 0),
+          managerCost: Number(managerCosts?.total ?? 0), managerCostCycles: Number(managerCosts?.entries ?? 0),
+          outcomes, exploration: scalar("exploration"), decisions: grouped("reviewed", 7),
+        },
         month: { decisions: { approve: 0, reject: 0, revise: 0, pending: 0, ...grouped("decisions", 30) }, branches },
       };
     });

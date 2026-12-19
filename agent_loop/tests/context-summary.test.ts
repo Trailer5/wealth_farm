@@ -3,6 +3,7 @@ import { describe, it } from "node:test";
 
 import { createDelegateTool, DELEGATE_TOOL_NAME } from "../src/builtin-tools/delegate.ts";
 import { assertContextBudget } from "../src/context/compact.ts";
+import { createWorkingContextTool, WorkingEvidence } from "../src/context/working.ts";
 import { SUMMARY_PREFIX, summaryBoundary } from "../src/context/summarize.ts";
 import { runAgent, type AgentEvent, type RunResult, type TraceRecord } from "../src/core/loop.ts";
 import type { Message } from "../src/core/types.ts";
@@ -36,6 +37,141 @@ async function drive(iterator: AsyncGenerator<AgentEvent, unknown>) {
 const isSummarizerRequest = (messages: readonly Message[]) => messages[0]?.content.startsWith("You compress the earlier part");
 
 describe("summary compaction", () => {
+  it("starts a new prefix with the full authoritative task after summarizing a resumed delta", async () => {
+    const checkpoints: import("../src/context/session.ts").SessionCheckpoint[] = [];
+    const session = { scope: "cycle", capture: (value: typeof checkpoints[number]) => checkpoints.push(value) };
+    const options = { agent: new TestAgent(["big"]), tools: new ToolRegistry().register(bigTool("big", 3000)),
+      allowedTools: ["big"], policy: allowAll, context: {}, runtimeStatus: true, input: "previous", session };
+    await drive(runAgent({ ...options, model: new ScriptedModel([answer("previous result")]) }));
+    const input = "Owner restrictions and complete current snapshot";
+    const model = new ScriptedModel([callTools(call("1", "big")), callTools(call("2", "big")), answer("done")]);
+    await drive(runAgent({ ...options, input, model, lightModel: new ScriptedModel([answer("condensed")]),
+      contextBudget: { maxChars: 100000, summarizeAtChars: 5000, keepRecentChars: 2000 },
+      session: { ...session, previous: checkpoints[0]!, resumedInput: "only changes" } }));
+    assert.equal(model.requests[0]!.messages.at(-1)?.content, "only changes");
+    assert.deepEqual(model.requests[1]!.messages.slice(0, model.requests[0]!.messages.length), model.requests[0]!.messages);
+    assert.equal(model.requests[2]!.messages[1]?.content, input);
+    assert.match(model.requests[2]!.messages[2]!.content, /condensed/);
+    assert.equal(checkpoints[1]!.messages[0]?.content, input);
+  });
+
+  it("budgets only the appended tail and never edits cached tool results on omit", async () => {
+    const tool = createWorkingContextTool();
+    const checkpoints: import("../src/context/session.ts").SessionCheckpoint[] = [];
+    const session = { scope: "append", capture: (value: typeof checkpoints[number]) => checkpoints.push(value) };
+    const options = { agent: new TestAgent(["big", tool.name]), tools: new ToolRegistry().register(bigTool("big", 20)).register(tool),
+      allowedTools: ["big", tool.name], policy: allowAll, context: {}, input: "first", session };
+    const first = new ScriptedModel([callTools(call("1", "big", { n: 7 })), callTools(call("2", tool.name, { action: "omit", refs: [4] })), answer("done")]);
+    await drive(runAgent({ ...options, model: first }));
+    assert.deepEqual(first.requests[2]!.messages.slice(0, first.requests[1]!.messages.length), first.requests[1]!.messages);
+    const model = new ScriptedModel([answer("ok")]);
+    await drive(runAgent({ ...options, input: "full".repeat(1000), model, contextBudget: { maxChars: 3000, summarizeAtChars: 2000 },
+      session: { ...session, previous: checkpoints[0]!, resumedInput: "delta" } }));
+    assert.deepEqual(model.requests[0]!.messages.slice(0, -2), first.requests[2]!.messages);
+    assert.equal(model.requests[0]!.messages.at(-1)?.content, "delta");
+  });
+
+  it("resumes a trusted working view across runs, not its budget or system authority", async () => {
+    const checkpoints: import("../src/context/session.ts").SessionCheckpoint[] = [];
+    const options = { agent: new TestAgent(["big"]), tools: new ToolRegistry().register(bigTool("big", 20)),
+      allowedTools: ["big"], policy: allowAll, context: {}, runtimeStatus: true, input: "first" };
+    const session = { scope: "owner", capture: (value: typeof checkpoints[number]) => checkpoints.push(value) };
+    const first = new ScriptedModel([{ ...callTools(call("1", "big", { n: 7 })), providerItems: [{ type: "reasoning", id: "opaque" }] }, answer("done")]);
+    await drive(runAgent({ ...options, session, model: first }));
+    const previous = JSON.parse(JSON.stringify(checkpoints[0]));
+    const second = new ScriptedModel([answer("ok")]);
+    const { result } = await drive(runAgent({ ...options, model: second, input: "next", session: { ...session, previous } }));
+    assert.deepEqual(second.requests[0]!.messages.slice(0, -2), first.requests[1]!.messages);
+    assert.equal(second.requests[0]!.messages.at(-1)?.content, "next");
+    assert.equal(result.turns, 1);
+    assert.equal(result.toolCalls, 0);
+    assert.ok(previous.statusPositions.length > 0);
+    assert.ok(!result.messages.some(message => message.content.startsWith("[Runtime status;")));
+    for (const invalid of [{ ...previous, signature: "other" }, { ...previous, messages: previous.messages.filter((item: Message) => item.role !== "tool") }, previous]) {
+      const fresh = new ScriptedModel([answer("ok")]);
+      await drive(runAgent({ ...options, model: fresh, input: "new", session: { ...session, previous: invalid },
+        ...(invalid === previous ? { contextBudget: { maxChars: 40 } } : {}) }));
+      assert.equal(fresh.requests[0]!.messages.length, 2);
+    }
+  });
+
+  it("keeps list pages stable and reads summarized results only within their run", () => {
+    const evidence = new WorkingEvidence();
+    evidence.record(4, { role: "tool", toolCallId: "one", content: "original" }, "big");
+    const first = evidence.execute({ action: "list", maxChars: 10 }, 4);
+    const { nextOffset, revision } = JSON.parse(first.split("\n")[0]!);
+    evidence.record(6, { role: "tool", toolCallId: "two", content: first }, "working_context");
+    const next = evidence.execute({ action: "list", offset: nextOffset, expectedRevision: revision }, 4);
+    assert.match(next, /"summarized":true/);
+    assert.doesNotMatch(next, /working_context/);
+    assert.equal(evidence.execute({ action: "read", refs: [4] }, 4), "original");
+    assert.throws(() => new WorkingEvidence().execute({ action: "read", refs: [4] }, 0), /valid refs/);
+  });
+
+  it("archives selected tool bodies only, validates all refs and recalls without re-execution", async () => {
+    const tool = createWorkingContextTool();
+    const names = ["big", tool.name];
+    const model = new ScriptedModel([
+      callTools(call("one", "big", { n: 7 })), callTools(call("list", tool.name, { action: "list" })),
+      callTools(call("bad", tool.name, { action: "omit", refs: [4, 2] })),
+      callTools(call("hide", tool.name, { action: "omit", refs: [4] })),
+      callTools(call("recover", tool.name, { action: "read", refs: [4] })), answer("ok"),
+    ]);
+    const { result } = await drive(runAgent({ agent: new TestAgent(names), model,
+      tools: new ToolRegistry().register(bigTool("big", 300)).register(tool), allowedTools: names,
+      policy: allowAll, context: {}, input: "task" }));
+    assert.equal(result.status, "completed");
+    assert.match(model.requests[2]!.messages.at(-1)!.content, /"ref":4,"name":"big"/);
+    assert.match(model.requests[3]!.messages.at(-1)!.content, /valid refs/);
+    assert.equal(model.requests[3]!.messages[3]!.content, `7:${"x".repeat(300)}`);
+    assert.deepEqual(model.requests[4]!.messages.slice(0, -2), model.requests[3]!.messages);
+    assert.match(model.requests[4]!.messages.at(-1)!.content, /excluded from future summaries/);
+    assert.equal(model.requests[5]!.messages.at(-1)!.content, result.messages[3]!.content);
+    assert.equal(result.messages[3]!.content, `7:${"x".repeat(300)}`);
+  });
+
+  it("reports only measured data at the request tail without changing history", async () => {
+    const model = new ScriptedModel([
+      { ...callTools(call("1", "big")), usage: { inputTokens: 20, outputTokens: 4, cachedInputTokens: 0, cost: 0.0123 } },
+      callTools(call("2", "big")), answer("done"),
+    ]);
+    const { result } = await drive(runAgent({
+      agent: new TestAgent(["big"]), model, runtimeStatus: true,
+      tools: new ToolRegistry().register(bigTool("big", 10)), allowedTools: ["big"], policy: allowAll, context: {}, input: "task",
+      limits: { maxTurns: 3, maxToolCalls: 5, maxTokens: 100 },
+    }));
+    assert.equal(model.requests[0]!.messages.at(-1)?.content, "task");
+    const second = model.requests[1]!.messages.at(-1)!.content;
+    assert.match(second, /Turn 2\/3.*4 tool calls left.*76 run tokens left.*input 20 tokens.*0 cached.*0.0123 \(1\/1/);
+    const third = model.requests[2]!.messages.at(-1)!.content;
+    assert.match(third, /0.0123 \(1\/2/);
+    assert.doesNotMatch(third, /cached/);
+    for (const [index, previous] of model.requests.slice(0, -1).entries()) {
+      assert.deepEqual(model.requests[index + 1]!.messages.slice(0, previous.messages.length), previous.messages);
+    }
+    assert.doesNotMatch(JSON.stringify(result.messages), /Runtime status/);
+  });
+
+  it("protects the current task through summary, overflow and the limit answer", async () => {
+    const input = "Original task and restrictions".repeat(20);
+    const model = new ScriptedModel([callTools(call("1", "big")), callTools(call("2", "big")), callTools(call("3", "big")), answer("partial")]);
+    const { events, result } = await drive(runAgent({
+      agent: new TestAgent(["big"]), model, lightModel: new ScriptedModel([answer("Earlier work")]),
+      history: [{ role: "user", content: "old".repeat(200) }, { role: "assistant", content: "prior", toolCalls: [] }],
+      tools: new ToolRegistry().register(bigTool("big", 3_000)), allowedTools: ["big"], policy: allowAll, context: {}, input,
+      contextBudget: { maxChars: 900, summarizeAtChars: 5_000, keepRecentChars: 2_000 },
+      limits: { maxTurns: 3 }, answerOnLimit: true,
+    }));
+    assert.equal(result.status, "max_turns");
+    assert.equal(model.requests.length, 4);
+    assert.ok(events.some(event => event.type === "model_request" && event.compaction?.overBudgetChars));
+    for (const request of model.requests) {
+      assert.equal(request.messages[1]?.content, input);
+    }
+    for (const request of model.requests.slice(-2)) assert.match(request.messages[2]!.content, /Earlier work/);
+    assert.match(model.requests.at(-1)!.messages.at(-1)!.content, /limit/);
+  });
+
   it("writes summaries with the light model when the run has one", async () => {
     const trace: TraceRecord[] = [];
     const model = new ScriptedModel([callTools(call("1", "big", { n: 1 })), callTools(call("2", "big", { n: 2 })), answer("done")]);
@@ -45,6 +181,7 @@ describe("summary compaction", () => {
         agent: new TestAgent(["big"]),
         model,
         lightModel: light,
+        runtimeStatus: true,
         tools: new ToolRegistry().register(bigTool("big", 3_000)),
         allowedTools: ["big"],
         policy: allowAll,
@@ -56,6 +193,9 @@ describe("summary compaction", () => {
     );
     assert.equal(result.status, "completed");
     assert.equal(light.requests.length, 1);
+    assert.doesNotMatch(JSON.stringify(light.requests), /Runtime status/);
+    assert.doesNotMatch(JSON.stringify(model.requests.at(-1)!.messages), /Runtime status; not a user request\] Turn 2\//);
+    assert.doesNotMatch(model.requests.at(-1)!.messages.at(-1)!.content, /run tokens left|reported cost/);
     assert.ok(isSummarizerRequest(light.requests[0]!.messages));
     assert.ok(model.requests.every((request) => !isSummarizerRequest(request.messages)));
     assert.deepEqual(result.usage, { inputTokens: 28, outputTokens: 14, cachedInputTokens: 0, cacheReportedInputTokens: 1, cacheWriteInputTokens: 1, reasoningTokens: 1 });
@@ -95,6 +235,8 @@ describe("summary compaction", () => {
 
     const summarizer = model.requests[2]!;
     assert.ok(isSummarizerRequest(summarizer.messages));
+    assert.match(summarizer.messages[0]!.content, /earlier requirements, constraints, authorization limits/);
+    assert.match(summarizer.messages[0]!.content, /approval is not execution/);
     assert.deepEqual(summarizer.tools, []);
     assert.match(summarizer.messages[1]!.content, /CALL big\(\{"n":1\}\)/);
 

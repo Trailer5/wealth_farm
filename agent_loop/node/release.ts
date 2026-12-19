@@ -31,7 +31,8 @@ function node(cwd: string, ...args: string[]) {
 try {
   const candidate = unpack(source, join(temporary, "candidate"));
   const required = ["src/index.ts", "src/host/chat.ts", "src/host/http.ts", "node/backend.ts", "node/release.ts", "tests/upgrade-fixture.ts",
-    ...["server.ts", "chat.html", "manager.html", "client.js", "common.js", "chat.js", "manager.js", "style.css", "icons.svg"].map((file) => `web/${file}`)];
+    "onboarding/README.md", "onboarding/wsl2/README.md", "onboarding/wsl2/windows.ps1",
+    ...["README.md", "package.json", "package-lock.json", "server.ts", "instructions.ts", "chat.html", "manager.html", "client.js", "common.js", "chat.js", "manager.js", "style.css", "icons.svg"].map((file) => `onboarding/web/${file}`)];
   const missing = required.filter((file) => !existsSync(join(candidate, file)));
   if (missing.length) throw new Error(`Commit ${source} is missing release files: ${missing.join(", ")}`);
   if (existsSync(join(candidate, "RELEASE.json"))) throw new Error("RELEASE.json must be generated from the source commit, not tracked in it");

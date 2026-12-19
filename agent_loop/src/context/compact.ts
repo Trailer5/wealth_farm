@@ -14,6 +14,7 @@ export type CompactionResult = {
   readonly messages: Message[];
   readonly omittedToolOutputs: number;
   readonly droppedMessages: number;
+  readonly overBudgetChars?: number;
 };
 
 export const DEFAULT_CONTEXT_BUDGET: ContextBudget = Object.freeze({
@@ -48,7 +49,7 @@ export function messageChars(message: Message): number {
 }
 
 // Never removes a tool call without its result: old outputs are replaced, then whole user turns are dropped.
-export function compactMessages(messages: readonly Message[], budget: ContextBudget): CompactionResult {
+export function compactMessages(messages: readonly Message[], budget: ContextBudget, currentTask?: Message): CompactionResult {
   assertContextBudget(budget);
   const result = [...messages];
   let total = result.reduce((sum, message) => sum + messageChars(message), 0);
@@ -73,10 +74,11 @@ export function compactMessages(messages: readonly Message[], budget: ContextBud
   let droppedMessages = 0;
   while (total > budget.maxChars) {
     const nextTurn = body.findIndex((message, index) => index > 0 && message.role === "user");
-    if (nextTurn === -1) break;
+    if (nextTurn === -1 || (currentTask && body.slice(0, nextTurn).includes(currentTask))) break;
     for (const message of body.slice(0, nextTurn)) total -= messageChars(message);
     droppedMessages += nextTurn;
     body = body.slice(nextTurn);
   }
-  return { messages: [...head, ...body], omittedToolOutputs, droppedMessages };
+  return { messages: [...head, ...body], omittedToolOutputs, droppedMessages,
+    ...(total > budget.maxChars ? { overBudgetChars: total - budget.maxChars } : {}) };
 }

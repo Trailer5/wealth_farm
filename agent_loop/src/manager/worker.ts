@@ -1,11 +1,12 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { closeSync, openSync } from "node:fs";
 import { createInterface } from "node:readline";
+import { cleanupOnExit } from "../core/ownership.ts";
 import type { Usage } from "../core/types.ts";
 import type { Task, ToolFailure } from "./types.ts";
 
 // attachments: what attachment ids this worker accepts and what it receives for them; base: what starting points it accepts. Absent means none.
-export type WorkerAgentInfo = { readonly name: string; readonly description: string; readonly attachments?: string; readonly base?: string };
+export type WorkerAgentInfo = { readonly name: string; readonly description: string; readonly attachments?: string; readonly base?: string; readonly continuation?: boolean };
 
 export type WorkerRequest = { readonly task: Task; readonly runId: string; readonly input: string; readonly title?: string; readonly artifactDirectory?: string };
 
@@ -14,6 +15,7 @@ export type WorkerArtifact = { readonly name: string; readonly mediaType: string
 export const WORKER_ARTIFACT_DIRECTORY_ENV = "AGENT_LOOP_WORKER_ARTIFACT_DIRECTORY";
 
 export type WorkerOutcome = {
+  readonly sessionResumed?: boolean;
   // The worker's final status (completed, max_tool_calls, model_error, ...); undefined when it produced no result.
   readonly status?: string;
   readonly answer: string;
@@ -67,6 +69,7 @@ function recordFailure(failures: ToolFailure[], event: Record<string, unknown> |
 }
 
 export type ProcessWorkerOptions = {
+  readonly cleanupRunner?: (pid: number) => Promise<unknown>;
   readonly command: string;
   readonly args: readonly string[];
   readonly cwd: string;
@@ -110,6 +113,7 @@ export class ProcessWorkerLauncher implements WorkerLauncher {
       if (stderrFd !== undefined) closeSync(stderrFd);
     }
     const pid = child.pid;
+    const cleanup = cleanupOnExit(child, options.cleanupRunner);
     let exited = false;
     let stopRequested = false;
     let killTimer: NodeJS.Timeout | undefined;
@@ -118,6 +122,7 @@ export class ProcessWorkerLauncher implements WorkerLauncher {
       let status: string | undefined;
       let answer = "";
       let inputCommit: string | undefined;
+      let sessionResumed: boolean | undefined;
       let error: string | undefined;
       let turns: number | undefined;
       let toolCalls: number | undefined;
@@ -147,6 +152,7 @@ export class ProcessWorkerLauncher implements WorkerLauncher {
           });
         } else if (line.kind === "result") {
           status = String(line.status);
+          sessionResumed = typeof line.sessionResumed === "boolean" ? line.sessionResumed : undefined;
           answer = String(line.finalText ?? "");
           inputCommit = typeof line.inputCommit === "string" && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(line.inputCommit) ? line.inputCommit : undefined;
           error = typeof line.error === "string" ? line.error : undefined;
@@ -166,10 +172,11 @@ export class ProcessWorkerLauncher implements WorkerLauncher {
         clearTimeout(killTimer);
         // Sandboxes the worker started may outlive it after a forced stop.
         if (stopRequested && pid !== undefined) killProcessTree(pid, "SIGKILL");
-        resolve({
+        const outcome: WorkerOutcome = {
           status,
           answer,
           ...(inputCommit ? { inputCommit } : {}),
+          ...(sessionResumed !== undefined ? { sessionResumed } : {}),
           ...(error || spawnError ? { error: error ?? spawnError } : {}),
           turns,
           toolCalls,
@@ -179,7 +186,8 @@ export class ProcessWorkerLauncher implements WorkerLauncher {
           ...(rejected ? { rejected } : {}),
           exitCode,
           signal,
-        });
+        };
+        resolve(cleanup.then(() => outcome));
       };
       child.on("error", (cause) => {
         spawnError = cause.message;

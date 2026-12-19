@@ -3,7 +3,7 @@ import { closeSync, openSync, writeSync } from "node:fs";
 import { lstat, mkdir, realpath } from "node:fs/promises";
 import path from "node:path";
 import {
-  BubblewrapExecutor,
+  OciExecutor,
   conversationMessages,
   createDeveloperExecutor,
   DEFAULT_CONTEXT_BUDGET,
@@ -114,7 +114,7 @@ export async function localWorkspaceManager(config: HostConfig) {
   await checkDataDirectory(config.dataDir);
   await mkdir(config.dataDir, { recursive: true, mode: 0o700 });
   const dataDir = await realpath(config.dataDir);
-  if (/^\/mnt\/[a-z](?:\/|$)/i.test(dataDir)) throw new TypeError("dataDir must resolve to the WSL2 Linux filesystem");
+  if (/^\/mnt\/[a-z](?:\/|$)/i.test(dataDir)) throw new TypeError("dataDir must resolve to a local Linux filesystem");
   return { dataDir, manager: new WorkspaceManager({ root: path.join(dataDir, "workspaces"), owner: sandboxOptions(config).user }) };
 }
 
@@ -198,18 +198,18 @@ export async function startLocalRun(config: HostConfig, request: LocalRunRequest
       const sandbox = sandboxOptions(config);
       const executor = options.executor ?? (developer
         ? createDeveloperExecutor({
-        owner: sandbox.user,
+          owner: sandbox.user,
             dependencies: config.repository!.dependencies,
             nodeDistribution: path.dirname(path.dirname(await realpath(process.execPath))),
             ...(egress ? { egress } : {}),
-            bubblewrap: sandbox,
+            sandbox,
           })
-        : new BubblewrapExecutor({ ...sandbox, homeInWorkspace: true, ...(egress ? { egress } : {}) }));
+        : new OciExecutor({ ...sandbox, profile: "light", ...(egress ? { egress } : {}) }));
       await executor.cleanupOrphans?.();
       return executor;
     };
     const instructions = (skills: InstructionSection | undefined) => [
-      "Explicitly supplied input files are under /workspace/inputs. Do not claim access to Windows host commands or files outside this workspace.",
+      "Explicitly supplied input files are under /workspace/inputs. Do not claim access to host commands or files outside this workspace.",
       config.network ? renderSection(NETWORK_RULES) : "Sandbox commands have no network access.",
       ...(config.instructions.trim() ? [config.instructions] : []),
       ...(skills ? [renderSection(skills)] : []),
@@ -239,7 +239,7 @@ export async function startLocalRun(config: HostConfig, request: LocalRunRequest
     const repository = config.repository;
     const hosted = developer && repository ? await startDeveloperWorker({
       ...worker,
-      agent: new DeveloperAgent(repository.project ? { project: repository.project } : {}),
+      agent: new DeveloperAgent({ executionProfile: "full", ...(repository.project ? { project: repository.project } : {}) }),
       repositoryRead: { projectRoot: repository.path, exclude: repository.exclude },
       async prepareRepository(executor, signal) {
         const { repo, inputCommit } = await resolveDeveloperSession(managed.workspace, {

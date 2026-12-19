@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
+import { extendAgent } from "../src/agents/base-agent.ts";
 import { runAgent, runToCompletion, type AgentEvent, type RunOptions, type TraceRecord } from "../src/core/loop.ts";
 import type { Message } from "../src/core/types.ts";
 import { allow, deny, type ToolPolicy } from "../src/policy/policy.ts";
@@ -59,6 +60,27 @@ function assertEveryCallAnswered(messages: readonly Message[]) {
 }
 
 describe("runAgent", () => {
+  it("tracks the base role separately from per-run material and exposed tools", async () => {
+    const capture = async (input: string, allowedTools: string[]) => {
+      const records: TraceRecord[] = [];
+      const agent = extendAgent(new TestAgent(["echo"]), { instructions: ["Available skills"] });
+      const model = new ScriptedModel([answer("ok")]);
+      await runToCompletion(options(model, [echoTool()], {
+        agent: extendAgent(agent, { instructions: [input] }), input, allowedTools, trace: record => records.push(record),
+      }));
+      const started = records.find(record => record.type === "run_started");
+      assert.ok(started?.roleFingerprint && started.configFingerprint);
+      assert.ok(!JSON.stringify(model.requests).includes(started.roleFingerprint));
+      return started;
+    };
+    const first = await capture("one", ["echo"]);
+    const second = await capture("two", ["echo"]);
+    const restricted = await capture("one", []);
+    assert.equal(first.roleFingerprint, second.roleFingerprint);
+    assert.equal(first.configFingerprint, second.configFingerprint);
+    assert.notEqual(first.configFingerprint, restricted.configFingerprint);
+  });
+
   it("sums reported cache metrics without treating unreported input as cache misses", async () => {
     const trace: TraceRecord[] = [];
     const model = new ScriptedModel([

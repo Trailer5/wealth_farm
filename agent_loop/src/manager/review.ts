@@ -25,7 +25,10 @@ export async function saveOwnerReview(
 ): Promise<ReviewOutcome> {
   const by = options.by;
   let saved = await store.updateReport(id, tag, (text) => applyReview(text, review, new Date().toISOString()));
-  await store.appendEvent({ at: new Date().toISOString(), type: "report_reviewed", report: id, by, revision: saved.report.meta.revision });
+  await store.appendEvent({
+    at: new Date().toISOString(), type: "report_reviewed", report: id, by, revision: saved.report.meta.revision,
+    decisions: saved.report.decisions.map(({ id, decision }) => ({ id, decision })),
+  });
   const audit = (await store.readAudit(id)) ?? null;
   const merges: DecisionMerge[] = [];
   const repository = options.repository;

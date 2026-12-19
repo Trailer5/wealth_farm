@@ -1,39 +1,28 @@
-# Standalone Host (Linux or Windows With WSL2)
+# Standalone Linux Host
 
 This is a standalone host for the generic runtime: single agent runs, developer
 runs on a git repository, and a long-running manager. It does not import One-stop,
 connect to MongoDB, or depend on the One-stop web service. Copying `agent_loop/`
 is sufficient; running it needs no npm dependencies or TypeScript build.
 
-Windows launches the **entire host inside WSL2**. Model requests, conversation
-state, workspace files, the egress proxy and sandbox supervision all run there.
-Commands are Linux commands in bubblewrap, not native Windows commands. The
-PowerShell launcher does not execute model-produced text on Windows.
-
 ## Prerequisites
 
-- **Platform:** Native Linux or a WSL2 Linux distribution, with systemd enabled
-  and running. The kernel and service environment must allow bubblewrap
-  namespaces and systemd scopes with cgroup resource controls. WSL1 is rejected.
-  A Windows VM also needs nested virtualization exposed by its host.
-- **Node.js:** 22.6 or newer on the Linux host or inside WSL2. Prefer a current
-  LTS release. Node installed only on Windows does not count.
-- **System packages (Ubuntu/Debian):** `bubblewrap`, `systemd`, `util-linux`
-  and `python3`, plus the usual POSIX `sh` and coreutils (`id`, `touch`).
-  The host uses `/usr/bin/bwrap`, `/usr/bin/systemd-run`, `/usr/bin/systemctl`,
-  `/usr/bin/prlimit`, `/usr/bin/setpriv`, and `/usr/bin/python3`. The standalone
-  host uses bubblewrap, not Docker.
-- **Permissions and storage:** The trusted host runs as Linux root. Agent
-  commands run as uid/gid 65534, without capabilities, inside a separate
-  process/network namespace and systemd scope. Put the runtime and writable
-  state on a Linux filesystem, not under `/mnt/c`. State also rejects DrvFS/9p
-  filesystems and symbolic links to them. The host must be able to change
+- **Platform:** Linux with cgroup resource controls and namespaces, including
+  user namespaces for Developer.
+- **Node.js:** 22.6 or newer; use 22.13+ for SQLite and Manager.
+- **System packages (Ubuntu/Debian):** `runc`, `python3`, POSIX `sh` and coreutils.
+  Use systemd for the optional Manager service. Docker is not required.
+- **Permissions and storage:** The trusted host runs as Linux root. Workspace and
+  Manager use OCI Light (non-root); Developer uses Full (container root mapped
+  to the same unprivileged host identity). The host needs writable state under
+  `/run/agent-loop-oci` and bundles under `/var/lib/agent-loop-oci`.
+  See [command lifetimes](../docs/worker-command-workspace.md). Put writable
+  state on a local Linux filesystem. The host must be able to change
   workspace ownership to the sandbox UID/GID. `/var/tmp` must be writable for
   `doctor`; developer snapshots and the optional network proxy also need
   writable system temporary storage (`TMPDIR`, or `/tmp` by default on Linux).
   Keep the Manager state path and the proxy's temporary directory short enough
-  for Unix-domain sockets; those filesystems must support sockets. Use a
-  dedicated distribution if you do not want to share your normal WSL environment.
+  for Unix-domain sockets; those filesystems must support sockets.
 - **Model:** The host must reach an endpoint that supports tool calls through
   the Responses or Chat Completions API. Hostname resolution and, for HTTPS,
   certificate trust must work for the host's Node process. Supply credentials
@@ -58,39 +47,6 @@ PowerShell launcher does not execute model-produced text on Windows.
   TypeScript and Node typings for type checking. The CLI itself needs no
   npm install or build.
 
-Installation, enabling systemd, distribution restarts and Windows feature changes
-are manual prerequisites. The launcher never installs or enables anything.
-The target-machine preparation and validation performed separately are recorded below.
-
-### Keep WSL2 running in the background
-
-For unattended Manager use on Windows, keep a WSL client running independently
-of the terminal or IDE. systemd manages the Manager service, but does not by
-itself keep the WSL2 distribution alive. Running the following action directly
-in a terminal is not a substitute for scheduling it; closing that terminal can
-end its WSL client.
-
-1. Press `Win+R`, enter `taskschd.msc`, and select **Create Task**. Use the same
-  Windows account that registered the distribution and select **Run whether
-  user is logged on or not**.
-2. Add a **Start a program** action with program `wsl.exe` and arguments
-  `--distribution Ubuntu-24.04 --exec /usr/bin/sleep infinity`. Replace
-  `Ubuntu-24.04` with the exact name from `wsl.exe --list --verbose`.
-3. Under **Settings**, clear **Stop the task if it runs longer than**. To start
-  WSL automatically after a Windows restart, add an **At startup** trigger.
-  This is a one-time setup; without a boot trigger, run the existing task
-  manually after boot.
-4. Run the task once to check the setup. Task Scheduler should show **Running**
-  (not **Ready**) and `wsl.exe --list --verbose` should show the distribution as
-  **Running**. You can then close the terminal and IDE.
-
-The task maintains the distribution, not the Manager. Starting or stopping the
-Manager does not require starting or stopping the keepalive task. Windows
-restart ends existing Linux processes; a boot trigger launches the distribution
-again, and only a separately enabled Manager unit starts with it. If reboot
-recovery matters, verify it on the target machine before relying on it. The
-Windows host must remain awake for background work to continue.
-
 ## Configure
 
 Copy `config.example.json` to a configuration file outside `agent_loop/`, for
@@ -109,8 +65,7 @@ local model, omit `apiKeyEnv`.
 
 Optional `lightModel` uses the same keys as `model`, with its own named
 credentials. It handles context summaries and light-model delegates when used;
-without it the main model is used. On Windows include all required variable
-names in `-ForwardEnv`. The Node and Web hosts use the shared context budget by
+without it the main model is used. The Node and Web hosts use the shared context budget by
 default. Set `contextBudget` to a validated budget object (for example,
 `{"maxChars":400000,"keepRecentToolResults":6}`) to override it, or to `null`
 to disable context compaction.
@@ -120,10 +75,11 @@ Both model entries accept optional `requestTimeoutMs`, `maxRetries` and
 may be `0`; output tokens are a per-response provider setting, not a run quota.
 
 The host uses `/usr/bin` sandbox tools and UID/GID `65534` by default. An optional
-`sandbox` object may override `uid`, `gid`, `bwrapBinary`, `systemdRunBinary`,
-`systemctlBinary` or existing resource settings (`memoryMb`, `tasksMax`,
+`sandbox` object may override `uid`, `gid`, `runcBinary` (default `/usr/bin/runc`)
+or resource settings (`memoryMb`, `tasksMax`,
 `cpuQuotaPercent`, `tmpfsMb`, `maxFileMb`). `doctor`, Workspace and Developer use
-the same settings. Keep the existing identity when reusing persistent workspaces.
+the same settings. Remove legacy `bwrapBinary`, `systemdRunBinary` and
+`systemctlBinary` overrides before upgrading. Keep the existing identity when reusing persistent workspaces.
 Store custom tools outside the replaceable directory; `upgrade-check` checks
 their resolved paths. `repository.identity` (`name` and `email`) applies to the
 sandbox snapshot, and `repository.maxFileBytes` and `maxTotalBytes` override its
@@ -148,8 +104,7 @@ not install its tools. For the bundled skills:
 
 `network` defaults to false. With true, sandbox HTTP(S) uses the existing logged
 Unix-socket egress proxy; direct sockets remain unavailable. The proxy refuses
-loopback, link-local and the Linux host's own addresses. It is not a Windows
-firewall and does not promise to exclude every address of the Windows machine.
+loopback, link-local and the Linux host's own addresses.
 Ship `src/network/egress-forwarder.py` with the runtime; the sandbox runs it
 with the system Python and no extra Python packages. Clients inside the sandbox
 must honor the proxy environment variables or be configured to use the proxy
@@ -161,7 +116,7 @@ An optional `egress` object can add `denyCidrs` or set `connectTimeoutMs` and
 
 ## Diagnose
 
-From `agent_loop/` in a Linux root shell (add `--wsl2` inside WSL2 to require that kernel):
+From `agent_loop/` in a Linux root shell:
 
 ```sh
 node --experimental-strip-types node/main.ts doctor --config /home/me/local-agent.json
@@ -178,19 +133,7 @@ including links resolving into it. Move configuration and state explicitly befor
 upgrading such a deployment. The check never creates or moves state, and does
 not replace release-specific migration instructions.
 
-Or from Windows PowerShell, using the launcher copied with the runtime:
-
-```powershell
-.\windows.ps1 -Distribution Ubuntu -LinuxRoot /home/me/agent_loop -Command doctor -Config /home/me/local-agent.json
-```
-
-`LinuxRoot` is the directory containing the runtime's `node/` and `src/` folders.
-`Config` and `RequestFile` are absolute **Linux** paths. A request file may live
-under `/mnt/c` if convenient; the runtime and state must not. The launcher uses
-the selected distribution as root and argument arrays, without a shell command
-string. `-Node /absolute/path/to/node` can select an installation not in root's PATH.
-
-`doctor` makes no model calls. It checks the kernel, Node version, root identity,
+`doctor` makes no model calls. It checks the platform, Node version, root identity,
 state storage and a real sandbox invocation: non-root uid, writable workspace,
 hidden host files and denied direct network access. It does not verify model
 connectivity or credentials, Git identity, or target-project tools. Failure exits
@@ -207,35 +150,24 @@ Create a request JSON file in your chosen location:
   "input": "Read inputs/example.txt and write a summary to output/summary.md.",
   "sessionId": "example-session",
   "files": [
-    {"source": "/mnt/c/Users/me/Documents/example.txt", "target": "example.txt"}
+    {"source": "/home/me/Documents/example.txt", "target": "example.txt"}
   ]
 }
 ```
 
-Only explicitly named regular files are copied, to `inputs/<target>`. Relative,
-traversing and Windows-style paths are rejected. The source is not mounted, and
+Only explicitly named regular files are copied, to `inputs/<target>`. Use
+absolute Linux source paths without traversal. The source is not mounted, and
 edits in the workspace do not change the original. Do not select files containing
 credentials or data you do not want sent to the configured model.
 
-In WSL2, with the named model environment variables available to the root process:
+With the named model environment variables available to the root process:
 
 ```sh
-node --experimental-strip-types node/main.ts run --wsl2 --config /home/me/local-agent.json --request /home/me/task.json
+node --experimental-strip-types node/main.ts run --config /home/me/local-agent.json --request /home/me/task.json
 ```
 
 `npm run agent -- run ...` is equivalent when npm is installed. A Linux caller
 may omit `--request` and send one request JSON on stdin instead.
-
-From Windows, if `LOCAL_MODEL_KEY` is already set in that PowerShell environment:
-
-```powershell
-.\windows.ps1 -Distribution Ubuntu -LinuxRoot /home/me/agent_loop -Command run -Config /home/me/local-agent.json -RequestFile /home/me/task.json -ForwardEnv LOCAL_MODEL_KEY
-```
-
-`ForwardEnv` contains names, not values. It temporarily adds the selected names
-to `WSLENV` for the WSL invocation, then restores the previous `WSLENV`. Keys do
-not appear in command-line arguments and are not passed into sandbox commands.
-An existing WSL login-shell export is not automatically sourced by `wsl --exec`.
 
 Use the same `sessionId` in subsequent requests to continue the conversation and
 workspace. Omit `files` to retain previous inputs; supplying the same target
@@ -246,9 +178,8 @@ replaces that input. Concurrent runs of the same session are refused. Omitting
 Stdout is NDJSON: `run`, `event`, `artifact`, then `result`. Stderr contains the
 run id and local trace/workspace paths. Exit codes: 0 completed; 1 a started run
 did not complete; 2 configuration/request/preflight failure; 130 cancelled.
-On Linux, SIGINT/SIGTERM cancels the command's entire scope, including detached
-children, before releasing the workspace. Killing `wsl.exe` or shutting down a
-distribution is not a verified graceful cancellation path.
+On Linux, SIGINT/SIGTERM stops the entire OCI instance, including detached
+children, before releasing the workspace.
 
 ## State and Limits
 
@@ -259,11 +190,8 @@ distribution is not a verified graceful cancellation path.
   metadata. The metadata is outside the sandbox mount.
 - State, conversations and traces have no automatic retention cleanup in this
   host. Workspace reuse is not recovery of a previously interrupted tool call.
-- Existing runtime run/tool limits and bubblewrap resource defaults are reused.
-  This slice does not introduce new quotas or a native Windows executor.
-
-Native Windows commands, Windows GUI tools, automatic installation and a local
-web interface are not implemented here.
+- Resource limits apply per OCI instance. A Developer and its collaborators
+  share one instance, including its process, CPU and memory budgets.
 
 ## Background Observations
 
@@ -327,7 +255,7 @@ run of the same `sessionId` moves the same branch.
 Neither the standalone CLI nor Manager installs or requires a browser. For
 Playwright tests, make the target project's Playwright package available in
 the sandbox, for example through the `node_modules` mount above. From the target
-project on the Linux host (inside WSL2 on Windows), use the same Playwright
+project on the Linux host, use the same Playwright
 version to install its Chromium and OS dependencies with
 `npx playwright install --with-deps chromium`. Set `PLAYWRIGHT_BROWSERS_PATH`
 when installing if you want a different cache location.
@@ -347,7 +275,7 @@ PLAYWRIGHT_BROWSERS_PATH=/opt/ms-playwright ./node_modules/.bin/playwright test
 ```
 
 Configure the project to run its Chromium tests. When launching directly via
-the Playwright API, use `chromiumSandbox: false` with the host's bubblewrap
+the Playwright API, use `chromiumSandbox: false` with the host's OCI
 isolation still enabled. `doctor` does not test browser launch.
 
 ## Manager
@@ -371,9 +299,7 @@ Other keys: `run`, `discovery`, `pauseAbovePendingReports`, `explorationShare`,
 manager may change `wakeIntervalMin`, `discovery` and `concurrency` itself; it
 rewrites the config file for that. Config updates, including `manager start`
 and `manager stop`, replace the JSON file atomically, so the config's parent
-directory must allow the invoking account to create and rename files. The
-Windows PowerShell launcher handles `doctor` and `run` only; run `manager`
-commands inside the Linux distribution.
+directory must allow the invoking account to create and rename files.
 
 Optional `cycleLimits` overrides `maxTurns`, `maxToolCalls` or `maxMinutes` for
 the Manager itself, separately from its workers. The optional `developmentPolicy`
@@ -419,11 +345,6 @@ node --experimental-strip-types node/main.ts manager unit --config CONFIG > /etc
 install -d -m 700 /etc/agent-loop && install -m 600 /dev/null /etc/agent-loop/manager.env
 systemctl daemon-reload && systemctl enable --now agent-loop-manager
 ```
-
-In WSL2 the service only runs while the distribution runs. For unattended use,
-configure the [Windows keepalive task](#keep-wsl2-running-in-the-background)
-separately. Check the Manager's run history across IDE or terminal closure and,
-if required, logoff or reboot on the target machine.
 
 ### SQLite storage
 
@@ -519,32 +440,3 @@ monitor configuration does not expose collection-only mode.
 See [standalone copy verification](../tests/README.md) for the offline smoke
 command, test prerequisites and full package checks. Before replacing the
 runtime, follow the [upgrade checklist](../README.md#覆盖升级).
-
-### Target Acceptance: 2026-11-16
-
-- Target: Windows `10.67.90.127`, existing `Ubuntu-24.04` WSL2 distribution,
-  kernel `6.18.58.1-microsoft-standard-WSL2`, with systemd already running.
-- Source: `/opt/agent-loop/agent_loop` inside WSL2. The transfer archive, launcher,
-  preparation script and test log are under
-  `C:\Users\Administrator\code\agent-loop-deploy-20261116-Fjv2FN` on Windows.
-- Installed: Bubblewrap `0.9.0`, official Node `24.22.3` (download SHA-256 checked)
-  and bundled npm `11.19.1`. Node is under
-  `/usr/local/lib/nodejs/node-v24.22.3-linux-x64`, with node/npm/npx links in
-  `/usr/local/bin`. Development dependencies were installed with scripts disabled:
-  TypeScript `5.9.3` and `@types/node` `20.19.43`.
-- `npm run typecheck` passed. `npm test` passed all 134 executed tests; the Docker
-  integration suite was unavailable because Docker/image was not installed.
-  Bubblewrap and standalone CLI integrations, including SIGTERM process-tree
-  cleanup and credential isolation, ran successfully. No sandbox scopes remained.
-- The Windows PowerShell launcher successfully ran `doctor` through WSL2:
-  all checks passed, including the real sandbox probe. Execution-policy bypass
-  was limited to that PowerShell process; no persistent policy was changed.
-- No Windows features were enabled, no reboot was performed, no existing backup
-  mount was changed and no paid model was called. Windows console Ctrl+C,
-  credential forwarding through WSLENV and a real-model run remain unverified.
-
-Re-run the Windows entry check from PowerShell:
-
-```powershell
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\Users\Administrator\code\agent-loop-deploy-20261116-Fjv2FN\windows.ps1 -Distribution Ubuntu-24.04 -LinuxRoot /opt/agent-loop/agent_loop -Command doctor
-```

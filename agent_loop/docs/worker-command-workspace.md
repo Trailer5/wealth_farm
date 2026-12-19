@@ -1,57 +1,46 @@
-# Worker 命令与工作区安全编排
+# Worker 命令与工作区
 
-适用于当前工具明示允许的隔离工作区；这是维护约定，不是扩大权限的授权。
+宿主决定是否提供命令，以及使用哪种执行器。模型只能指定工作区内的命令和参数，不能选择宿主挂载或身份。[独立宿主配置](../node/README.md) 与嵌入式宿主的角色策略可以不同。
 
-## 四条可直接采用的规则
+| 行为 | OCI Light | OCI Full |
+| --- | --- | --- |
+| 命令身份 | 非特权 UID/GID，默认 65534，能力集为空 | 用户命名空间内 UID/GID 0，只映射到宿主非特权 UID/GID |
+| 实例寿命 | 每条命令独立，返回时销毁 | 同一 Worker 按需创建并复用 |
+| `/tmp`、端口、后台进程 | 不跨命令 | 同一实例内共享，不跨运行 |
+| `/workspace`、HOME | 同一工作区内保留 | 同一工作区内保留 |
 
-1. **一次调用完成临时测试。** fixture、临时 baseline、`export`、测试和 `trap` 清理放在同一次 `run_command`；不依赖下一次调用继承 `/tmp` 文件或 shell 环境。`trap` 不能保证在强制终止时运行，未见清理证明须报告残留未确认。
-2. **跨调用只用获准的会话工作区。** 只使用工具明示允许且会话内保留的工作区路径，每次显式传工作区相对 `cwd`。中间结果或需留存的命令输出应主动写到获准路径；使用结束显式删除自己创建的目录，并在收尾检查不存在。会话内保留不是永久存储承诺，不猜宿主绝对路径，也不删除既有目录。
-3. **拒绝即停，失败码单独保留。** 权限拒绝发生一次即停止该操作并报告，不换路径、工具或提权方式绕过。内部测试用 `test_rc=0; (...) || test_rc=$?` 独立保存退出码；打印结果、清理或外层包装不能用自己的 `0` 掩盖内部失败，最后传播 `test_rc`；测试成功但清理失败也须非零退出。
-4. **目录搜索，文件读取。** 先确认实际父目录；编排时 `search_files.path` 只传目录，`.tsx` 等具体文件用 `read_file`。若收到一次 `ENOTDIR`，改用正确的目录搜索或文件读取，不反复试路径。这是调用约定，不是把公开 schema 的 `path` 描述扩写为权限保证。
+两种模式均使用 [runc 执行器](../src/executors/oci.ts)，开启 `noNewPrivileges`，隔离挂载、PID、网络和 IPC。默认系统工具只读，`/workspace/.home` 保存 pip、npm 和缓存。默认资源为 4 GiB 内存、2 核 CPU 配额、1024 个进程、1 GiB `/tmp` 和 2 GiB 单文件限制。Full 内所有命令及协作者共用这些资源。宿主可以显式覆盖资源参数。
 
-## 唯一合成示例
+## 运行命令
 
-将下面整段作为一次 `run_command.command`，显式传 `cwd: "repo"`（仅适用于当前工作区确有 `repo/`；其他布局先确认父目录，传获准的相对目录）。仅创建合成短文本，不访问真实日志、服务或凭据；拒绝占用已有路径，包括悬空符号链接。
+- 长输出用 `outputFile` 保存到工作区新文件；需要交付的文本放入 `output/`。会话是否保留工作区由宿主决定。不要把 `/tmp` 用作交付目录。
+- Full 可以启动本地服务。关闭标准输入并把标准输出和错误重定向到文件，避免后台进程占住命令管道。父子任务分配不同目录和端口，必要时使用 Git worktree。
+- 默认没有外部网络接口。可选的 HTTP(S) 代理负责外部访问和请求记录；回环服务留在本容器。Full 每个实例只启动一个代理转发器。
+- Full 在支持 `runc exec --cgroup` 和 cgroup v2 `cgroup.kill` 的宿主上按命令分组。超时或取消时终止该命令及后代，其他命令先前启动的服务继续运行。分组不可用或无法确认清理完成时，销毁整个实例，下一条命令重建。工作区仍保留，复用服务前应检查状态。
+- 宿主文件工具读写时暂时冻结 Full，防止后台任务并发改动路径。Worker 结束仍会回收整个实例。
 
-```sh
-set -eu
-dir='./.worker-command-demo-t0025'
-if [ -e "$dir" ] || [ -L "$dir" ]; then
-  printf '%s\n' 'refuse existing demo path' >&2
-  exit 73
-fi
-mkdir "$dir"
-cleanup() {
-  rc=$?
-  trap - 0 HUP INT TERM
-  if rm -r -- "$dir" && [ ! -e "$dir" ] && [ ! -L "$dir" ]; then
-    printf 'cleanup=absent; inner_rc=%s\n' "$rc"
-  else
-    printf '%s\n' 'cleanup=failed' >&2
-    [ "$rc" -ne 0 ] || rc=1
-  fi
-  exit "$rc"
-}
-trap cleanup 0
-trap 'exit 1' HUP INT TERM
-export WORKER_DEMO_VALUE='synthetic-ok'
-test_rc=0
-(
-  printf '%s\n' "$WORKER_DEMO_VALUE" > "$dir/fixture.txt" &&
-  printf '%s\n' 'synthetic-ok' > "$dir/baseline.txt" &&
-  test "$WORKER_DEMO_VALUE" = 'synthetic-ok' &&
-  cmp "$dir/fixture.txt" "$dir/baseline.txt"
-) || test_rc=$?
-printf 'test_rc=%s\n' "$test_rc"
-exit "$test_rc"
-```
+## 工作区容量
 
-正常结果应为 `test_rc=0`、`cleanup=absent; inner_rc=0`，工具退出码为 `0`；清理检查在同一次调用内完成，不通过下一次调用重扫。若另加包装，仍须检查并传播子命令退出码，而非只看包装的退出码。
+`WorkspaceManager({ root, owner, volumeBytes })` 为每个临时或持久工作区使用单独的稀疏 ext4 镜像。`volumeBytes` 是含文件系统开销的卷大小，至少 16 MiB，按 4096 字节对齐。可用字节和 inode 由文件系统决定，可用 `df -h /workspace` 和 `df -i /workspace` 核对。宿主写入的输入文件、代码快照和命令写入的文件共用上限，写满时返回 `ENOSPC`。删除不需要的文件后可继续写入。
 
-## 证据与未确认点
+启用时由可信宿主用 `unshare --mount --propagation private -- ...` 启动独立 Runner，需要 Linux root、loop 设备、`mkfs.ext4`、`mount`、`umount`。卷镜像留在宿主管理的目录，只有卷内工作目录绑定到容器。先释放容器，再 `dispose()` 卸载卷。进程异常退出后，最后一个挂载引用释放时内核回收挂载，持久卷仍可重新打开。
 
-- **公开工具契约：** 当前 `functions.run_command` 声明 `sh -c`、默认工作区、工作区文件会话内保留、工作区与 `/tmp` 之外只读、后台进程不跨调用；`cwd` 相对工作区根。文件工具的公开 `path` 也相对工作区根，`read_file` 用于具体文本文件。仅有可写位置声明不代表任意操作获准，也未承诺跨调用保留 `/tmp` 或 `export`。
-- **本快照源码契约：** [`command.ts:31–34`](../src/builtin-tools/command.ts#L31-L34) 声明上述生命周期，[`46–63`](../src/builtin-tools/command.ts#L46-L63) 解析 `cwd` 并调用注入的 `options.executor.run`，返回退出码或超时状态、耗时、stdout/stderr 和截断标记；这一实现没有自动长期保存命令日志的承诺。
-- **执行器源码设计：** [`bubblewrap.ts:151–170`](../src/executors/bubblewrap.ts#L151-L170) 配置 `/tmp` tmpfs、工作区绑定、工作目录和清空后设置环境；[`docker.ts:67–99`](../src/executors/docker.ts#L67-L99) 配置 `run --rm`、只读根、`/tmp` tmpfs 与工作区绑定，且 [`121–128`](../src/executors/docker.ts#L121-L128) 每次 `run` 构造新的容器名与参数。这不是当前 developer 函数实际绑定执行器的证明。
-- **诊断观察（任务提供的 T-0022，2026-11-15；本次不重做）：** 同次调用创建的 `/tmp` 和工作区短标记均可读；下次调用工作区仍可读，两个 `/tmp` 文件均不存在（`cat=1`），上次导出的合成变量为 `UNSET`。工作区目录显式删除，后续收尾两目录不存在，仓库 HEAD/status 不变。该次 `/tmp` 日志重定向成功，未复现历史失败。观察只覆盖该合成实验，不能外推所有平台的 `/tmp` 或 shell 环境行为。
-- **未确认：** 历史任务根因、当前函数实际绑定的 executor、宿主资源清理及生产 bug 均未确认。确认这些需要对应任务的直接错误记录和获准的运行时证据；本页的源码核对与合成示例不能替代它们，也不触发宿主调查。
+未配置 `volumeBytes` 时沿用普通目录。已有会话不能切换存储格式或修改卷大小；需用原配置取回成果，或新建会话。不能把镜像文件直接交给工作环境。持久卷按宿主实际分配块统计保留量，`maxPersistentBytes` 和总量清理不是运行时配额。卷不限制 `/tmp`、私有系统层、宿主暂存文件或其他工作区，也不预留宿主磁盘空间。
+
+## 宿主责任
+
+[托管 Worker](../src/host/workers.ts) 在交付前停止后台进程，必要时用新实例导出 Git 变更，解锁工作区前再次回收。自行使用执行器时在 `finally` 中先 `await executor.release(workspace)`，再释放工作区。启动时用 `cleanupOrphans()` 回收宿主已退出的实例。
+
+状态位于 `/run/agent-loop-oci/state`，bundle 位于 `/var/lib/agent-loop-oci`。
+
+`createProcessLauncher` 和 `ProcessWorkerLauncher` 可通过 `cleanupRunner` 在子进程退出时调用 `executor.cleanupOrphans(pid)`，包括强制终止。仅回收该 PID 已退出后遗留的 OCI 实例，不删除工作区。父进程也退出、直接运行 CLI 或回收失败时，仍需启动清理兜底。宿主 PID 用于生命周期管理，不能替代不同租户的身份隔离。
+
+## 可写系统
+
+默认 Full 不需要底本。只有任务必须写入系统目录时才考虑此选项；选型理由和替代方案见[能力、职责与设计取舍](scope.md)。
+
+仅 Full 的 `OciExecutor` 接受 `rootfsTemplate`，值为可信宿主准备的 Linux 根目录，不是镜像名。使用与工作卷相同的私有挂载前提，独立分配 `rootfsMb`（默认 2048 MiB，最小 16 MiB，含模板和文件系统开销）。每次创建实例都复制底本，不能把裸模板直接挂为可写。系统卷满时工作区仍可写，模板过大或复制失败则拒绝启动。
+
+使用不含符号链接的模板根路径，模板目录由 root 所有且组和其他用户不可写。整个文件树应由宿主管理、允许映射用户读取，不包含凭据、业务数据或外部挂载。模板提供 Python 3、Shell、所需动态库和任务工具链；开发和交付还需要 Git。仅映射单个身份，不保证支持要求额外系统用户、特权设备或内核能力的软件。
+
+系统修改仅在当前实例内延续。释放或重置时先停止容器，再卸载并丢弃系统卷。交付实例从底本重建，因此不要依赖运行中安装的 Git，也不要把交付物只放在系统目录里。

@@ -13,7 +13,7 @@
   },
   "scripts": {
     "agent": "node --experimental-strip-types --disable-warning=ExperimentalWarning node/main.ts",
-    "web": "node --experimental-strip-types --disable-warning=ExperimentalWarning web/server.ts",
+    "web": "node --experimental-strip-types --disable-warning=ExperimentalWarning onboarding/web/server.ts",
     "release:directory": "node --experimental-strip-types --disable-warning=ExperimentalWarning node/release.ts",
     "test": "node --test --experimental-strip-types --disable-warning=ExperimentalWarning tests/*.test.ts",
     "typecheck": "tsc -p tsconfig.json"
