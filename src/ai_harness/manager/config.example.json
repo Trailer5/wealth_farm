@@ -4,10 +4,11 @@
     "baseUrl": "http://127.0.0.1:1/v1",
     "model": "REPLACE_WITH_YOUR_MODEL"
   },
-  "dataDir": "/var/lib/wealth-farm/manager-agent-runtime-formal",
+  "dataDir": "./state",
   "network": false,
   "manager": {
     "owner": "wealth-farm-owner",
+    "localResearch": false,
     "run": false,
     "discovery": false,
     "wakeIntervalMin": 60,

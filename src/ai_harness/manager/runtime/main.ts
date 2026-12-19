@@ -4,7 +4,9 @@ import { pathToFileURL } from "node:url";
 import { runStream, runTerminalTrace } from "../../../../agent_loop/src/index.ts";
 import { main as agentMain, parseArguments } from "../../../../agent_loop/node/main.ts";
 import { diagnoseHost } from "../../../../agent_loop/node/platform.ts";
-import { inspectUpgradeLayout, readHostConfig } from "./config.ts";
+import { FORMAL_CONFIG, PROJECT_ROOT, initializeManagerBrief, inspectUpgradeLayout, readHostConfig } from "./config.ts";
+import { createGatewayModel, projectGatewayEnv } from "./gateway.ts";
+import { resolve } from "node:path";
 import { managerMain } from "./manager.ts";
 import { parseRunRequest, startLocalRun } from "./run.ts";
 
@@ -13,6 +15,16 @@ async function writeLine(value: unknown) {
 }
 
 export async function main(args: readonly string[]): Promise<number> {
+  if (!args.length || args[0] === "--help" || args[0] === "-h") {
+    process.stdout.write("Linux: ./manager.sh --help\nNode: main.ts doctor [--config FILE] | run --config FILE [--request FILE] | manager --help | observe --config FILE | upgrade-check --config FILE\n");
+    return 0;
+  }
+  if (args.includes("--wsl2")) throw new TypeError("Use the native Linux host without --wsl2");
+  if (args[0] === "init-brief" && args.length === 1) {
+    const created = await initializeManagerBrief(await readHostConfig(FORMAL_CONFIG));
+    await writeLine({ created });
+    return 0;
+  }
   if (args[0] === "upgrade-check") {
     if (args[1] === "--help" && args.length === 2) {
       process.stdout.write("Usage: upgrade-check --config FILE [--runtime-root /absolute/path/agent_loop]\nRead-only check that configuration, data, skills and delivery paths survive replacement of the full Wealth Farm deployment.\n");
@@ -39,8 +51,12 @@ export async function main(args: readonly string[]): Promise<number> {
   try {
     const config = options.config ? await readHostConfig(options.config) : undefined;
     if (options.command === "run" && config?.manager?.calendarReports) throw new Error("calendar-only configurations cannot run a Worker");
-    const diagnosis = await diagnoseHost(config, options.wsl2, controller.signal);
+    const diagnosis = await diagnoseHost(config, controller.signal);
     if (options.command === "doctor") {
+      if (config && options.config && resolve(options.config) === FORMAL_CONFIG) {
+        const env = await projectGatewayEnv(PROJECT_ROOT);
+        for (const role of ["main", "light", "reporter"] as const) createGatewayModel(config, env, role);
+      }
       await writeLine(diagnosis);
       return diagnosis.ok ? 0 : 2;
     }

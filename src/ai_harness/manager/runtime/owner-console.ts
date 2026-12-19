@@ -1,5 +1,4 @@
 import { execFile } from "node:child_process";
-import { readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { callHostApi, UsageObserver, type ManagerStore } from "../../../../agent_loop/src/index.ts";
@@ -7,10 +6,9 @@ import { diagnoseHost } from "../../../../agent_loop/node/platform.ts";
 import type { DeliverableFacts, ReportAudit, Task } from "../../../../agent_loop/src/manager/types.ts";
 import { hostGit } from "../../../../agent_loop/src/repo/git.ts";
 import { WORKER_RUN_ID, WORKER_TASK_ID, type ControlManager, type GetDiff, type GetTask, type ManagerOverview, type ReviewDiff, type WorkerDetail } from "../review_contract/protocol.ts";
-import { PILOT_CONFIG, updateManagerConfig, type HostConfig, type ManagerConfig } from "./config.ts";
+import { FORMAL_CONFIG, PILOT_CONFIG, updateManagerConfig, type HostConfig, type ManagerConfig } from "./config.ts";
 
 const exec = promisify(execFile);
-const FORMAL_CONFIG = "/etc/wealth-farm/manager-formal/manager.json";
 const UNITS = new Map([[PILOT_CONFIG, "wealth-farm-manager.service"], [FORMAL_CONFIG, "wealth-farm-manager-formal.service"]]);
 const ENTRY = fileURLToPath(new URL("./main.ts", import.meta.url));
 const SHA = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/;
@@ -31,21 +29,14 @@ async function serviceState(configFile: string): Promise<string | null> {
   return lines.includes("LoadState=loaded") ? lines.find((line) => line.startsWith("ActiveState="))?.slice(12) ?? null : null;
 }
 
-async function runtimeIdentity(): Promise<ManagerOverview["runtime"]> {
-  try {
-    const value = JSON.parse(await readFile(new URL("./wealth-farm-runtime.json", import.meta.url), "utf8"));
-    if (/^[a-f0-9]{64}$/.test(value.sha256) && SHA.test(value.sourceHead) && ["clean", "modified"].includes(value.sourceState)) return value;
-  } catch { return; }
-}
-
 function mayStart(configFile: string, calendar: boolean, service: string | null, hasHost: boolean): boolean {
   return configFile === FORMAL_CONFIG && !calendar && !hasHost && (service === "inactive" || service === "failed");
 }
 
 export async function overview(store: ManagerStore, configFile: string, manager: ManagerConfig): Promise<ManagerOverview> {
-  const [service, response, state, sample, queued, runtime, events] = await Promise.all([
+  const [service, response, state, sample, queued, events] = await Promise.all([
     serviceState(configFile), callHostApi(store.paths.socket, "GET", "/status", undefined, 2_000).catch(() => undefined),
-    store.readState(), store.listTasks(undefined, 100), store.listTasks(["queued"]), runtimeIdentity(), store.recentEvents(1_000),
+    store.readState(), store.listTasks(undefined, 100), store.listTasks(["queued"]), store.recentEvents(1_000),
   ]);
   const host = response?.status === 200 ? response.body as { paused: boolean; running: { task: string }[];
     cycle: { running: boolean; nextWakeAt: string | null }; settings: { concurrency: number } } : undefined;
@@ -70,7 +61,6 @@ export async function overview(store: ManagerStore, configFile: string, manager:
   return {
     consoleRevision: 1,
     reviewHandoff: true,
-    ...(runtime ? { runtime } : {}),
     state: service === "deactivating" ? "stopping" : host ? (host.cycle.running ? "running" : host.paused ? "paused" : "waiting") :
       service === "failed" ? "failed" : service === "active" && !manager.run ? "paused" :
         service === "activating" || service === "active" ? "starting" : service === "inactive" || !manager.run ? "stopped" : "unavailable",
@@ -88,7 +78,7 @@ export async function control(store: ManagerStore, configFile: string, config: H
   action: ControlManager["action"]): Promise<boolean> {
   if (config.manager.calendarReports || (action === "wake" && configFile === PILOT_CONFIG)) return false;
   if (action === "wake") {
-    const response = await callHostApi(store.paths.socket, "POST", "/wake", { reason: `VS Code Owner: ${config.manager.owner}` }, 2_000).catch(() => undefined);
+    const response = await callHostApi(store.paths.socket, "POST", "/wake", { reason: `Owner: ${config.manager.owner}` }, 2_000).catch(() => undefined);
     return response?.status === 202;
   }
   const unit = UNITS.get(configFile);
@@ -97,7 +87,7 @@ export async function control(store: ManagerStore, configFile: string, config: H
   if (action === "start") {
     const host = await callHostApi(store.paths.socket, "GET", "/status", undefined, 2_000).catch(() => undefined);
     if (!mayStart(configFile, false, state, host?.status === 200)) return false;
-    const diagnosis = await diagnoseHost(config, true, AbortSignal.timeout(10_000));
+    const diagnosis = await diagnoseHost(config, AbortSignal.timeout(10_000));
     if (!diagnosis.ok) throw new Error("Manager 宿主预检失败，请在宿主运行 doctor 后核对环境。");
     if (!mayStart(configFile, false, await serviceState(configFile), false)) return false;
   } else if (state !== "active" && state !== "activating") return false;

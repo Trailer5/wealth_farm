@@ -73,6 +73,7 @@ export function withWorkProgram(cycle: CycleRunner, store: Pick<ManagerStore, "l
       "A task in flight is not an accepted result. When recording blocked, state exactly which input, capability, or tool failed, who can recover it, and what change or date allows a retry. Do not re-run the same blocked check on a Worker completion wake. Move to another lane rather than re-reading the same static material or using open-source checks as a substitute.",
       "Calendar and private coverage approvals apply only to personal work. They do not block public candidate baselines, dated news or project code work.",
     ].join("\n");
-    return cycle({ ...input, situation: `${input.situation}\n\n${guidance}` });
+    return cycle({ ...input, situation: `${input.situation}\n\n${guidance}`,
+      ...(input.sections && { sections: [...input.sections, guidance] }) });
   };
 }

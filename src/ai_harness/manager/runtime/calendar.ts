@@ -119,11 +119,13 @@ export function withCalendarWork(cycle: CycleRunner, root: string, now: () => nu
         return { status: nodes.length ? "current" : "no_due_nodes", createdAt: snapshot.createdAt, counts, total: nodes.length, priorityNodes };
       } catch { return { status: "invalid_snapshot" }; }
     })();
-    return cycle({ ...input, situation: `${input.situation}\n\n## Wealth Farm calendar work (read only)\n${JSON.stringify(work)}\n` +
+    const guidance = `## Wealth Farm calendar work (read only)\n${JSON.stringify(work)}\n` +
       "For current nodes, check the most important due or overdue item first unless owner work takes priority. " +
       "Use its CAL reference when comparing existing tasks and recording the next check. An unexpired review is an owner-approved read-only objective and acceptance condition, not authorization for new access. " +
       "A node is not trading authorization. If a node requires plan details not provided here, identify the exact local evidence to request; do not invent facts or dispatch a worker without verifiable inputs. " +
-      "Only no_due_nodes means the complete calendar has no due nodes. For missing, invalid, stale or partial snapshots, record the input blocker and continue with other standing duties." });
+      "Only no_due_nodes means the complete calendar has no due nodes. For missing, invalid, stale or partial snapshots, record the input blocker and continue with other standing duties.";
+    return cycle({ ...input, situation: `${input.situation}\n\n${guidance}`,
+      ...(input.sections && { sections: [...input.sections, guidance] }) });
   };
 }
 

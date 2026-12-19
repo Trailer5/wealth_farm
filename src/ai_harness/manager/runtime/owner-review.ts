@@ -10,7 +10,7 @@ import { ManagerNotFoundError, ManagerStore, ReportConflictError, type StoredRep
 import type { ReportAudit } from "../../../../agent_loop/src/manager/types.ts";
 import { PILOT_CONFIG, readHostConfig, type HostConfig } from "./config.ts";
 import { control, overview, reportTaskIds, reviewDiff, workerDetail } from "./owner-console.ts";
-import { recordOwnerReview, type ReplayedDeliverable } from "./delivery.ts";
+import { OWNER_CONSOLE, recordOwnerReview, type ReplayedDeliverable } from "./delivery.ts";
 
 async function readRequest(): Promise<unknown> {
   if (stdin.isTTY) throw new TypeError("JSON stdin required");
@@ -116,7 +116,7 @@ export async function executeOwnerReview(configFile: string, input: unknown): Pr
     const outcome = await recordOwnerReview(store, request.id, request.tag, {
       decisions: Object.fromEntries(request.decisions.map(({ id, ...change }) => [id, change])),
       comment: request.comment?.replace(/\r\n?/g, "\n").replace(/^(?= {0,3}#{1,6}(?:\s|$))/gm, "\\"),
-    }, config.manager.owner, "vscode-owner-review");
+    }, config.manager.owner, OWNER_CONSOLE);
     const report = await reportDetail(store, outcome.saved, outcome.audit, reviewWritable);
     return parseReviewResponse({ version: REVIEW_VERSION, ok: true, op: request.op,
       data: { report, result: "recorded", recordedAt: report.updated } }, request.op);

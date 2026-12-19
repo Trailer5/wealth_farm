@@ -1,7 +1,22 @@
 import { OpenAICompatibleModel, OpenAIResponsesModel, type ModelAdapter } from "../../../../agent_loop/src/index.ts";
+import { readFile } from "node:fs/promises";
+import { join } from "node:path";
+import { parseEnv } from "node:util";
 import type { HostConfig } from "./config.ts";
 
 type Env = Readonly<Record<string, string | undefined>>;
+
+export async function projectGatewayEnv(root: string) {
+  const settings: Record<string, string> = { WEALTH_FARM_MODEL_SOURCE: "gateway" };
+  for (const file of [".env", ".env.local"]) {
+    const values = parseEnv(await readFile(join(root, file), "utf8"));
+    for (const key of ["llm_gateway_api_key", "llm_gateway_base_url", "LLM_API_KEY", "LLM_SUBSCRIPTION_KEY", "LLM_BASE_URL", "LLM_API",
+      "LLM_MODEL", "LLM_LIGHT_MODEL", "LLM_REPORTER_MODEL", "LLM_REASONING_EFFORT", "LLM_LIGHT_REASONING_EFFORT", "LLM_REPORTER_REASONING_EFFORT"]) {
+      if (values[key] !== undefined) settings[key] = values[key];
+    }
+  }
+  return settings;
+}
 
 export function usesGateway(env: Env): boolean {
   return env.WEALTH_FARM_MODEL_SOURCE === "gateway" || env.WEALTH_FARM_MODEL_SOURCE === "one-stop";

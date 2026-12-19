@@ -1,27 +1,62 @@
 import assert from "node:assert/strict";
-import { REVIEW_VERSION } from "../../../ai_harness/manager/review_contract/protocol.ts";
-import { requestWsl, validateTarget } from "../../../ai_harness/manager/vscode/src/wsl.ts";
+import { execFileSync } from "node:child_process";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import path from "node:path";
+import { test } from "node:test";
+import { fileURLToPath } from "node:url";
+import { ManagerStore } from "../../../../agent_loop/src/index.ts";
+import { consoleServer } from "../../../ai_harness/manager/runtime/console.ts";
+import { parseReviewResponse, REVIEW_VERSION, type ReviewRequest } from "../../../ai_harness/manager/review_contract/protocol.ts";
 
-const [runtimeRoot, config, id, title] = process.argv.slice(2);
-assert.match(config, /^\/var\/tmp\/wfm-[a-zA-Z0-9]{6}\/manager\.json$/);
-assert.equal(runtimeRoot, `${config.slice(0, -"/manager.json".length)}/runtime/agent_loop`);
-const target = validateTarget({ runtimeRoot, config });
-assert.ok(target);
-const version = REVIEW_VERSION;
-const signal = new AbortController().signal;
-const list = await requestWsl(target, { version, op: "listReports", query: title, offset: 0, limit: 1 }, signal);
-if (!list.ok) assert.fail(JSON.stringify(list.error));
-assert.equal(list.op, "listReports");
-assert.ok("reports" in list.data);
-assert.deepEqual(list.data.reports.map((report) => report.id), [id]);
-const loaded = await requestWsl(target, { version, op: "getReport", id }, signal);
-assert.ok(loaded.ok && "tag" in loaded.data);
-const comment = "\u5ba1\u9605\u4f20\u8f93 'quotes' & spaces";
-const request = { version, op: "saveReview", id, tag: loaded.data.tag, decisions: [{ id: "D1", decision: "revise", comment }] } as const;
-const save = { ...request, decisions: [...request.decisions] };
-const saved = await requestWsl(target, save, signal);
-assert.ok(saved.ok && "report" in saved.data);
-assert.equal(saved.data.report.decisions[0]?.comment, comment);
-const stale = await requestWsl(target, save, signal);
-assert.ok(!stale.ok && stale.error.code === "conflict");
-console.log("Windows extension WSL transport: UTF-8 list/detail, review round-trip, stale-tag conflict passed.");
+test("Linux owner review transports UTF-8 and rejects stale decisions", async (context) => {
+	const temp = fileURLToPath(new URL("../../../../temp/", import.meta.url));
+	await mkdir(temp, { recursive: true });
+	const root = await mkdtemp(path.join(temp, "review-"));
+	context.after(() => rm(root, { recursive: true, force: true }));
+	const config = path.join(root, "manager.json");
+	await writeFile(config, JSON.stringify({ dataDir: root, model: { model: "fixture", baseUrl: "http://127.0.0.1:1/v1" }, manager: { run: false } }));
+	const store = new ManagerStore(path.join(root, "manager"));
+	await store.init();
+	await store.migrateToSQLite();
+	const title = "\u5ba1\u9605 'quotes' & spaces";
+	const { id } = await store.createReport({ now: new Date(), title, tasks: [], draft: { summary: title,
+		decisions: [{ title: "Review", proposal: "Review the fixture" }] } });
+	const entry = fileURLToPath(new URL("../../../ai_harness/manager/runtime/main.ts", import.meta.url));
+	function request(payload: ReviewRequest) {
+		const output = execFileSync(process.execPath, ["--experimental-strip-types", entry, "manager", "owner-review", "--config", config],
+			{ input: JSON.stringify(payload), encoding: "utf8" });
+		return parseReviewResponse(JSON.parse(output), payload.op);
+	}
+	const version = REVIEW_VERSION;
+	const list = request({ version, op: "listReports", query: title, offset: 0, limit: 1 });
+	assert.ok(list.ok && "reports" in list.data);
+	assert.deepEqual(list.data.reports.map((report) => report.id), [id]);
+	const loaded = request({ version, op: "getReport", id });
+	assert.ok(loaded.ok && "tag" in loaded.data);
+	const save: ReviewRequest = { version, op: "saveReview", id, tag: loaded.data.tag, decisions: [{ id: "D1", decision: "revise", comment: title }] };
+	const saved = request(save);
+	assert.ok(saved.ok && "report" in saved.data);
+	assert.equal(saved.data.report.decisions[0]?.comment, title);
+	const stale = request(save);
+	assert.ok(!stale.ok && stale.error.code === "conflict");
+	const server = consoleServer(config);
+	await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+	context.after(() => server.close());
+	const address = server.address();
+	assert.ok(address && typeof address !== "string");
+	const origin = `http://127.0.0.1:${address.port}`;
+	const post = (payload: ReviewRequest, source = origin) => fetch(`${origin}/api/review`, {
+		method: "POST", headers: { origin: source, "content-type": "application/json" }, body: JSON.stringify(payload),
+	});
+	assert.equal((await post(save, "https://example.org")).status, 403);
+	assert.equal((await post(save, "http://127.0.0.1")).status, 403);
+	assert.equal((await post(save, "null")).status, 403);
+	const conflict = parseReviewResponse(await (await post(save)).json(), "saveReview");
+	assert.ok(!conflict.ok && conflict.error.code === "conflict");
+	const latest = parseReviewResponse(await (await post({ version, op: "getReport", id })).json(), "getReport");
+	assert.ok(latest.ok);
+	const result = parseReviewResponse(await (await post({ ...save, tag: latest.data.tag, comment: "Reviewed online" })).json(), "saveReview");
+	assert.equal(result.ok, true);
+	const start = parseReviewResponse(await (await post({ version, op: "controlManager", action: "start" })).json(), "controlManager");
+	assert.ok(!start.ok && start.error.code === "unavailable");
+});

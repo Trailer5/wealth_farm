@@ -10,7 +10,7 @@ import { workProgramDuties } from "./work-program.ts";
 export type ReplayedDeliverable = DeliverableFacts & { readonly hostReplay?: HostReplay };
 type NewReport = Parameters<ManagerStore["createReport"]>[0];
 const HANDOFF_HEADER = "---\nowner-handoff: true\n";
-const OWNER_CONSOLE = "vscode-owner-review";
+export const OWNER_CONSOLE = "owner-review";
 
 export class DeliveryStore extends ManagerStore {
   readonly #repository: string | undefined;

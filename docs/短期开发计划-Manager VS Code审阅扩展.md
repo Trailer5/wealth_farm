@@ -1,5 +1,7 @@
 # Wealth Farm Reports：VS Code 研究归档与 Manager 审阅
 
+> 历史记录：扩展、安装脚本和 WSL 传输已移除。下文仅记录旧版设计与验收，不再作为操作指引。当前入口见 [Linux Manager](../README.md#linux-manager)。
+
 状态：已实现并产出本地 VSIX；隔离安装及 Windows → WSL 写入验收通过，交互桌面的图标与 Webview 验收待补。本文不授权启动 Manager、付费调用、生产数据访问或代码合入。[Manager 主线试点](短期开发计划-Manager第二Owner.md)继续用现有 CLI 和 Markdown 验收，不以扩展发布为前提。
 
 ## 目标和范围

@@ -119,7 +119,7 @@ def attach_review_briefs(payload: dict, file: Path) -> dict:
 
 
 def resolve_node(database: Path, user_id: str, key: bytes, scratch: Path, locator: str, stamp: datetime) -> dict:
-    """Resolve one anonymous reference locally; never emit the result to WSL."""
+    """Resolve one anonymous reference locally; never forward it to the Manager."""
     if len(key) != 32 or not re.fullmatch(r"CAL-[a-f0-9]{16}", locator):
         raise ValueError("expected a calendar locator and a persistent 32-byte calendar key")
     result = _read_calendar(database, user_id, stamp, scratch, locate=True)
@@ -144,7 +144,7 @@ def main() -> int:
     parser.add_argument("--database", type=Path, required=True)
     parser.add_argument("--user-id", required=True)
     parser.add_argument("--key-file", type=Path, required=True, help="owner-only local file with a stable 64-digit hex key")
-    parser.add_argument("--resolve", metavar="CAL-ID", help="locate the original occurrence locally; never send this output to WSL")
+    parser.add_argument("--resolve", metavar="CAL-ID", help="owner-only local lookup; never forward this output to the Manager")
     parser.add_argument("--at", help="optional report snapshot timestamp for local lookup")
     parser.add_argument("--brief-file", type=Path, help="owner-approved review requirements for calendar-publish only")
     args = parser.parse_args()

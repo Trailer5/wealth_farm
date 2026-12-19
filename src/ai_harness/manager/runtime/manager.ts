@@ -1,13 +1,15 @@
+import { createHash } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { realpath } from "node:fs/promises";
 import path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import {
-  agentBranchesSource, callHostApi, createManagerTools, createModelCycle, describeBranch, effectPolicy, failedRunsSource, HealthMonitor, landTestBranch,
-  ManagerAgent, ManagerHost, ManagerRuleError, MANAGER_RUN_LIMITS, openCycleTrace, ProcessWorkerLauncher, runToCompletion,
+  agentBranchesSource, callHostApi, createManagerTools, createModelCycle, createWorkingContextTool, describeBranch, effectPolicy, failedRunsSource, HealthMonitor, landTestBranch,
+  ManagerAgent, ManagerHost, ManagerRuleError, MANAGER_RUN_LIMITS, OciExecutor, openCycleTrace, ProcessWorkerLauncher, runToCompletion,
   serveHostApi, SETTING_LIMITS, type CycleRunner, type DecisionChange, type ManagerToolContext, type ModelCycleOptions, type SettingsSource,
 } from "../../../../agent_loop/src/index.ts";
+import { sandboxOptions } from "../../../../agent_loop/node/config.ts";
 import {
   localWorkerAgents, managerEnvironment, managerMain as agentManagerMain,
   parseManagerArguments, systemdUnit as agentSystemdUnit,
@@ -16,12 +18,13 @@ import { diagnoseHost } from "../../../../agent_loop/node/platform.ts";
 import { localRunBehavior } from "../../../../agent_loop/node/run.ts";
 import { calendarReport, publishCalendarWork, withCalendarWork } from "./calendar.ts";
 import { WealthFarmManagerStore } from "./calendar-store.ts";
-import { PILOT_CONFIG, readHostConfig, requireManager, updateManagerConfig, type HostConfig } from "./config.ts";
+import { FORMAL_CONFIG, PILOT_CONFIG, PROJECT_ROOT, readHostConfig, requireManager, updateManagerConfig, type HostConfig } from "./config.ts";
 import { DeliveryStore, reviewDelivery } from "./delivery.ts";
-import { usesGateway } from "./gateway.ts";
+import { projectGatewayEnv, usesGateway } from "./gateway.ts";
 import { localNotifier, readLocalNotices } from "./local-notices.ts";
 import { hostReplayRegistry } from "./replay.ts";
-import { createLocalModel, createReporterModel } from "./run.ts";
+import { localResearchTool } from "./research.ts";
+import { createLocalModel, createReporterModel, inspectWorkspaceSession } from "./run.ts";
 import { withWorkProgram, workProgramPython } from "./work-program.ts";
 
 export const ENTRY = fileURLToPath(new URL("./main.ts", import.meta.url));
@@ -53,8 +56,20 @@ export function createReportOnlyCycle(options: Omit<ModelCycleOptions, "limits">
   return createLimitedCycle(options, ["write_report"]);
 }
 
+export function managerSession(root: string, config: HostConfig, env: Env, log: Log): NonNullable<ModelCycleOptions["session"]> {
+  const modelEnv = Object.keys(env).filter(key => /^llm_/i.test(key) || key === "WEALTH_FARM_MODEL_SOURCE").sort().map(key => [key, env[key]]);
+  const scope = createHash("sha256").update(JSON.stringify([PROJECT_ROOT, config, modelEnv])).digest("hex");
+  return { file: path.join(root, "manager-session.json"), scope: async () => scope, warn: message => log("warn", message) };
+}
+
 export function createFullManagerCycle(options: Omit<ModelCycleOptions, "reporterModel">, config: HostConfig, env: Env): CycleRunner {
-  return createModelCycle({ ...options, reporterModel: createReporterModel(config, env, options.lightModel ?? options.model) });
+  const environment = options.environment ?? { name: "manager", sections: [] };
+  return createModelCycle({ runtimeStatus: true, ...options, environment: { ...environment,
+    tools: [...(options.environment?.tools ?? []), createWorkingContextTool<ManagerToolContext>(),
+      ...(config.manager?.localResearch ? [localResearchTool<ManagerToolContext>()] : [])], reportInstructions: [
+    "Write the owner report in Chinese. Lead with the decision, action or material risk. Separate verified evidence from uncertainty; never invent deadlines or urgency.",
+    ...(options.environment?.reportInstructions ?? []),
+  ] }, reporterModel: createReporterModel(config, env, options.lightModel ?? options.model) });
 }
 
 export function createTrialWorkerCycle(options: Omit<ModelCycleOptions, "limits">): CycleRunner {
@@ -133,7 +148,8 @@ async function createHost(config: HostConfig, configFile: string, env: Env, log:
     environment: { ...environment, sections: [
       ...environment.sections.map((section) => ({ ...section, lines: section.lines.map((line) => line.replace(AGENT_ENTRY, ENTRY)) })),
       { title: "Wealth Farm work inputs", lines: [
-        manager.calendarWork && !reportOnly ? "The active host supports approved read-only review requirements attached by the Windows owner with calendar-publish -CalendarBriefFile. Use the live projection, not the delivery checkout, to check freshness and approval. If there are no approved requirements, retain the exact blocker in notes and move on. Ask for a brief once only if it meets the Owner reporting threshold; do not dispatch a Worker solely to rediscover the live input mechanism."
+        ...(manager.localResearch && !reportOnly && !trialWorkers ? ["You and dispatched workspace Workers can read dated public cache entries with read_local_research. Check dates, distinguish providers and report stale or missing coverage. No live refresh or private portfolio access is granted."] : []),
+        manager.calendarWork && !reportOnly ? "The active host supports approved read-only review requirements attached by the owner through calendar-publish. Use the live projection, not the delivery checkout, to check freshness and approval. If there are no approved requirements, retain the exact blocker in notes and move on. Ask for a brief once only if it meets the Owner reporting threshold; do not dispatch a Worker solely to rediscover the live input mechanism."
           : "Calendar work input is disabled. A missing calendar is not an empty calendar; continue with other authorized duties.",
         gitHub ? "Public GitHub investigation does not depend on calendar or owner handoffs. Delegate scoped work to Workers: search_public_github and inspect_public_github for discovery, read_public_github for source and license text pinned to one commit. Never instruct a Worker to use anonymous curl, git, or a different route to GitHub. The Manager scopes, dispatches and reviews results; it does not fetch sources. Honor a rate limit on the credential that was used. A prior anonymous failure is not evidence that the authenticated tool is limited."
           : "Public GitHub search is disabled. Do not claim that public repositories were searched or no candidates were found.",
@@ -156,7 +172,7 @@ async function createHost(config: HostConfig, configFile: string, env: Env, log:
     ] },
   };
   const cycle = reportOnly ? createReportOnlyCycle(cycleOptions) : trialWorkers ? createTrialWorkerCycle(cycleOptions) :
-    createFullManagerCycle({ ...cycleOptions, limits: manager.cycleLimits }, config, env);
+    createFullManagerCycle({ ...cycleOptions, limits: manager.cycleLimits, session: managerSession(store.root, config, env, log) }, config, env);
   const minInfoReportGapMs = (manager.minInfoReportGapMinutes ?? 360) * 60_000;
   const programmedCycle = workProgram ? withWorkProgram(cycle, store, { python: Boolean(workProgramPython(config)), network: config.network }) : cycle;
   const workCycle = manager.calendarWork && !reportOnly ? withCalendarWork(programmedCycle, store.root) : programmedCycle;
@@ -166,11 +182,14 @@ async function createHost(config: HostConfig, configFile: string, env: Env, log:
       agents: localWorkerAgents(config),
       start() { throw new ManagerRuleError("Report-only mode cannot start a worker"); },
     } : new ProcessWorkerLauncher({
+      cleanupRunner: pid => new OciExecutor(sandboxOptions(config)).cleanupOrphans(pid),
       command: process.execPath, args: [...NODE_FLAGS, ENTRY, "run", "--config", configFile], cwd: path.dirname(ENTRY),
       env: { ...workerEnv, ...(gitHub && credentialsDirectory ? { WEALTH_FARM_WORKER_GITHUB_CREDENTIALS: credentialsDirectory } : {}) },
-      agents: localWorkerAgents(config),
+      agents: localWorkerAgents(config).map(agent => !trialWorkers && agent.name === "workspace"
+        ? { ...agent, continuation: true } : { ...agent, continuation: false }),
       buildRequest: ({ task, runId, input }) => ({
         agent: task.agent, input, sessionId: task.sessionId, managerTaskId: task.id, managerRunId: runId,
+        continuedFromRunId: task.continuedFromRunId,
         ...(task.base ? { base: task.base } : {}),
         limits: { maxTurns: manager.workerMaxTurns, maxToolCalls: manager.workerMaxToolCalls, maxMinutes: manager.workerMaxMinutes },
       }),
@@ -180,6 +199,7 @@ async function createHost(config: HostConfig, configFile: string, env: Env, log:
         return path.join(directory, "stderr.log");
       },
     }),
+    inspectWorkerSession: task => inspectWorkspaceSession(config, task.sessionId, task.id, task.runs.at(-1)?.runId),
     cycle: workCycle, minInfoReportGapMs,
     discovery: reportOnly || trialWorkers ? [] : [failedRunsSource({ directory: path.join(config.dataDir, "runs") }),
       ...(repository ? [agentBranchesSource(repository.path)] : [])],
@@ -196,7 +216,7 @@ async function createHost(config: HostConfig, configFile: string, env: Env, log:
 }
 
 async function serveManager(configFile: string, env: Env, log: Log, signal: AbortSignal) {
-  const diagnosis = await diagnoseHost(await readHostConfig(configFile), false, signal);
+  const diagnosis = await diagnoseHost(await readHostConfig(configFile), signal);
   if (!diagnosis.ok) throw new Error(`host preflight failed: ${diagnosis.checks.filter(({ ok }) => !ok).map(({ name, detail }) => `${name}: ${detail}`).join("; ")}`);
   while (!signal.aborted) {
     const config = await readHostConfig(configFile);
@@ -227,7 +247,9 @@ async function serveManager(configFile: string, env: Env, log: Log, signal: Abor
 
 export function systemdUnit(configFile: string, options: { node: string; maxRestarts?: number; stopGraceSec?: number }): string {
   if (![ENTRY, configFile, options.node].every((value) => /^\/[a-zA-Z0-9._/-]+$/.test(value))) throw new TypeError("Unit paths must be simple absolute Linux paths");
-  return agentSystemdUnit(configFile, options).replace(AGENT_ENTRY, ENTRY);
+  return agentSystemdUnit(configFile, options).replace(AGENT_ENTRY, ENTRY)
+    .replace(/^WorkingDirectory=.*$/m, `WorkingDirectory=${PROJECT_ROOT}`)
+    .replace(/^# Model keys.*\n/m, "").replace(/^EnvironmentFile=.*$/m, "UMask=0066");
 }
 
 function projectOptions(args: readonly string[], fields: readonly string[]) {
@@ -244,6 +266,19 @@ function projectOptions(args: readonly string[], fields: readonly string[]) {
 
 export async function managerMain(args: readonly string[], io: { env: Env; out: (text: string) => void; log: Log }): Promise<number> {
   const command = args[0];
+  if (command === "service") {
+    const action = args[1];
+    if (action !== "status" && action !== "start" && action !== "stop" && action !== "wake") {
+      io.out("Usage: manager service status|start|stop|wake --config FILE\n");
+      return action === "--help" ? 0 : 2;
+    }
+    const file = projectOptions(args.slice(2), ["--config"])("--config");
+    const { executeOwnerReview } = await import("./owner-review.ts");
+    const response = await executeOwnerReview(file, action === "status" ? { version: 1, op: "getOverview" } :
+      { version: 1, op: "controlManager", action });
+    io.out(`${JSON.stringify(response)}\n`);
+    return response.ok ? 0 : 2;
+  }
   if (command === "owner-review") return (await import("./owner-review.ts")).ownerReviewMain(args.slice(1));
   if (command === "calendar-report" || command === "calendar-publish" || command === "record-replay") {
     const options = projectOptions(args.slice(1), command === "record-replay" ? ["--config", "--branch", "--commit", "--check", "--log"] : ["--config"]);
@@ -269,6 +304,7 @@ export async function managerMain(args: readonly string[], io: { env: Env; out: 
   }
   const options = parseManagerArguments(args);
   if (options === "help") {
+    io.out("Linux service: manager service status|start|stop|wake --config FILE (start/stop without service only change manager.run)\n");
     io.out("Wealth Farm commands: manager owner-review --help; manager calendar-report --config FILE;\n  manager calendar-publish --config FILE; manager record-replay --config FILE --branch REF --commit SHA --check TEXT --log FILE\n");
     return agentManagerMain(args, io);
   }
@@ -282,7 +318,10 @@ export async function managerMain(args: readonly string[], io: { env: Env; out: 
     const stop = () => controller.abort();
     process.once("SIGINT", stop);
     process.once("SIGTERM", stop);
-    try { await serveManager(configFile, io.env, io.log, controller.signal); }
+    try {
+      const env = configFile === FORMAL_CONFIG ? { ...io.env, ...await projectGatewayEnv(PROJECT_ROOT) } : io.env;
+      await serveManager(configFile, env, io.log, controller.signal);
+    }
     finally { process.removeListener("SIGINT", stop); process.removeListener("SIGTERM", stop); }
     return 0;
   }

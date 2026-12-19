@@ -10,3 +10,5 @@ temp/
 /.env
 .env.local
 /.vscode/settings.json
+/sync-agent-loop.sh
+/.manager/

@@ -5,9 +5,8 @@
   "type": "module",
   "engines": { "node": ">=22.18.0" },
   "scripts": {
-    "dev": "next dev --hostname 127.0.0.1",
     "build": "next build",
-    "start": "next start --hostname 127.0.0.1",
+    "start": "node --experimental-strip-types ../../ai_harness/manager/runtime/console.ts",
     "test": "node --conditions=react-server --test tests/*.test.ts"
   },
   "dependencies": {

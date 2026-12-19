@@ -12,15 +12,76 @@ import { acknowledgeReview } from "../../../../agent_loop/src/manager/reports.ts
 import { parseReviewResponse } from "../../../ai_harness/manager/review_contract/protocol.ts";
 import { openCalendarDatabase, WealthFarmManagerStore } from "../../../ai_harness/manager/runtime/calendar-store.ts";
 import { withCalendarWork } from "../../../ai_harness/manager/runtime/calendar.ts";
-import { inspectUpgradeLayout, parseHostConfig, readHostConfig } from "../../../ai_harness/manager/runtime/config.ts";
+import { initializeManagerBrief, inspectUpgradeLayout, parseHostConfig, readHostConfig } from "../../../ai_harness/manager/runtime/config.ts";
 import { DeliveryStore, recordOwnerReview, reviewDelivery } from "../../../ai_harness/manager/runtime/delivery.ts";
 import { localNotifier, readLocalNotices } from "../../../ai_harness/manager/runtime/local-notices.ts";
-import { createFullManagerCycle, createReportOnlyCycle, createTrialWorkerCycle, fullManagerSettings, managerMain, trialWorkerSettings } from "../../../ai_harness/manager/runtime/manager.ts";
+import { createFullManagerCycle, createReportOnlyCycle, createTrialWorkerCycle, fullManagerSettings, managerMain, managerSession, systemdUnit, trialWorkerSettings } from "../../../ai_harness/manager/runtime/manager.ts";
+import { projectGatewayEnv } from "../../../ai_harness/manager/runtime/gateway.ts";
+import { history } from "../../../ai_harness/manager/runtime/history.ts";
 import { executeOwnerReview } from "../../../ai_harness/manager/runtime/owner-review.ts";
 import { AuthenticatedGitHubEgress, publicGitHubTools, readPublicGitHubToken } from "../../../ai_harness/manager/runtime/public-github.ts";
 import { hostReplayRegistry } from "../../../ai_harness/manager/runtime/replay.ts";
-import { createLocalModel, createReporterModel, managerWorkerContext, parseRunRequest, startLocalRun } from "../../../ai_harness/manager/runtime/run.ts";
+import { createLocalModel, createReporterModel, inspectWorkspaceSession, managerWorkerContext, parseRunRequest, startLocalRun } from "../../../ai_harness/manager/runtime/run.ts";
 import { withWorkProgram } from "../../../ai_harness/manager/runtime/work-program.ts";
+
+test("Linux Manager isolates project model settings and service state", async (context) => {
+  const root = await mkdtemp(path.join(tmpdir(), "wf-linux-"));
+  context.after(() => rm(root, { recursive: true, force: true }));
+  await writeFile(path.join(root, ".env"), "LLM_MODEL=base\nLLM_API=responses\n");
+  await writeFile(path.join(root, ".env.local"), "LLM_MODEL=local\nOTHER_KEY=private\nNODE_OPTIONS=ignored\n");
+  assert.deepEqual(await projectGatewayEnv(root), { WEALTH_FARM_MODEL_SOURCE: "gateway", LLM_MODEL: "local", LLM_API: "responses" });
+  const unit = systemdUnit(path.join(root, "manager.json"), { node: process.execPath });
+  assert.match(unit, /UMask=0066/);
+  assert.doesNotMatch(unit, /EnvironmentFile|\.env|OTHER_KEY/);
+});
+
+test("Manager resumes only the expected cycle within its owner and model scope", async (context) => {
+  const root = await mkdtemp(path.join(tmpdir(), "wf-cycle-"));
+  context.after(() => rm(root, { recursive: true, force: true }));
+  const ops = { agents: () => [{ name: "workspace", description: "Fixture worker" }],
+    capabilities: () => ({ notifications: false, landing: false }) } as unknown as ManagerOps;
+  async function run(cycleId: string, resumeCycleId: string, owner: string, key: string) {
+    const config = parseHostConfig({ dataDir: root, model: { model: "fixture", baseUrl: "http://127.0.0.1:1/v1" }, manager: { owner } }, root);
+    const env = { LLM_API_KEY: key };
+    let prior: string[] = [];
+    const cycle = createFullManagerCycle({ session: managerSession(root, config, env, () => {}), model: { async generate(request) {
+      prior = request.messages.filter(message => message.role === "assistant").map(message => message.content);
+      return { content: cycleId, finishReason: "stop", toolCalls: [] };
+    } } }, config, env);
+    const background = "goal\n\n";
+    const sections = [`## Manager cycle ${cycleId}`];
+    const result = await cycle({ cycleId, resumeCycleId, ops, background, sections, situation: background + sections[0], signal: context.signal });
+    assert.equal(result.status, "completed", result.error);
+    return prior;
+  }
+  assert.deepEqual(await run("first", "none", "owner", "fixture-key"), []);
+  assert.deepEqual(await run("second", "first", "owner", "fixture-key"), ["first"]);
+  assert.deepEqual(await run("third", "second", "other", "fixture-key"), []);
+  assert.deepEqual(await run("fourth", "third", "other", "new-fixture-key"), []);
+  assert.doesNotMatch(await readFile(path.join(root, "manager-session.json"), "utf8"), /fixture-key/);
+});
+
+test("Manager initialization seeds only missing research instructions and preserves owner edits", async (context) => {
+  await mkdir(path.resolve("temp"), { recursive: true });
+  const root = await mkdtemp(path.resolve("temp/manager-brief-"));
+  context.after(() => rm(root, { recursive: true, force: true }));
+  const config = parseHostConfig({ dataDir: "private", model: { model: "fixture", baseUrl: "http://127.0.0.1:1/v1" }, manager: {} }, root);
+  const store = new ManagerStore(path.join(root, "private/manager"));
+  assert.deepEqual(await initializeManagerBrief(config), [store.paths.objectives, store.paths.duties]);
+  await store.init();
+  assert.match(await store.readObjectives(), /投资决定/);
+  assert.deepEqual((await store.readDuties()).map(duty => duty.id), ["owner-feedback", "thesis-review"]);
+  await writeFile(store.paths.objectives, "Owner scope");
+  await writeFile(store.paths.duties, "[]");
+  assert.deepEqual(await initializeManagerBrief(config), []);
+  assert.equal(await store.readObjectives(), "Owner scope");
+  assert.deepEqual(await store.readDuties(), []);
+  await writeFile(store.paths.duties, "{}");
+  await assert.rejects(initializeManagerBrief(config), /duties.json/);
+  await rm(store.paths.duties);
+  await symlink(store.paths.objectives, store.paths.duties);
+  await assert.rejects(initializeManagerBrief(config), /regular Manager file/);
+});
 
 test("formal work keeps private coverage separate and advances based on actual tasks", async (context) => {
   const root = await mkdtemp(path.join(tmpdir(), "wf-work-program-"));
@@ -66,6 +127,64 @@ test("formal work keeps private coverage separate and advances based on actual t
   assert.doesNotMatch(next.summary, /T-000[13] \([\w-]+\):/);
   assert.ok(next.summary.indexOf("Owner report assessment") < next.summary.indexOf("advance one actionable lane"));
   assert.match(next.summary, /neither acceptance nor a source failure is itself a reason to report/);
+});
+
+test("history groups by creation, distinguishes retries and keeps private text out of the projection", async context => {
+  const root = await mkdtemp(path.join(tmpdir(), "wf-history-"));
+  context.after(() => rm(root, { recursive: true, force: true }));
+  assert.equal((await history(root)).gap, "history_missing");
+  const store = new ManagerStore(path.join(root, "manager"));
+  await store.init();
+  await store.migrateToSQLite();
+  const before = "2026-12-09T23:59:59Z";
+  const after = "2026-12-10T00:00:00Z";
+  const task: Task = { id: "T-0001", title: "private-text", instructions: "private-text", agent: "workspace", status: "accepted",
+    revision: 2, attempt: 1, origin: { kind: "discovery" }, createdAt: before, updatedAt: after, sessionId: "private-text", notes: [],
+    runs: [{ runId: "first", revision: 1, attempt: 1, startedAt: before, finishedAt: after, status: "model_error",
+      error: "private-text stream ended without a final response", usage: { cost: 0, inputTokens: 1, outputTokens: 0 } },
+    { runId: "again", revision: 1, attempt: 2, startedAt: after, status: "completed", answer: "private-text" },
+    { runId: "changed", revision: 2, attempt: 1, startedAt: after, status: "completed", usage: { cost: 2, inputTokens: 1, outputTokens: 1 } }] };
+  await store.writeTask(task);
+  await store.writeTask({ ...task, id: "T-0002", revision: 1, createdAt: after, runs: [{ ...task.runs[0]!, runId: "missing", status: "completed" }] });
+  await mkdir(path.join(root, "runs"));
+  for (const { runId: managerRunId } of task.runs) {
+    const runId = `worker-${managerRunId}`;
+    const rows = [{ type: "request", runId, origin: "manager", managerTaskId: task.id, managerRunId },
+      { type: "run_started", runId, executionProfile: "light", roleFingerprint: "role" },
+      { type: "model_call", runId, purpose: "summary", model: "private-text" },
+      { type: "model_call", runId, purpose: "turn", model: managerRunId === "changed" ? "second" : "first" }];
+    await writeFile(path.join(root, "runs", `${runId}.jsonl`), rows.map(row => JSON.stringify(row)).join("\n"));
+  }
+  const report = await store.createReport({ now: new Date(before), title: "private-text", tasks: [task.id],
+    draft: { summary: "private-text", decisions: [{ title: "private-text", detail: "private-text", proposal: "private-text" }] } });
+  await store.appendEvent({ type: "report_reviewed", report: report.id, at: after, revision: 2, decisions: { D1: "revise" } });
+  for (let index = 0; index < 1000; index++) await store.appendEvent({ type: "fixture", at: after });
+  await store.appendEvent({ type: "report_reviewed", report: report.id, at: after, revision: 3, decisions: [{ id: "D1", decision: "approve" }] });
+  await store.appendEvent({ type: "cycle_finished", at: after, usage: { cost: 3 } });
+  await store.appendEvent({ type: "cycle_finished", at: after, skipped: true, usage: { cost: 8 } });
+  const database = path.join(store.root, "manager.sqlite");
+  const initial = await readFile(database);
+  const result = await history(root, { split: "2026-12-10T08:00:00+08:00", models: true, details: true });
+  assert.ok(!JSON.stringify(result).includes("private-text"));
+  const [early, late] = result.windows;
+  assert.ok(early && late);
+  assert.deepEqual([early.tasks, early.retries, early.revised, early.missingFinal, early.durationSeconds.median], [1, 1, 1, 1, 1]);
+  assert.deepEqual(early.workers, { cost: 2, reported: 2, total: 3 });
+  assert.equal(early.meanAcceptedCost, null);
+  assert.equal(early.first?.revise, 1);
+  assert.equal(early.models?.mixed, 1);
+  assert.equal(late.models?.unknown, 1);
+  assert.equal(late.meanAcceptedCost, 0);
+  assert.equal(late.manager?.cost, 3);
+  const filtered = (await history(root, { model: "mixed" })).windows[0]!;
+  assert.equal(filtered.tasks, 1);
+  assert.ok(!("reports" in filtered || "manager" in filtered));
+  assert.deepEqual(await readFile(database), initial);
+  await store.appendEvent({ type: "report_reviewed", report: report.id, at: after });
+  const legacy = (await history(root, { until: after })).windows[0]!;
+  assert.equal(legacy.tasks, 1);
+  assert.equal(legacy.legacy, 1);
+  assert.equal(legacy.first?.revise, undefined);
 });
 
 test("Owner task review requires a related report and has no direct artifact endpoint", async (context) => {
@@ -152,6 +271,7 @@ test("full Manager uses a tool-free Reporter on the approved gateway and publish
       assert.equal(new Headers(init?.headers).get("authorization"), "Bearer fixture-bearer");
       const body = JSON.parse(String(init?.body));
       assert.equal(body.model, env.LLM_REPORTER_MODEL);
+      assert.match(JSON.stringify(body), /Write the owner report in Chinese/);
       assert.equal(body.reasoning?.effort, env.LLM_REPORTER_REASONING_EFFORT);
       assert.deepEqual(body.tools ?? [], []);
       assert.deepEqual(published, []);
@@ -162,6 +282,7 @@ test("full Manager uses a tool-free Reporter on the approved gateway and publish
     const cycle = createFullManagerCycle({ lightModel: fallback, model: { async generate(request) {
       const names = request.tools.map(({ name }) => name);
       assert.ok(names.includes("draft_report") && names.includes("revise_report") && names.includes("publish_report"));
+      assert.ok(names.includes("working_context"));
       assert.ok(!names.includes("write_report"));
       if (++turn === 1) return { content: "", finishReason: "tool_calls", toolCalls: [
         { id: "draft", name: "draft_report", arguments: JSON.stringify(source) },
@@ -222,6 +343,52 @@ test("only dispatched Workers retain full oversized evidence in the host artifac
     }
     await assert.rejects(realpath(run.workspacePath), { code: "ENOENT" });
   }
+});
+
+test("a resumed Manager workspace checks the dispatch chain and keeps history without redelivering output", async (context) => {
+  await mkdir(path.resolve("temp"), { recursive: true });
+  const root = await mkdtemp(path.resolve("temp/worker-session-"));
+  context.after(() => rm(root, { recursive: true, force: true }));
+  const config = parseHostConfig({ dataDir: "state", model: { model: "fixture", baseUrl: "http://127.0.0.1:1/v1" } }, root);
+  const completed: string[] = [];
+  async function dispatch(managerRunId: string, write: boolean, continuedFromRunId?: string, managerTaskId = "T-0001") {
+    const request = parseRunRequest({ input: "Check the evidence.", sessionId: "fixture-session", managerTaskId, managerRunId, continuedFromRunId });
+    const run = await startLocalRun(config, request, {
+      signal: context.signal, env: {},
+      model: { async generate(input) {
+        assert.deepEqual(input.messages.filter(message => message.role === "assistant").map(message => message.content), completed);
+        return { content: managerRunId, toolCalls: [], finishReason: "stop" };
+      } },
+      executor: { name: "fixture", async run() { throw new Error("Unexpected command"); } },
+    });
+    assert.match((await inspectWorkspaceSession(config, "fixture-session", managerTaskId, managerRunId)).detail, /busy/);
+    if (!write) assert.equal(await readFile(path.join(run.workspacePath, `previous-output-${run.runId}`, "result.txt"), "utf8"), "First run");
+    if (write) {
+      await mkdir(path.join(run.workspacePath, "output"), { recursive: true });
+      await writeFile(path.join(run.workspacePath, "output/result.txt"), "First run");
+    }
+    const lines = [];
+    for await (const line of runStream(run, run.runId)) lines.push(line);
+    assert.ok(lines.some(line => line.kind === "result" && line.status === "completed"));
+    completed.push(managerRunId);
+    return lines.filter(line => line.kind === "artifact").map(line => line.name);
+  }
+  const first = "00000000-0000-0000-0000-000000000001";
+  const second = "00000000-0000-0000-0000-000000000002";
+  const third = "00000000-0000-0000-0000-000000000003";
+  const available = async (task: string, run: string) => (await inspectWorkspaceSession(config, "fixture-session", task, run)).available;
+  assert.equal(await available("T-0001", first), false);
+  assert.deepEqual(await dispatch(first, true), ["result.txt"]);
+  assert.deepEqual(await dispatch(second, false), []);
+  assert.equal(await available("T-0001", second), true);
+  assert.equal(await available("T-0001", first), false);
+  assert.equal(await available("T-0002", second), false);
+  await assert.rejects(dispatch(third, false, first, "T-0002"), /prior dispatch/);
+  await assert.rejects(dispatch(third, false, undefined, "T-0002"), /owns this workspace/);
+  assert.deepEqual(await dispatch(third, true, second, "T-0002"), ["result.txt"]);
+  const retry = "00000000-0000-0000-0000-000000000004";
+  await assert.rejects(dispatch(retry, false, second, "T-0003"), /prior dispatch/);
+  assert.deepEqual(await dispatch(retry, false, second, "T-0002"), []);
 });
 
 test("report-only cycle exposes and executes only write_report", async () => {
@@ -441,13 +608,47 @@ test("GitHub credential file is optional but rejects an exposed or linked token"
   } finally { await rm(root, { recursive: true, force: true }); }
 });
 
+test("only opted-in full Manager and dispatched workspace Workers get public cache tools", async context => {
+  await mkdir(path.resolve("temp"), { recursive: true });
+  const root = await mkdtemp(path.resolve("temp/local-research-"));
+  context.after(() => rm(root, { recursive: true, force: true }));
+  const ops = { agents: () => [{ name: "workspace", description: "Fixture worker" }],
+    capabilities: () => ({ notifications: false, landing: false }) } as unknown as ManagerOps;
+  for (const localResearch of [false, true]) {
+    const config = parseHostConfig({ dataDir: root, network: false, model: { model: "fixture", baseUrl: "http://127.0.0.1:1/v1" },
+      manager: { localResearch } }, root);
+    const cycle = createFullManagerCycle({ model: { async generate({ tools }) {
+      assert.equal(tools.some(tool => tool.name === "read_local_research"), localResearch);
+      return { content: "Done", finishReason: "stop", toolCalls: [] };
+    } } }, config, {});
+    const result = await cycle({ cycleId: "fixture", ops, background: "", sections: [], situation: "Check tools", signal: context.signal });
+    assert.equal(result.status, "completed", result.error);
+    for (const mode of ["cli", "full", "trial", "report"]) {
+      const request = parseRunRequest({ input: "Check tools", ...(mode !== "cli" && {
+        managerTaskId: "T-0001", managerRunId: "00000000-0000-0000-0000-000000000001",
+      }) });
+      const run = await startLocalRun(config, request, { signal: context.signal,
+        env: { WEALTH_FARM_TRIAL_WORKERS: mode === "trial" ? "1" : "0", WEALTH_FARM_REPORT_ONLY: mode === "report" ? "1" : "0" },
+        model: { async generate({ tools }) {
+          assert.equal(tools.some(tool => tool.name === "read_local_research"), localResearch && mode === "full");
+          return { content: "Done", finishReason: "stop", toolCalls: [] };
+        } },
+      });
+      const lines = [];
+      for await (const line of runStream(run, run.runId)) lines.push(line);
+      assert.ok(lines.some(line => line.kind === "result" && line.status === "completed"));
+    }
+  }
+});
+
 test("formal inputs distinguish the live deployment from a Worker checkout", () => {
   const config = parseHostConfig({ dataDir: tmpdir(), model: { model: "fixture", baseUrl: "http://127.0.0.1:1/v1" },
     manager: { calendarWork: true, publicGitHub: true } }, tmpdir());
   assert.deepEqual(managerWorkerContext(config, {}), []);
   const instructions = managerWorkerContext(config, { managerTaskId: "T-0001" }, true).join("\n");
   assert.match(instructions, /not the live Manager installation/);
-  assert.match(instructions, /calendar-publish -CalendarBriefFile/);
+  assert.match(instructions, /owner-approved requirements.*calendar-publish.*exact deadline.*validity expiry/);
+  assert.doesNotMatch(instructions, /Windows owner|-CalendarBriefFile/);
   assert.match(instructions, /read_public_github for source and license text/);
   assert.match(instructions, /Direct GitHub commands are blocked/);
 });
@@ -681,6 +882,13 @@ test("an empty owner review hands a pending report to Manager without reentering
     const store = new DeliveryStore(path.join(root, "manager"));
     await store.init();
     await store.migrateToSQLite();
+    const output: string[] = [];
+    const service = (action: string) => managerMain(["service", action, "--config", configFile],
+      { env: {}, out: (text) => output.push(text), log: () => {} });
+    assert.equal(await service("status"), 0);
+    assert.equal(JSON.parse(output.pop()!).data.canStart, false);
+    assert.equal(await service("start"), 2);
+    assert.equal(JSON.parse(output.pop()!).error.code, "unavailable");
     const report = await store.createReport({ now: new Date(), title: "Pending fixture", tasks: [],
       draft: { summary: "Unchanged text", decisions: [{ title: "Leave pending", proposal: "Explicit approval required" }] } });
     const read = parseReviewResponse(await executeOwnerReview(configFile, { version: 1, op: "getReport", id: report.id }), "getReport");
@@ -756,7 +964,7 @@ test("trusted replay gates report creation and merging the exact audited commit"
     const server = createServer((_request, reply) => { wakes++; reply.end(); });
     await new Promise<void>((ready, reject) => server.once("error", reject).listen(store.paths.socket, ready));
     try {
-      await recordOwnerReview(new ManagerStore(store.root), report.id, stored.tag, change, "owner", "vscode-owner-review");
+      await recordOwnerReview(new ManagerStore(store.root), report.id, stored.tag, change, "owner", "owner-review");
       assert.equal(wakes, 0);
       assert.equal(git("rev-parse", "HEAD"), base);
     } finally { await new Promise<void>((closed) => server.close(() => closed())); }
