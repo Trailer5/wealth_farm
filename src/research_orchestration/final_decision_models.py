@@ -21,6 +21,7 @@ from src.research_contracts import (
     to_payload,
 )
 
+from ._decision_text import merge_texts as _merge_texts, validate_texts as _texts
 from .exit_plan_models import ExitPlan
 from .models import ResearchRunStatus
 
@@ -1230,30 +1231,3 @@ def _text(value: str, name: str) -> None:
 def _optional_text(value: str | None, name: str) -> None:
     if value is not None:
         _text(value, name)
-
-
-def _texts(
-    values: tuple[str, ...],
-    name: str,
-    *,
-    required: bool = False,
-) -> None:
-    if required and not values:
-        raise ValueError(f"{name} must not be empty")
-    if any(not isinstance(item, str) or not item.strip() for item in values):
-        raise ValueError(f"{name} must contain non-blank strings")
-    if len(values) != len(set(values)):
-        raise ValueError(f"{name} values must be unique")
-
-
-def _merge_texts(
-    *groups: tuple[str, ...],
-) -> tuple[str, ...]:
-    return tuple(
-        dict.fromkeys(
-            item
-            for group in groups
-            for item in group
-            if item.strip()
-        )
-    )

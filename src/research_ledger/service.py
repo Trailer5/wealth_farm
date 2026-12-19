@@ -169,20 +169,25 @@ class ResearchLedgerService:
     ) -> dict[str, Any]:
         """Entries with the latest settlement of each checkpoint, plus counts."""
 
-        superseded = self.repository.superseded_entry_ids()
+        superseded = self.repository.superseded_entry_ids() if active_on is None else set()
         counts: Counter[str] = Counter()
         items = []
-        for entry in self.list_entries(
+        entries = self.list_entries(
             user_id=user_id,
             entry_type=entry_type,
             subject_id=subject_id,
             active_on=active_on,
+        )
+        by_entry: dict[str, dict[str, Settlement]] = {}
+        for item in self.repository.iter_settlements(
+            tuple(entry.entry_id for entry in entries)
         ):
-            latest: dict[str, Settlement] = {}
-            for item in self.repository.list_settlements(entry.entry_id):
-                current = latest.get(item.checkpoint_date)
-                if current is None or item.computed_at > current.computed_at:
-                    latest[item.checkpoint_date] = item
+            latest = by_entry.setdefault(item.entry_id, {})
+            current = latest.get(item.checkpoint_date)
+            if current is None or item.computed_at > current.computed_at:
+                latest[item.checkpoint_date] = item
+        for entry in entries:
+            latest = by_entry.pop(entry.entry_id, {})
             settlements = [latest[key] for key in sorted(latest)]
             for item in settlements:
                 counts[

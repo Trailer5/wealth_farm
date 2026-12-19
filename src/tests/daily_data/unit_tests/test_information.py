@@ -6,7 +6,7 @@ from datetime import datetime
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from src.daily_data.information import collect, fetch_pages, normalize
+from src.research_orchestration.information import collect, fetch_pages, normalize
 from src.daily_data.information_repository import InformationRepository
 from src.data_src.cninfo import CninfoDataSource
 from src.data_src.common import DataSourceError

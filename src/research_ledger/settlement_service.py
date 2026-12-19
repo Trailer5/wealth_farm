@@ -74,7 +74,11 @@ class LedgerSettlementService:
             tuple[PricePoint, ...] | PriceDataUnavailable,
         ] = {}
         appended = []
-        for entry in self.repository.all_entries():
+        entries = self.repository.all_entries()
+        done = set() if recompute or not entries else self.repository.settled_checkpoints(
+            tuple(status.value for status in _FINAL_STATUSES)
+        )
+        for entry in entries:
             artifact = entry.artifact
             schedule = settlement_schedule(artifact)
             if schedule is None:
@@ -82,19 +86,14 @@ class LedgerSettlementService:
             if schedule.condition is not None and schedule.unsettleable_reason is None:
                 appended.extend(
                     self._settle_conditional(
-                        entry.entry_id, artifact, schedule, as_of_date, recompute, computed_at, cache
+                        entry.entry_id, artifact, schedule, as_of_date, done, computed_at, cache
                     )
                 )
                 continue
-            done = {
-                item.checkpoint_date
-                for item in self.repository.list_settlements(entry.entry_id)
-                if item.status in _FINAL_STATUSES
-            }
             due = tuple(
                 item
                 for item in schedule.checkpoints
-                if item <= as_of_date and (recompute or item not in done)
+                if item <= as_of_date and (entry.entry_id, item) not in done
             )
             if not due:
                 continue
@@ -151,7 +150,7 @@ class LedgerSettlementService:
         artifact,
         schedule: SettlementSchedule,
         as_of_date: str,
-        recompute: bool,
+        done: set[tuple[str, str]],
         computed_at: str,
         cache: dict,
     ) -> list[Settlement]:
@@ -170,13 +169,8 @@ class LedgerSettlementService:
         if isinstance(series, PriceDataUnavailable):
             return []
         triggered_on = trigger_date(condition, series, schedule.start, valid_until)
-        done = {
-            item.checkpoint_date
-            for item in self.repository.list_settlements(entry_id)
-            if item.status in _FINAL_STATUSES
-        }
         if triggered_on is None:
-            if as_of_date < valid_until or (valid_until in done and not recompute):
+            if as_of_date < valid_until or (entry_id, valid_until) in done:
                 return []
             stored, inserted = self.repository.append_settlement(
                 new_settlement(
@@ -197,7 +191,7 @@ class LedgerSettlementService:
         due = tuple(
             item
             for item in effective.checkpoints
-            if item <= as_of_date and (recompute or item not in done)
+            if item <= as_of_date and (entry_id, item) not in done
         )
         if not due:
             return []

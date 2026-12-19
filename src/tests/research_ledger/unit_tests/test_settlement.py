@@ -96,8 +96,15 @@ class LedgerSettlementTest(unittest.TestCase):
                                     user_id=None, source_ref="request:revision")
         reader = SQLiteResearchLedgerRepository(repository.db_path, read_only=True)
 
-        def verify(day):
-            return review_system_views(reader.list_entries(user_id=None), reader.list_settlements, as_of_date=day)
+        def verify(day, *, explain=False):
+            entries = reader.list_entries(user_id=None)
+            expected = review_system_views(entries, reader.list_settlements, as_of_date=day, explain=explain)
+            result = review_system_views(
+                entries, reader.list_settlements, as_of_date=day, explain=explain,
+                batch_settlements=reader.iter_settlements,
+            )
+            self.assertEqual(result, expected)
+            return result
 
         self.assertEqual(verify(CHECKPOINT)["status_counts"]["missing_final"], 1)
         first = verify("2026-02-02")
@@ -110,15 +117,12 @@ class LedgerSettlementTest(unittest.TestCase):
         self.assertEqual(verify("2026-02-03")["overall"]["hit_rate"], 0)
         self.assertEqual(verify("2026-02-04")["status_counts"]["superseded"], 1)
         self.assertEqual(verify("2026-02-10")["status_counts"]["missing_final"], 1)
-        def explain(day):
-            return review_system_views(reader.list_entries(user_id=None), reader.list_settlements,
-                                       as_of_date=day, explain=True)
 
-        early = explain("2026-02-02")
+        early = verify("2026-02-02", explain=True)
         self.assertEqual(early["overall"], first["overall"])
         original = next(item for item in early["cases"] if item["entry_id"] == entry.entry_id)
         self.assertEqual((original["verdict"], original["revisions"], original["prior_final_results"]), ("met", [], []))
-        later = explain("2026-02-04")
+        later = verify("2026-02-04", explain=True)
         self.assertEqual(later["overall"]["directional"], 0)
         original = next(item for item in later["cases"] if item["entry_id"] == entry.entry_id)
         self.assertEqual(original["verdict"], "missed")
@@ -222,6 +226,25 @@ class LedgerSettlementTest(unittest.TestCase):
 
         self.assertEqual(settled.status, SettlementStatus.DATA_INSUFFICIENT)
         self.assertIn("2026-01-26", settled.note)
+
+    def test_track_record_keeps_entries_separate_and_includes_unsettled(self):
+        self.prices.set("stock:a", _daily(Decimal("10"), Decimal("0.1")))
+        self.prices.set("index:b", _daily(Decimal("100"), Decimal("0")))
+        view = _view(claim=None)
+        first = self._record(view)
+        second = self._record(replace(view, view_id="view:second"))
+        self.settlement.settle_due(CHECKPOINT)
+        pending = self._record(replace(view, view_id="view:pending"))
+
+        record = self.ledger.track_record(user_id="user:a", active_on=AS_OF)
+        by_id = {item["entry_id"]: item["settlements"] for item in record["entries"]}
+        self.assertEqual(by_id[pending.entry_id], [])
+        self.assertEqual(record["checkpoint_counts"], {"not_directional": 2})
+        ids = (first.entry_id, *(f"missing:{index}" for index in range(998)), second.entry_id)
+        results = tuple(self.ledger.repository.iter_settlements(ids))
+        self.assertEqual(len(results), 2)
+        for item in results:
+            self.assertEqual(by_id[item.entry_id], [item.to_dict()])
 
     def test_track_record_keeps_latest_settlement_per_checkpoint(self):
         self.prices.set("stock:a", _daily(Decimal("10"), Decimal("0.1")))

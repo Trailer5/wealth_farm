@@ -103,9 +103,11 @@ class MarketPricingService:
         curve, model_error = None, None
         if with_valuation and self.valuation is not None:
             try:
-                curve = growth_curve(self.valuation(symbol, market, end_date))
+                model = self.valuation(symbol, market, end_date)
+                curve = growth_curve(model)
                 if curve is None:
-                    model_error = "估值模型没有为正的利润或现金流口径，无法换算隐含增速"
+                    model_error = "估值模型没有可用曲线，无法换算隐含增速"
+                    gaps.extend(model.get("gaps") or ())
             except Exception as exc:  # noqa: BLE001 - valuation is optional; its failure is a gap, not a crash
                 model_error = f"{type(exc).__name__}: {exc}"
         if model_error:
@@ -327,10 +329,13 @@ def growth_curve(model: dict[str, Any]) -> dict[str, Any] | None:
         "shares": float(shares),
     }
     if "bases" in model:
-        net_debt = float(market.get("enterprise_value") or 0.0) - float(market.get("market_cap") or 0.0)
         for item in model["bases"]:
             if item.get("implied_growth") is not None:
-                debt = net_debt if item["basis"] == "free_cash_flow" else 0.0
+                debt = 0.0
+                if item["basis"] == "free_cash_flow":
+                    if market.get("enterprise_value") is None or market.get("market_cap") is None:
+                        continue
+                    debt = float(market["enterprise_value"]) - float(market["market_cap"])
                 return {"basis": item["basis"], "label": item["label"], "base": float(item["base_value"]), "debt_adjust": debt} | common
         return None
     primary = model.get("primary_basis")

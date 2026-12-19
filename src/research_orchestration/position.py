@@ -27,6 +27,7 @@ from src.research_contracts import (
 )
 from src.user_space import UserContext
 
+from ._decision_text import merge_texts as _merge_texts
 from .entry_models import (
     EntryPlan,
     EntryPlanStatus,
@@ -1044,16 +1045,3 @@ def _position_payload(
 
 def _decimal_text(value: object) -> str | None:
     return str(value) if value is not None else None
-
-
-def _merge_texts(
-    *groups: tuple[str, ...],
-) -> tuple[str, ...]:
-    return tuple(
-        dict.fromkeys(
-            item
-            for group in groups
-            for item in group
-            if item.strip()
-        )
-    )

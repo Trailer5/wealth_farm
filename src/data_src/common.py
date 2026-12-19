@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from datetime import datetime
+from datetime import date, datetime
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -95,6 +95,20 @@ def to_baostock_symbol(symbol: str) -> str:
     if exchange == "bj":
         raise ValueError("BaoStock adapter does not support Beijing Stock Exchange codes yet")
     return f"{exchange}.{code}"
+
+
+def parse_daily_bar_range(start_date: str, end_date: str) -> tuple[date, date]:
+    """Parse ISO dates, including compact YYYYMMDD on Python 3.10."""
+    def parse(value: str) -> date:
+        text = value.strip()
+        if len(text) == 8 and text.isdigit():
+            text = f"{text[:4]}-{text[4:6]}-{text[6:]}"
+        return date.fromisoformat(text)
+
+    start, end = parse(start_date), parse(end_date)
+    if start > end:
+        raise ValueError("start_date must not be after end_date")
+    return start, end
 
 
 def normalize_date_compact(value: str) -> str:

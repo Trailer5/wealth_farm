@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from functools import cached_property
+
 from dataclasses import dataclass
 from datetime import date
 from decimal import Decimal
@@ -231,17 +233,13 @@ class ResearchReportAssemblyService:
             and execution.task.question_type
             is ResearchQuestionType.UNDERSTANDING
         )
-        rule = _RuleView.of(
-            strategy,
-            (
-                self.strategy_registry.get(
-                    strategy.strategy_id,
-                    strategy.strategy_version,
-                )
-                if strategy is not None
-                else None
-            ),
-        )
+        rule = None
+        if strategy is not None:
+            spec = self.strategy_registry.get(
+                strategy.strategy_id,
+                strategy.strategy_version,
+            )
+            rule = _RuleView(strategy, spec)
         scenarios = _scenarios(
             rule,
             not_applicable=understanding_without_strategy,
@@ -498,16 +496,6 @@ class _RuleView:
     result: StrategyResult
     spec: StrategySpec | None
 
-    @classmethod
-    def of(
-        cls,
-        result: StrategyResult | None,
-        spec: StrategySpec | None,
-    ) -> "_RuleView | None":
-        if result is None:
-            return None
-        return cls(result, spec)
-
     @property
     def name(self) -> str:
         return self.spec.name if self.spec is not None else "研究规则"
@@ -520,6 +508,7 @@ class _RuleView:
     def reference(self) -> str:
         return f"strategy:{self.result.strategy_id}"
 
+    @cached_property
     def leaves(self) -> dict[str, MetricCondition]:
         if self.spec is None:
             return {}
@@ -538,7 +527,9 @@ class _RuleView:
         self,
         condition_ids: tuple[str, ...],
     ) -> tuple[str, ...]:
-        leaves = self.leaves()
+        if not condition_ids:
+            return ()
+        leaves = self.leaves
         return tuple(
             dict.fromkeys(
                 _condition_text(leaves[item])

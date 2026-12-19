@@ -1,7 +1,10 @@
 import math
 import unittest
+from datetime import date, timedelta
+from unittest.mock import Mock
 
 from src.research_orchestration.market_pricing import (
+    MarketPricingService,
     analyse,
     growth_curve,
     implied_growth_at,
@@ -23,6 +26,27 @@ def _wave(i):
 
 
 class MarketPricingTest(unittest.TestCase):
+    def test_missing_enterprise_value_is_not_negative_cash_flow(self):
+        prices = Mock()
+        rows = _rows([0.001 * index + _wave(index) for index in range(400)])
+        for offset, row in enumerate(reversed(rows)):
+            row["date"] = (date(2026, 11, 17) - timedelta(days=offset)).isoformat()
+        prices.history.return_value = {
+            "asset": {"asset_id": "stock:a", "symbol": "A", "name": "A"},
+            "rows": rows,
+        }
+        reason = "缺少短期投资，无法确定企业价值"
+        model = {
+            "market": {"market_cap": 7000, "shares": 10, "enterprise_value": None},
+            "assumptions": {"discount_rate": 0.1, "terminal_growth": 0.025, "explicit_years": 10},
+            "bases": [],
+            "gaps": [reason],
+        }
+        service = MarketPricingService(price_history=prices, valuation=Mock(return_value=model))
+        result = service.run("A", market="us", end_date="2026-11-17")
+        self.assertIn(reason, result["gaps"])
+        self.assertFalse(any("没有为正" in gap for gap in result["gaps"]))
+
     def test_a_fall_that_beta_explains_is_sector_repricing_not_the_stock(self):
         bench = [0.002 * i + _wave(i) if i < 300 else 0.6 - 0.003 * (i - 300) + _wave(i) for i in range(400)]
         asset = [1.3 * value for value in bench]

@@ -23,7 +23,8 @@ CONCEPTS = {
 INSTANTS = {
     "cash": ("CashAndCashEquivalentsAtCarryingValue",),
     "short_investments": ("ShortTermInvestments", "AvailableForSaleSecuritiesDebtSecuritiesCurrent"),
-    "debt": ("LongTermDebt", "LongTermDebtNoncurrent"),
+    "debt": ("LongTermDebt",),
+    "debt_noncurrent": ("LongTermDebtNoncurrent",),
     "debt_current": ("LongTermDebtCurrent", "DebtCurrent"),
 }
 SHARES = ("EntityCommonStockSharesOutstanding",)
@@ -59,31 +60,34 @@ def _durations(rows: list[dict[str, Any]]) -> dict[tuple[str, str], float]:
     return {key: value for key, (_, value) in latest.items()}
 
 
+def _annual_values(durations: dict[tuple[str, str], float]) -> list[tuple[str, float]]:
+    return sorted({(end, value) for (start, end), value in durations.items() if 350 <= _days(start, end) <= 380})
+
+
 def ttm(facts: dict[str, Any], names: tuple[str, ...], as_of_date: str) -> dict[str, Any] | None:
     durations = _durations(_entries(facts, "us-gaap", names, as_of_date))
-    years = sorted((key for key in durations if 350 <= _days(*key) <= 380), key=lambda key: key[1])
-    if not years:
+    years = _annual_values(durations)
+    if not years or (len(years) > 1 and years[-2][0] == years[-1][0]):
         return None
-    fy = years[-1]
-    ytd = [key for key in durations if key[0] > fy[1] and key[1] > fy[1] and 80 <= _days(*key) <= 290]
+    end, value = years[-1]
+    ytd = [key for key in durations if key[0] > end and key[1] > end and 80 <= _days(*key) <= 290]
     if not ytd:
-        return {"value": durations[fy], "period_end": fy[1], "basis": "fiscal_year"}
+        return {"value": value, "period_end": end, "basis": "fiscal_year"}
     current = max(ytd, key=lambda key: (key[1], _days(*key)))
     span = _days(*current)
     prior = [
         key for key in durations
-        if abs(_days(*key) - span) <= 7 and abs(_days(key[1], current[1]) - 365) <= 10 and key[1] <= fy[1]
+        if abs(_days(*key) - span) <= 7 and abs(_days(key[1], current[1]) - 365) <= 10 and key[1] <= end
     ]
     if not prior:
-        return {"value": durations[fy], "period_end": fy[1], "basis": "fiscal_year"}
-    value = durations[fy] + durations[current] - durations[max(prior, key=lambda key: key[1])]
+        return {"value": value, "period_end": end, "basis": "fiscal_year"}
+    value = value + durations[current] - durations[max(prior, key=lambda key: key[1])]
     return {"value": value, "period_end": current[1], "basis": "ttm"}
 
 
 def annual(facts: dict[str, Any], names: tuple[str, ...], as_of_date: str) -> list[dict[str, Any]]:
     durations = _durations(_entries(facts, "us-gaap", names, as_of_date))
-    rows = [(key[1], value) for key, value in durations.items() if 350 <= _days(*key) <= 380]
-    return [{"fiscal_year_end": end, "value": value} for end, value in sorted(rows)]
+    return [{"fiscal_year_end": end, "value": value} for end, value in _annual_values(durations)]
 
 
 def instant(facts: dict[str, Any], taxonomy: str, names: tuple[str, ...], as_of_date: str) -> dict[str, Any] | None:

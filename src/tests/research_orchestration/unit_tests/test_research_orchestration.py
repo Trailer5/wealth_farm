@@ -6,7 +6,7 @@ from contextlib import redirect_stdout
 from dataclasses import replace
 from types import SimpleNamespace
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from src.event_name_discovery import (
     EventDirection,
@@ -450,6 +450,35 @@ class ResearchOrchestrationTest(unittest.TestCase):
         self.assertIsNone(result.report)
         self.assertEqual(assembly.calls, [])
         self.assertIn("未生成基础研究包", result.user_markdown)
+
+    def test_pipeline_never_publishes_after_either_review_blocks(self):
+        task = _task("ordinary")
+        report = _report(task)
+        unsupported = SimpleNamespace(kind=ClaimKind.FACT, text="缺少证据的事实", evidence_refs=())
+        for candidate, code in (
+            (replace(report, conclusions=(unsupported,)), "fact_evidence_missing"),
+            (report, "internal_field_leak"),
+        ):
+            with self.subTest(code=code):
+                publisher = Mock()
+                publisher.prepare_existing_charts.return_value = ()
+                renderer = ResearchReportRenderer()
+                pipeline = ResearchOrchestrationPipeline(
+                    dispatcher=ResearchExecutionDispatcher({"ordinary": _FakeExecutionService()}),
+                    report_assembly=_FakeAssembly(candidate),
+                    renderer=renderer,
+                    publisher=publisher,
+                )
+                with patch.object(renderer, "render", return_value=task.task_id):
+                    result = pipeline.run(ResearchRunRequest(task))
+
+                self.assertIs(result.status, ResearchRunStatus.BLOCKED)
+                self.assertIn(code, {item.code for item in result.review.findings})
+                self.assertNotIn(task.task_id, result.user_markdown)
+                self.assertIsNone(result.report_path)
+                publisher.publish_markdown.assert_not_called()
+                if code == "fact_evidence_missing":
+                    publisher.prepare_existing_charts.assert_not_called()
 
     def test_review_finds_fact_without_evidence(self):
         task = _task("ordinary")

@@ -123,6 +123,9 @@ class MacroArchiveService:
             labels.append(label)
         if not dimensions:
             raise ValueError(f"No macro dimension available as of {as_of_date}")
+        missing_mean = "增长" in metrics and "pmi_manufacturing_3m_mean" not in metrics["增长"]
+        if missing_mean:
+            gaps.append("增长：制造业 PMI 近三个月数据不完整，无法判断均值")
         stale = _stale_series(series, as_of_date)
         gaps.extend(
             f"{name}：最新期 {latest}，距截止日超过 {_STALE_DAYS} 天，来源更新滞后"
@@ -138,7 +141,7 @@ class MacroArchiveService:
         core_stale = [name for name, _ in stale if name != "social_financing_flow"]
         confidence = (
             Confidence.HIGH
-            if len(dimensions) == len(builders) and not core_stale
+            if len(dimensions) == len(builders) and not core_stale and not missing_mean
             else Confidence.MEDIUM
             if len(dimensions) >= 3
             else Confidence.LOW
@@ -177,22 +180,31 @@ class MacroArchiveService:
 Built = tuple[AssessmentDimension, dict[str, Any], list[str], str] | str
 
 
+def _three_months_ago(points: Points) -> float | None:
+    latest = points[-1][0]
+    year, month = divmod(int(latest[:4]) * 12 + int(latest[5:7]) - 4, 12)
+    target = f"{year:04d}-{month + 1:02d}"
+    return next((value for day, value in reversed(points) if day[:7] == target), None)
+
+
 def _growth(series: dict[str, _Series], as_of: str) -> Built:
     pmi = series.get("pmi_manufacturing")
     stat = historical_percentile(pmi.points, end_date=as_of, years=_WINDOW_YEARS) if pmi else None
     if stat is None:
         return "增长：制造业 PMI 不可用"
-    recent = [value for _, value in pmi.points[-3:]]
-    average = sum(recent) / len(recent)
-    parts = [
-        f"制造业 PMI {stat.value:.1f}（{pmi.period(stat.window_end)}），近 3 个月均值 "
-        f"{average:.1f}，近 10 年分位 {_pct(stat.percentile)}"
-    ]
+    recent = pmi.points[-3:]
+    text = f"制造业 PMI {stat.value:.1f}（{pmi.period(stat.window_end)}）"
+    label = "制造业 PMI 近三个月数据不完整"
     metric: dict[str, Any] = {
         "latest_date": stat.window_end,
         "pmi_manufacturing": stat.to_dict(),
-        "pmi_manufacturing_3m_mean": round(average, 3),
     }
+    if len(recent) == 3 and _consecutive([day[:7] for day, _ in recent]):
+        average = sum(value for _, value in recent) / 3
+        metric["pmi_manufacturing_3m_mean"] = round(average, 3)
+        text += f"，近 3 个月均值 {average:.1f}"
+        label = "制造业景气" + ("扩张" if average >= 50 else "偏弱") + f"（PMI 近 3 个月均值 {average:.1f}）"
+    parts = [f"{text}，近 10 年分位 {_pct(stat.percentile)}"]
     refs = [f"macro_series:pmi_manufacturing:{pmi.period(stat.window_end)}"]
     non_manufacturing = series.get("pmi_non_manufacturing")
     if non_manufacturing and non_manufacturing.points:
@@ -207,8 +219,9 @@ def _growth(series: dict[str, _Series], as_of: str) -> Built:
         metric["gdp_yoy_ytd"] = {"period": gdp.period(day), "value": value}
         refs.append(f"macro_series:gdp_yoy_ytd:{gdp.period(day)}")
     signals = []
-    if len(pmi.points) >= 4:
-        signals.append(f"制造业 PMI 较 3 个月前 {stat.value - pmi.points[-4][1]:+.1f}")
+    previous = _three_months_ago(pmi.points)
+    if previous is not None:
+        signals.append(f"制造业 PMI 较 3 个月前 {stat.value - previous:+.1f}")
     return (
         AssessmentDimension(
             name="增长",
@@ -218,7 +231,7 @@ def _growth(series: dict[str, _Series], as_of: str) -> Built:
         ),
         metric,
         signals,
-        "制造业景气" + ("扩张" if average >= 50 else "偏弱") + f"（PMI 近 3 个月均值 {average:.1f}）",
+        label,
     )
 
 
@@ -234,8 +247,9 @@ def _inflation(series: dict[str, _Series], as_of: str) -> Built:
     refs = [f"macro_series:cpi_yoy:{cpi.period(stat.window_end)}"]
     metric: dict[str, Any] = {"latest_date": stat.window_end, "cpi_yoy": stat.to_dict()}
     signals = []
-    if len(cpi.points) >= 4:
-        signals.append(f"CPI 同比较 3 个月前 {stat.value - cpi.points[-4][1]:+.1f} 个百分点")
+    previous = _three_months_ago(cpi.points)
+    if previous is not None:
+        signals.append(f"CPI 同比较 3 个月前 {stat.value - previous:+.1f} 个百分点")
     ppi = series.get("ppi_yoy")
     if ppi and ppi.points:
         day, value = ppi.points[-1]
@@ -246,8 +260,8 @@ def _inflation(series: dict[str, _Series], as_of: str) -> Built:
             metric["ppi_yoy"] = ppi_stat.to_dict()
         parts.append(text)
         refs.append(f"macro_series:ppi_yoy:{ppi.period(day)}")
-        if len(ppi.points) >= 4:
-            earlier = ppi.points[-4][1]
+        earlier = _three_months_ago(ppi.points)
+        if earlier is not None:
             if (earlier < 0) != (value < 0):
                 signals.append(f"PPI 同比由 {earlier:+.1f}% 变为 {value:+.1f}%，近 3 个月转向")
             else:
@@ -283,8 +297,9 @@ def _money(series: dict[str, _Series], as_of: str) -> Built:
     refs = [f"macro_series:m1_yoy:{m1.period(day)}", f"macro_series:m2_yoy:{m2.period(day)}"]
     metric: dict[str, Any] = {"latest_date": day, "m1_minus_m2": stat.to_dict()}
     signals = []
-    if len(gap) >= 4:
-        signals.append(f"M1−M2 剪刀差较 3 个月前 {stat.value - gap[-4][1]:+.1f} 个百分点")
+    previous = _three_months_ago(gap)
+    if previous is not None:
+        signals.append(f"M1−M2 剪刀差较 3 个月前 {stat.value - previous:+.1f} 个百分点")
     shibor = series.get("shibor_3m")
     if shibor and shibor.points:
         shibor_day, value = shibor.points[-1]
@@ -321,6 +336,8 @@ def _credit(series: dict[str, _Series], as_of: str) -> Built:
     if stat is None:
         return "信用：新增人民币贷款历史不足 24 个月"
     day = stat.window_end
+    if day != loans.points[-1][0]:
+        return "信用：最新期新增人民币贷款缺少连续 24 个月可比数据"
     ttm = sum(value for _, value in loans.points[-12:])
     parts = [
         f"近 12 个月新增人民币贷款 {ttm:,.0f} 亿元（截至 {loans.period(day)}），较上一个 12 个月 "
@@ -340,7 +357,7 @@ def _credit(series: dict[str, _Series], as_of: str) -> Built:
         )
         metric["social_financing_flow"] = {"period": financing.period(financing_day), "value": value}
         refs.append(f"macro_series:social_financing_flow:{financing.period(financing_day)}")
-    previous = value_on_or_before(growth, days_before(day, 85))
+    previous = _three_months_ago(growth)
     signals = (
         [f"近 12 个月新增贷款同比增速较 3 个月前 {(stat.value - previous) * 100:+.1f} 个百分点"]
         if previous is not None

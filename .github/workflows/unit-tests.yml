@@ -20,7 +20,7 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          python -m pip install -r dependencies/requirement.txt
+          python -m pip install -r dependencies/requirement.txt "httpx>=0.27,<0.29"
 
       - name: Run unit tests
         run: python src/tests/run_all_unit_tests.py

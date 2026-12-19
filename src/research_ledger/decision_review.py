@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import math
 from collections import Counter, defaultdict
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from datetime import date, datetime, timedelta, timezone
 from typing import Any
 
@@ -51,6 +51,7 @@ def review_system_views(
     subject_id: str | None = None,
     explain: bool = False,
     observations: Callable[[str], Sequence[Observation]] | None = None,
+    batch_settlements: Callable[[tuple[str, ...]], Iterable[Settlement]] | None = None,
 ) -> dict[str, Any]:
     """Review only final checkpoints available by Shanghai day-end, without private text."""
 
@@ -78,6 +79,8 @@ def review_system_views(
     statuses: Counter[str] = Counter()
     rows = []
     upcoming: Counter[str] = Counter()
+    candidates = []
+    histories: dict[str, list[Settlement]] = {}
     for entry in known:
         if entry.payload.get("origin") != "system" or (subject_id is not None and entry.subject_id != subject_id):
             continue
@@ -92,10 +95,19 @@ def review_system_views(
             continue
         schedule = settlement_schedule(entry.artifact)
         checkpoint = schedule.checkpoints[-1] if schedule and not schedule.unsettleable_reason else None
-        visible = []
+        candidates.append((entry, source, backfilled, excluded, schedule, checkpoint))
         if checkpoint and (explain or checkpoint <= cutoff.isoformat()):
+            histories[entry.entry_id] = []
+
+    if batch_settlements is not None and histories:
+        for item in batch_settlements(tuple(histories)):
+            histories[item.entry_id].append(item)
+    for entry, source, backfilled, excluded, schedule, checkpoint in candidates:
+        visible = []
+        if entry.entry_id in histories:
+            history = histories[entry.entry_id] if batch_settlements is not None else settlements(entry.entry_id)
             visible = sorted(
-                (item for item in settlements(entry.entry_id) if item.checkpoint_date in schedule.checkpoints
+                (item for item in history if item.checkpoint_date in schedule.checkpoints
                  and item.checkpoint_date <= cutoff.isoformat() and instant(item.computed_at).date() <= cutoff),
                 key=lambda item: (item.checkpoint_date, instant(item.computed_at)),
             )

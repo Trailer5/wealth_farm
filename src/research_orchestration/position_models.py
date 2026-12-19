@@ -12,6 +12,7 @@ from typing import Any
 
 from src.portfolio_risk import PositionBudgetInput
 from src.research_contracts import PositionState, ResearchHorizon
+from ._decision_text import validate_texts as _texts
 
 
 ZERO = Decimal("0")
@@ -965,20 +966,6 @@ def _reject_unknown(
 def _text(value: str, name: str) -> None:
     if not isinstance(value, str) or not value.strip():
         raise ValueError(f"{name} must not be blank")
-
-
-def _texts(
-    values: tuple[str, ...],
-    name: str,
-    *,
-    required: bool = False,
-) -> None:
-    if required and not values:
-        raise ValueError(f"{name} must not be empty")
-    if any(not isinstance(item, str) or not item.strip() for item in values):
-        raise ValueError(f"{name} must contain non-blank strings")
-    if len(values) != len(set(values)):
-        raise ValueError(f"{name} values must be unique")
 
 
 def _non_negative_decimal(value: Decimal, name: str) -> None:

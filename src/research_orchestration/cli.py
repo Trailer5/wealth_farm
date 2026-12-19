@@ -1212,6 +1212,7 @@ def _main(
                     subject_id=args.subject_id,
                     explain=args.explain,
                     observations=event_history,
+                    batch_settlements=repository.iter_settlements,
                 )
             except sqlite3.Error as exc:
                 raise RuntimeError("Cannot read the existing research ledger; check database path and schema") from exc

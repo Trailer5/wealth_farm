@@ -14,6 +14,7 @@ from src.research_contracts import (
     ResearchTaskSpec,
 )
 
+from ._decision_text import validate_texts as _unique_texts
 from .entry_models import (
     TimingConditionState,
     TimingDimension,
@@ -1213,20 +1214,6 @@ def _optional_string(value: object) -> str | None:
 def _optional_text(value: str | None, name: str) -> None:
     if value is not None:
         _text(value, name)
-
-
-def _unique_texts(
-    values: tuple[str, ...],
-    name: str,
-) -> None:
-    if any(
-        not isinstance(item, str) or not item.strip()
-        for item in values
-    ):
-        raise ValueError(
-            f"{name} must contain non-blank strings"
-        )
-    _unique(values, name)
 
 
 def _unique(values, name: str) -> None:

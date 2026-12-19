@@ -10,9 +10,21 @@ from src.factor_engineering import (
     SQLiteFactorRepository,
 )
 from src.master_data import MasterDataService, SQLiteMasterDataRepository
+from src.factor_engineering.risk import RiskMetricCalculator
 
 
 class MarketFactorCalculatorTest(unittest.TestCase):
+    def test_invalid_prices_rejected_before_factor_and_risk_calculation(self):
+        for calculator in (MarketFactorCalculator(), RiskMetricCalculator()):
+            for close in ("NaN", "inf", -math.inf, 0, -1):
+                with self.subTest(calculator=type(calculator).__name__, close=close):
+                    with self.assertRaisesRegex(ValueError, "2026-01-06"):
+                        calculator.calculate(
+                            asset_id="stock:TEST", source_dataset="stock_daily_bars",
+                            records=[{"trade_date": "2026-01-05", "close": 10},
+                                     {"trade_date": "2026-01-06", "close": close}],
+                        )
+
     def setUp(self):
         self.calculator = MarketFactorCalculator()
 

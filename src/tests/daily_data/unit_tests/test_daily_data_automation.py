@@ -14,7 +14,7 @@ from src.daily_data import (
 )
 from src.daily_data.models import TrackedAsset
 from src.daily_data.runner import DailyDataUpdateRunner, main
-from src.daily_data.tracking import check_tracked, tracking_set
+from src.research_orchestration.tracking import check_tracked, tracking_set
 from src.data_access import (
     DATASET_EXCHANGE_FUND_DAILY_BARS,
     DataAccessResponse,

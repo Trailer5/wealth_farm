@@ -105,7 +105,7 @@ def _normalized_closes(
             continue
         date.fromisoformat(trade_date)
         close = float(close_value)
-        if close <= 0:
+        if not math.isfinite(close) or close <= 0:
             raise ValueError(f"close must be positive on {trade_date}")
         if trade_date in by_date:
             raise ValueError(f"duplicate trade_date: {trade_date}")

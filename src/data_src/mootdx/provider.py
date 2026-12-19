@@ -6,6 +6,7 @@ from datetime import date
 from typing import Any, Callable
 
 from src.data_src.common import (
+    parse_daily_bar_range,
     DataSourceError,
     DependencyNotInstalledError,
     normalize_a_share_code,
@@ -87,10 +88,7 @@ class MootdxDataSource:
         end_date: str,
     ) -> list[DailyBar]:
         code = normalize_a_share_code(symbol)
-        start = _parse_date(start_date)
-        end = _parse_date(end_date)
-        if start > end:
-            raise ValueError("start_date must not be after end_date")
+        start, end = parse_daily_bar_range(start_date, end_date)
         offset = _required_offset(start)
         if offset > 800:
             raise ValueError(
@@ -109,10 +107,11 @@ class MootdxDataSource:
             raise DataSourceError("mootdx daily bars failed") from exc
         finally:
             client.close()
+        first, last = start.isoformat(), end.isoformat()
         bars = []
         for record in records:
             trade_date = str(record.get("datetime", ""))[:10]
-            if trade_date < start.isoformat() or trade_date > end.isoformat():
+            if not first <= trade_date <= last:
                 continue
             bars.append(
                 DailyBar(
@@ -146,15 +145,6 @@ class MootdxDataSource:
             ) from exc
         default_throttle().acquire("mootdx")
         return Quotes.factory("std", timeout=self.timeout)
-
-
-def _parse_date(value: str) -> date:
-    text = value.strip()
-    if len(text) == 8 and text.isdigit():
-        return date.fromisoformat(
-            f"{text[:4]}-{text[4:6]}-{text[6:]}"
-        )
-    return date.fromisoformat(text)
 
 
 def _required_offset(start: date) -> int:

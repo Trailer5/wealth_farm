@@ -108,6 +108,17 @@ KNOWN_DEVIATIONS: dict[tuple[str, str], str] = {
 }
 
 
+def _is_cli_launcher(tree: ast.Module, path: Path) -> bool:
+    if path.as_posix() not in {"data_access/refresh.py", "daily_data/tracking.py", "daily_data/information.py"}:
+        return False
+    launcher = ast.parse(
+        'if __name__ == "__main__":\n'
+        f'    from src.research_orchestration.{path.stem} import main\n'
+        '    main()'
+    )
+    return ast.dump(tree) == ast.dump(launcher)
+
+
 def scan_module_imports(src_root: Path) -> dict[str, set[str]]:
     graph: dict[str, set[str]] = defaultdict(set)
     for module_dir in _module_dirs(src_root):
@@ -116,10 +127,11 @@ def scan_module_imports(src_root: Path) -> dict[str, set[str]]:
                 path.read_text(encoding="utf-8"),
                 filename=str(path),
             )
+            owner = "cli" if _is_cli_launcher(tree, path.relative_to(src_root)) else module_dir.name
             for node in ast.walk(tree):
                 for target in _imported_src_modules(node):
-                    if target != module_dir.name:
-                        graph[module_dir.name].add(target)
+                    if target != owner:
+                        graph[owner].add(target)
     return graph
 
 
@@ -193,6 +205,12 @@ def _reaches(
 
 
 class LayerDependencyTest(unittest.TestCase):
+    def test_cli_launcher_cannot_import_business_logic_at_module_scope(self):
+        path = Path("data_access/refresh.py")
+        source = (SRC_ROOT / path).read_text(encoding="utf-8")
+        self.assertTrue(_is_cli_launcher(ast.parse(source), path))
+        self.assertFalse(_is_cli_launcher(ast.parse("import src.sector_data\n" + source), path))
+
     def test_every_source_module_has_a_layer(self):
         modules = {path.name for path in _module_dirs(SRC_ROOT)}
 
@@ -202,7 +220,7 @@ class LayerDependencyTest(unittest.TestCase):
     def test_imports_follow_layer_direction(self):
         violations = find_violations(
             scan_module_imports(SRC_ROOT),
-            MODULE_LAYERS,
+            {**MODULE_LAYERS, "cli": 7},
             ALLOWED_LOWER_LAYERS,
         )
 
@@ -211,7 +229,7 @@ class LayerDependencyTest(unittest.TestCase):
     def test_known_deviations_are_still_present(self):
         violations = find_violations(
             scan_module_imports(SRC_ROOT),
-            MODULE_LAYERS,
+            {**MODULE_LAYERS, "cli": 7},
             ALLOWED_LOWER_LAYERS,
         )
 

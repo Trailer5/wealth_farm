@@ -3,10 +3,9 @@
 from __future__ import annotations
 
 import re
-from datetime import date
 from typing import Any
 
-from src.data_src.common import normalize_a_share_code, to_optional_float
+from src.data_src.common import normalize_a_share_code, parse_daily_bar_range, to_optional_float
 from src.data_src.exchange_fund import identify_exchange_fund, to_exchange_symbol
 from src.data_src.http_client import UrlLibHttpClient
 from src.data_src.models import DailyBar
@@ -75,10 +74,7 @@ class TencentExchangeFundDataSource:
         exchange: str | None = None,
     ) -> list[DailyBar]:
         code = normalize_a_share_code(symbol)
-        start = _parse_date(start_date)
-        end = _parse_date(end_date)
-        if start > end:
-            raise ValueError("start_date must not be after end_date")
+        start, end = parse_daily_bar_range(start_date, end_date)
         count = max(20, int((end - start).days * 5 / 7) + 15)
         if count > 640:
             raise ValueError(
@@ -89,14 +85,10 @@ class TencentExchangeFundDataSource:
             if exchange is not None
             else to_exchange_symbol(code)
         )
+        first, last = start.isoformat(), end.isoformat()
         payload = self.http.get_json(
             self.KLINE_URL,
-            params={
-                "param": (
-                    f"{exchange_symbol},day,{start.isoformat()},"
-                    f"{end.isoformat()},{count},"
-                )
-            },
+            params={"param": f"{exchange_symbol},day,{first},{last},{count},"},
         )
         item = (payload.get("data") or {}).get(exchange_symbol) or {}
         rows = item.get("day") or item.get("qfqday") or []
@@ -105,7 +97,7 @@ class TencentExchangeFundDataSource:
             if not isinstance(row, list) or len(row) < 6:
                 continue
             trade_date = str(row[0])
-            if trade_date < start.isoformat() or trade_date > end.isoformat():
+            if not first <= trade_date <= last:
                 continue
             bars.append(
                 DailyBar(
@@ -201,10 +193,3 @@ def _field(fields: list[str], index: int) -> str | None:
 
 def _scale(value: float | None, factor: float) -> float | None:
     return value * factor if value is not None else None
-
-
-def _parse_date(value: str) -> date:
-    text = value.strip()
-    if len(text) == 8 and text.isdigit():
-        text = f"{text[:4]}-{text[4:6]}-{text[6:]}"
-    return date.fromisoformat(text)

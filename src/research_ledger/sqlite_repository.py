@@ -301,21 +301,43 @@ class SQLiteResearchLedgerRepository:
             )
         return settlement, True
 
-    def list_settlements(self, entry_id: str) -> tuple[Settlement, ...]:
+    def settled_checkpoints(self, statuses: tuple[str, ...]) -> set[tuple[str, str]]:
+        """Return entry/date pairs with any matching historical result."""
+        placeholders = ",".join("?" for _ in statuses)
         with self._connect() as conn:
-            rows = conn.execute(
-                """
-                SELECT payload_json
-                FROM research_ledger_settlements
-                WHERE entry_id = ?
-                ORDER BY checkpoint_date, computed_at, settlement_id
-                """,
-                [entry_id],
-            ).fetchall()
-        return tuple(
-            Settlement.from_dict(json.loads(row["payload_json"]))
-            for row in rows
-        )
+            return {
+                (row["entry_id"], row["checkpoint_date"])
+                for row in conn.execute(
+                    f"""
+                    SELECT entry_id, checkpoint_date
+                    FROM research_ledger_settlements
+                    WHERE status IN ({placeholders})
+                    """,
+                    statuses,
+                )
+            }
+
+    def list_settlements(self, entry_id: str) -> tuple[Settlement, ...]:
+        return tuple(self.iter_settlements((entry_id,)))
+
+    def iter_settlements(self, entry_ids: tuple[str, ...]) -> Iterator[Settlement]:
+        """Read selected entries in batches below SQLite's legacy 999-parameter limit."""
+        if not entry_ids:
+            return
+        with self._connect() as conn:
+            for start in range(0, len(entry_ids), 999):
+                batch = entry_ids[start:start + 999]
+                placeholders = ",".join("?" for _ in batch)
+                for row in conn.execute(
+                    f"""
+                    SELECT payload_json
+                    FROM research_ledger_settlements
+                    WHERE entry_id IN ({placeholders})
+                    ORDER BY entry_id, checkpoint_date, computed_at, settlement_id
+                    """,
+                    batch,
+                ):
+                    yield Settlement.from_dict(json.loads(row["payload_json"]))
 
     def get_settlement(self, settlement_id: str) -> Settlement | None:
         with self._connect() as conn:

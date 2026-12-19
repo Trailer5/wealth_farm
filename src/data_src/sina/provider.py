@@ -6,7 +6,7 @@ import re
 from datetime import date
 from typing import Any
 
-from src.data_src.common import normalize_a_share_code, to_optional_float
+from src.data_src.common import normalize_a_share_code, parse_daily_bar_range, to_optional_float
 from src.data_src.exchange_fund import identify_exchange_fund, to_exchange_symbol
 from src.data_src.http_client import UrlLibHttpClient
 from src.data_src.models import DailyBar
@@ -74,10 +74,7 @@ class SinaExchangeFundDataSource:
         exchange: str | None = None,
     ) -> list[DailyBar]:
         code = normalize_a_share_code(symbol)
-        start = _parse_date(start_date)
-        end = _parse_date(end_date)
-        if start > end:
-            raise ValueError("start_date must not be after end_date")
+        start, end = parse_daily_bar_range(start_date, end_date)
         # datalen counts back from the latest bar, so it must reach the start.
         days_back = max((date.today() - start).days, (end - start).days)
         count = max(20, int(days_back * 5 / 7) + 15)
@@ -99,10 +96,11 @@ class SinaExchangeFundDataSource:
         )
         if not isinstance(rows, list):
             return []
+        first, last = start.isoformat(), end.isoformat()
         bars = []
         for row in rows:
             trade_date = str(row.get("day", ""))[:10]
-            if trade_date < start.isoformat() or trade_date > end.isoformat():
+            if not first <= trade_date <= last:
                 continue
             bars.append(
                 DailyBar(
@@ -149,10 +147,3 @@ class SinaExchangeFundDataSource:
 
 def _field(fields: list[str], index: int) -> str | None:
     return fields[index] if index < len(fields) else None
-
-
-def _parse_date(value: str) -> date:
-    text = value.strip()
-    if len(text) == 8 and text.isdigit():
-        text = f"{text[:4]}-{text[4:6]}-{text[6:]}"
-    return date.fromisoformat(text)

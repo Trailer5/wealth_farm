@@ -83,61 +83,32 @@ class ResearchOrchestrationPipeline:
             report,
             expected_task=request.task,
         )
-        if (
+        blocked = (
             review.status is ReviewStatus.BLOCKED
             or report.overall_status is AcceptanceStatus.BLOCKED
-        ):
-            return self._finalize(
-                request,
-                ResearchRunResult(
-                    task=request.task,
-                    execution=execution,
-                    report=report,
-                    review=review,
-                    user_markdown=self.renderer.render_review_blocked(
-                        review,
-                        report,
-                    ),
-                    status=ResearchRunStatus.BLOCKED,
-                ),
-            )
-
-        filename = None
-        charts = ()
-        if self.publisher is not None:
-            filename = request.report_filename or _report_filename(
-                report.asset_name,
-                request.task.as_of_date,
-            )
-            charts = self.publisher.prepare_existing_charts(
-                report_filename=filename,
-                artifacts=execution.chart_artifacts,
-            )
-        markdown = self.renderer.render(report, charts=charts)
-        review = self.reviewer.review_markdown(
-            report,
-            markdown,
-            prior=review,
-            charts=charts,
         )
-        if review.status is ReviewStatus.BLOCKED:
-            return self._finalize(
-                request,
-                ResearchRunResult(
-                    task=request.task,
-                    execution=execution,
-                    report=report,
-                    review=review,
-                    user_markdown=self.renderer.render_review_blocked(
-                        review,
-                        report,
-                    ),
-                    status=ResearchRunStatus.BLOCKED,
-                ),
+        filename = None
+        if not blocked:
+            charts = ()
+            if self.publisher is not None:
+                filename = request.report_filename or _report_filename(
+                    report.asset_name,
+                    request.task.as_of_date,
+                )
+                charts = self.publisher.prepare_existing_charts(
+                    report_filename=filename,
+                    artifacts=execution.chart_artifacts,
+                )
+            markdown = self.renderer.render(report, charts=charts)
+            review = self.reviewer.review_markdown(
+                report, markdown, prior=review, charts=charts,
             )
+            blocked = review.status is ReviewStatus.BLOCKED
 
         report_path = None
-        if self.publisher is not None:
+        if blocked:
+            markdown = self.renderer.render_review_blocked(review, report)
+        elif self.publisher is not None:
             assert filename is not None
             report_path = self.publisher.publish_markdown(
                 filename=filename,
@@ -152,7 +123,7 @@ class ResearchOrchestrationPipeline:
                 report=report,
                 review=review,
                 user_markdown=markdown,
-                status=_run_status(
+                status=ResearchRunStatus.BLOCKED if blocked else _run_status(
                     execution.status,
                     report.overall_status,
                 ),

@@ -639,7 +639,8 @@ class ResearchWorkflowCoordinator:
             request.decision_lanes
             or _default_decision_lanes(result.task.question_type)
         )
-        blocking_gaps = _blocking_gaps(result)
+        result_gaps = _result_gaps(result)
+        blocking_gaps = _blocking_gaps(result, result_gaps)
         handoff = None
         handoff_id = None
         if result.status is not ResearchRunStatus.BLOCKED:
@@ -649,6 +650,7 @@ class ResearchWorkflowCoordinator:
                 workflow_run_id=workflow_run_id,
                 decision_lanes=decision_lanes,
                 result=result,
+                all_gaps=result_gaps,
                 created_at=now,
             )
         workflow_run = ResearchWorkflowRun(
@@ -1063,6 +1065,7 @@ class ResearchWorkflowCoordinator:
         workflow_run_id: str,
         decision_lanes: tuple[DecisionLane, ...],
         result: ResearchRunResult,
+        all_gaps: tuple[ResearchHandoffGap, ...],
         created_at: str,
     ) -> BaselineResearchHandoff:
         asset = self.master_data.get_asset(result.task.asset_id)
@@ -1099,7 +1102,6 @@ class ResearchWorkflowCoordinator:
                 )
             )
         )
-        all_gaps = _result_gaps(result)
         report = result.report
         return BaselineResearchHandoff(
             handoff_id=handoff_id,
@@ -1454,10 +1456,9 @@ def _result_gaps(
 
 def _blocking_gaps(
     result: ResearchRunResult,
+    result_gaps: tuple[ResearchHandoffGap, ...],
 ) -> tuple[ResearchHandoffGap, ...]:
-    gaps = [
-        gap for gap in _result_gaps(result) if gap.blocking
-    ]
+    gaps = [gap for gap in result_gaps if gap.blocking]
     gaps.extend(
         ResearchHandoffGap(
             source=HandoffGapSource.ACCEPTANCE,

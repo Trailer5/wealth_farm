@@ -80,7 +80,23 @@ class FakeTaskFactory:
         )
 
 
+def _llm_matcher():
+    return EventNameMatcher(ChinesePhoneticEncoder(
+        lambda text, initials: "llm" if initials and text == "溜溜梅" else ""
+    ))
+
+
 class EventNameEvidenceAndMatcherTest(unittest.TestCase):
+    def test_optional_pinyin_adapter(self):
+        from importlib.util import find_spec
+        from unittest.mock import patch
+
+        encoder = ChinesePhoneticEncoder()
+        if find_spec("pypinyin") is not None:
+            self.assertEqual(encoder.initials("溜溜梅"), "llm")
+        with patch.dict("sys.modules", {"pypinyin": None}):
+            self.assertIsNone(encoder.initials("溜溜梅"))
+
     def test_external_evidence_gate_is_ready(self):
         result = assess_evidence()
 
@@ -158,7 +174,7 @@ class EventNameEvidenceAndMatcherTest(unittest.TestCase):
             channel=AttentionMatchChannel.CROSS_LANGUAGE_ACRONYM,
         )
 
-        result = EventNameMatcher().match(
+        result = _llm_matcher().match(
             phrases=(phrase,),
             assets=(_asset("06658", "溜溜梅"),),
             event_date="2026-06-15",
@@ -916,6 +932,7 @@ class EventNameDiscoveryServiceTest(unittest.TestCase):
             available_at="2026-06-18T12:00:00+08:00",
         )
         result = EventNameDiscoveryService(
+            matcher=_llm_matcher(),
             task_factory=FakeTaskFactory()
         ).run(
             event=event,

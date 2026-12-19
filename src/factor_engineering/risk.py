@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from typing import Any
 
+from .calculator import _normalized_closes
 from .models import FactorValue
 
 
@@ -408,22 +409,3 @@ def _drawdown_series(
             recovery_days=recovery_days,
         ),
     )
-
-
-def _normalized_closes(
-    records: list[dict[str, Any]],
-) -> list[tuple[str, float]]:
-    by_date: dict[str, float] = {}
-    for record in records:
-        trade_date = str(record.get("trade_date", "")).strip()
-        close_value = record.get("close")
-        if not trade_date or close_value in (None, ""):
-            continue
-        date.fromisoformat(trade_date)
-        close = float(close_value)
-        if close <= 0:
-            raise ValueError(f"close must be positive on {trade_date}")
-        if trade_date in by_date:
-            raise ValueError(f"duplicate trade_date: {trade_date}")
-        by_date[trade_date] = close
-    return sorted(by_date.items())

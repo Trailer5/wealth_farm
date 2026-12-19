@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from bisect import bisect_left
 from dataclasses import dataclass
-from datetime import date
 from decimal import Decimal
 import random
 from typing import Literal
@@ -12,6 +11,10 @@ from typing import Literal
 from .market_timing_validation import (
     MarketTimingHorizonValidation,
     MarketTimingObservation,
+    _median,
+    _percentile,
+    _spearman_correlation,
+    _strict_iso_date,
 )
 
 
@@ -567,85 +570,6 @@ def _moving_block_bootstrap_ci(
         _percentile(correlations, Decimal("0.025")),
         _percentile(correlations, Decimal("0.975")),
     )
-
-
-def _spearman_correlation(
-    pairs: tuple[tuple[Decimal, Decimal], ...],
-) -> Decimal | None:
-    if len(pairs) <= 1:
-        return None
-    score_ranks = _average_ranks(tuple(pair[0] for pair in pairs))
-    return_ranks = _average_ranks(tuple(pair[1] for pair in pairs))
-    score_mean = sum(score_ranks, ZERO) / Decimal(len(score_ranks))
-    return_mean = sum(return_ranks, ZERO) / Decimal(len(return_ranks))
-    score_centered = tuple(value - score_mean for value in score_ranks)
-    return_centered = tuple(value - return_mean for value in return_ranks)
-    score_variance = sum((value * value for value in score_centered), ZERO)
-    return_variance = sum((value * value for value in return_centered), ZERO)
-    if score_variance == ZERO or return_variance == ZERO:
-        return None
-    covariance = sum(
-        (
-            score_value * return_value
-            for score_value, return_value in zip(
-                score_centered,
-                return_centered,
-            )
-        ),
-        ZERO,
-    )
-    return covariance / (score_variance * return_variance).sqrt()
-
-
-def _average_ranks(values: tuple[Decimal, ...]) -> tuple[Decimal, ...]:
-    indexed = sorted(enumerate(values), key=lambda item: (item[1], item[0]))
-    ranks = [ZERO] * len(values)
-    start = 0
-    while start < len(indexed):
-        end = start + 1
-        while end < len(indexed) and indexed[end][1] == indexed[start][1]:
-            end += 1
-        average_rank = (
-            Decimal(start + 1) + Decimal(end)
-        ) / Decimal("2")
-        for position in range(start, end):
-            ranks[indexed[position][0]] = average_rank
-        start = end
-    return tuple(ranks)
-
-
-def _percentile(
-    ordered_values: list[Decimal],
-    probability: Decimal,
-) -> Decimal:
-    position = Decimal(len(ordered_values) - 1) * probability
-    lower_index = int(position)
-    upper_index = min(lower_index + 1, len(ordered_values) - 1)
-    fraction = position - Decimal(lower_index)
-    return (
-        ordered_values[lower_index] * (ONE - fraction)
-        + ordered_values[upper_index] * fraction
-    )
-
-
-def _median(values: tuple[Decimal, ...]) -> Decimal:
-    ordered = sorted(values)
-    middle = len(ordered) // 2
-    if len(ordered) % 2:
-        return ordered[middle]
-    return (ordered[middle - 1] + ordered[middle]) / Decimal("2")
-
-
-def _strict_iso_date(value: str, name: str) -> date:
-    if not isinstance(value, str):
-        raise TypeError(f"{name} must be an ISO date string")
-    try:
-        parsed = date.fromisoformat(value)
-    except ValueError as exc:
-        raise ValueError(f"{name} must be a valid ISO date") from exc
-    if parsed.isoformat() != value:
-        raise ValueError(f"{name} must use YYYY-MM-DD format")
-    return parsed
 
 
 def _finite_decimal(value: Decimal, name: str) -> None:

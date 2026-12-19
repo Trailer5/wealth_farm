@@ -69,6 +69,21 @@ class _Macro:
 
 
 class MacroArchiveTest(unittest.TestCase):
+    def test_missing_month_preserves_only_exact_comparisons(self):
+        series = _series()
+        pmi = series["pmi_manufacturing"]
+        pmi.pop(-2)
+        series["new_rmb_loans"].pop(-2)
+        archive = MacroArchiveService(macro_data=_Macro(series)).build(AS_OF)
+        self.assertIn("制造业 PMI 较 3 个月前 +1.5", archive.assessment.change_signals)
+        self.assertNotIn("pmi_manufacturing_3m_mean", archive.metrics["增长"])
+        self.assertNotIn("信用", archive.metrics)
+        self.assertNotEqual(archive.assessment.confidence, Confidence.HIGH)
+        for name in ("pmi_manufacturing", "cpi_yoy", "ppi_yoy", "m1_yoy"):
+            series[name] = [row for row in series[name] if row[0] != "2026-06"]
+        archive = MacroArchiveService(macro_data=_Macro(series)).build(AS_OF)
+        self.assertFalse(any("3 个月" in signal for signal in archive.assessment.change_signals))
+
     def test_archive_builds_five_dimensions(self):
         archive = MacroArchiveService(macro_data=_Macro(_series())).build(AS_OF)
 

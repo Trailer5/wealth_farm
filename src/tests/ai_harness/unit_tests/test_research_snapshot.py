@@ -5,7 +5,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
-from src.ai_harness.manager.research_snapshot import _industry_inputs, _valuation_inputs, snapshot
+from src.research_orchestration.research_snapshot import _industry_inputs, _valuation_inputs, snapshot
 from src.data_access.sqlite_repository import SQLiteDataAccessRepository
 from src.data_src.models import DailyBar, MacroObservation
 from src.fundamental_analysis.dividends import DividendEvent, DividendHistoryService
@@ -52,7 +52,7 @@ class ResearchSnapshotTest(unittest.TestCase):
 
     def test_event_leads_are_dated_prioritized_and_scoped(self):
         from contextlib import closing
-        from src.daily_data.information import normalize
+        from src.research_orchestration.information import normalize
         from src.daily_data.information_repository import InformationRepository
         from src.data_src.models import DisclosureDocument, NewsItem, ResearchReport
 
