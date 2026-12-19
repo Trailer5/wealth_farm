@@ -98,6 +98,14 @@ class SectorDataService:
     def industry(self, code: str, *, allow_remote: bool = True) -> SwIndustry | None:
         return {item.code: item for item in self._catalog(allow_remote)}.get(code)
 
+    def level1_industry(self, symbol: str, *, allow_remote: bool = True) -> SwIndustry | None:
+        """Resolve a unique index membership even if the lower-level catalog is unavailable."""
+        catalog = {item.code: item for item in self._catalog(allow_remote) if item.level == 1}
+        self._ensure_lists(list(catalog), allow_remote)
+        matches = [catalog[item.industry_code] for item in self.repository.memberships(symbol)
+                   if item.industry_code in catalog]
+        return matches[0] if len(matches) == 1 else None
+
     def classify(self, symbol: str, *, allow_remote: bool = True) -> IndustryPath | None:
         """Current Shenwan path of one stock; None when it is not a member.
 
@@ -172,10 +180,10 @@ class SectorDataService:
         if path is None:
             return None
         industry = path.l3
-        peers = [m for m in self.members(path.l3.code) if m.symbol != path.symbol]
+        peers = [m for m in self.members(path.l3.code, allow_remote=allow_remote) if m.symbol != path.symbol]
         if len(peers) < min_peers:
             industry = path.l2
-            peers = [m for m in self.members(path.l2.code) if m.symbol != path.symbol]
+            peers = [m for m in self.members(path.l2.code, allow_remote=allow_remote) if m.symbol != path.symbol]
         return {
             "classification": CLASSIFICATION,
             "path": path.to_dict(),
@@ -323,7 +331,7 @@ class SectorDataService:
 
     def _catalog(self, allow_remote: bool) -> list[SwIndustry]:
         items = self.repository.list_industries()
-        if items and not self._stale("catalog", "all"):
+        if {item.level for item in items} == {1, 2, 3} and not self._stale("catalog", "all"):
             return items
         if not allow_remote:
             if items:
@@ -333,12 +341,16 @@ class SectorDataService:
             records = [
                 record for level in (1, 2, 3) for record in self.fetcher.catalog(level)
             ]
+            industries = _link_parents(records)
+            if not industries or not any(item.level == 1 for item in industries):
+                raise SectorDataUnavailable("Empty Shenwan level-one catalog")
+            if items and not {item.level for item in items}.issubset({item.level for item in industries}):
+                raise SectorDataUnavailable("Incomplete Shenwan industry hierarchy")
         except Exception as exc:  # noqa: BLE001 - fall back to a stale cache
             self._log("catalog", "all", 0, f"{type(exc).__name__}: {exc}")
             if items:
                 return items
             raise SectorDataUnavailable(f"Shenwan catalog fetch failed: {exc}") from exc
-        industries = _link_parents(records)
         self.repository.replace_industries(industries)
         self._log("catalog", "all", len(industries), None)
         return industries

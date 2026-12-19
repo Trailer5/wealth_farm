@@ -17,8 +17,10 @@ class SQLiteCrossSectionRepository:
     def __init__(
         self,
         db_path: str | Path = "data/database/wealth_farm.sqlite3",
+        *, read_only: bool = False,
     ) -> None:
         self.db_path = Path(db_path)
+        self.read_only = read_only
 
     def initialize(self) -> None:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -135,6 +137,10 @@ class SQLiteCrossSectionRepository:
 
     def list_valuations(self, symbol: str, start_date: str, end_date: str) -> list[dict[str, Any]]:
         with self._connect() as conn:
+            if self.read_only and not conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='cs_stock_valuations'"
+            ).fetchone():
+                return []
             rows = conn.execute(
                 """
                 SELECT payload_json FROM cs_stock_valuations
@@ -174,6 +180,10 @@ class SQLiteCrossSectionRepository:
 
     def list_reference(self, kind: str, key: str) -> list[dict[str, Any]]:
         with self._connect() as conn:
+            if self.read_only and not conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='cs_reference_rows'"
+            ).fetchone():
+                return []
             rows = conn.execute(
                 "SELECT payload_json FROM cs_reference_rows WHERE kind = ? AND key = ? ORDER BY symbol",
                 [kind, key],
@@ -200,7 +210,10 @@ class SQLiteCrossSectionRepository:
 
     @contextmanager
     def _connect(self) -> Iterator[sqlite3.Connection]:
-        conn = sqlite3.connect(self.db_path)
+        if self.read_only:
+            conn = sqlite3.connect(self.db_path.resolve(strict=True).as_uri() + "?mode=ro", uri=True)
+        else:
+            conn = sqlite3.connect(self.db_path)
         conn.row_factory = sqlite3.Row
         try:
             with conn:

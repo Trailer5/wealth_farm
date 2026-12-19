@@ -297,10 +297,14 @@ class SingleAssetRecipeRunner:
         planner: ResearchRequestPlanner,
         pipeline: ResearchOrchestrationPipeline,
         decision_briefs: DecisionBriefStoreProtocol | None = None,
+        execution_options: ResearchExecutionOptions | None = None,
+        inline_baseline: bool = False,
     ) -> None:
         self.planner = planner
         self.pipeline = pipeline
         self.decision_briefs = decision_briefs
+        self.execution_options = execution_options
+        self.inline_baseline = inline_baseline
 
     def run_baseline(
         self,
@@ -379,7 +383,7 @@ class SingleAssetRecipeRunner:
             result = self.pipeline.run(
                 ResearchRunRequest(
                     task=planning.task,
-                    execution_options=ResearchExecutionOptions(),
+                    execution_options=self.execution_options or ResearchExecutionOptions(),
                     decision_brief_id=(
                         brief.brief_id if brief is not None else None
                     ),
@@ -404,6 +408,13 @@ class SingleAssetRecipeRunner:
                     f"基础研究未能启动：{exc}",
                 ),
             )
+        if self.inline_baseline:
+            markdown = result.user_markdown
+            if result.status is not ResearchRunStatus.BLOCKED and result.report is not None:
+                markdown = self.pipeline.renderer.render(result.report, charts=())
+            artifacts = {"baseline_markdown": markdown, "baseline_status": result.status.value}
+        else:
+            artifacts = _run_artifacts(result)
         if result.status is ResearchRunStatus.BLOCKED:
             return (
                 planned,
@@ -411,10 +422,9 @@ class SingleAssetRecipeRunner:
                     "baseline",
                     StepOutcomeStatus.BLOCKED,
                     "基础研究被阻断，没有生成 handoff。",
-                    artifacts=_run_artifacts(result),
+                    artifacts=artifacts,
                 ),
             )
-        artifacts = _run_artifacts(result)
         if brief is not None:
             artifacts["decision_brief_id"] = brief.brief_id
         return (
@@ -424,7 +434,7 @@ class SingleAssetRecipeRunner:
                 StepOutcomeStatus.COMPLETED,
                 f"基础研究完成（{result.status.value}）。",
                 artifacts=artifacts,
-                next_actions=(
+                next_actions=("核对证据缺口与反方假设；临时基础包不是最终投资结论。",) if self.inline_baseline else (
                     "用 container.exploration 启动探索会话，先查反方证据",
                     "探索 ready 后装配适配、时点、仓位并发布最终报告（发布即入账）",
                 ),

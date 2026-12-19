@@ -214,6 +214,17 @@ class SQLiteDataAccessRepository:
             ).fetchall()
         return [str(row["calendar_date"]) for row in rows]
 
+    def list_sqlite_coverage(self, asset_id: str, dataset: str, end_date: str) -> list[DataCoverage]:
+        """Return original coverage records overlapping a snapshot ending on end_date."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                """SELECT asset_id, dataset, backend, range_start, range_end, source, checked_at
+                   FROM data_access_coverage
+                   WHERE asset_id = ? AND dataset = ? AND backend = 'sqlite' AND range_start <= ?""",
+                (asset_id, dataset, end_date),
+            ).fetchall()
+        return [_coverage_from_row(row) for row in rows]
+
     def find_fresh_coverage(
         self,
         *,
@@ -344,9 +355,7 @@ class SQLiteDataAccessRepository:
         raise ValueError(f"Unsupported SQLite dataset: {dataset}")
 
     def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.store.db_path)
-        conn.row_factory = sqlite3.Row
-        return conn
+        return self.store._connect()
 
 
 def _coverage_from_row(row: sqlite3.Row) -> DataCoverage:

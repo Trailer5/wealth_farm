@@ -53,6 +53,16 @@ MANAGEMENT_SUBJECTS = ("董事", "监事", "高级管理人员", "高管", "基�
 MANAGEMENT_ACTIONS = ("辞职", "聘任", "变更", "任免", "离任")
 
 
+def title_topics(title: str) -> list[str]:
+    """Identify topics without asserting that an event occurred."""
+    topics = [event_type for event_type, keywords in KEYWORDS_BY_EVENT.items()
+              if any(keyword in title for keyword in keywords)]
+    if (any(keyword in title for keyword in MANAGEMENT_SUBJECTS)
+            and any(keyword in title for keyword in MANAGEMENT_ACTIONS)):
+        topics.append(EVENT_MANAGEMENT_CHANGE)
+    return topics
+
+
 class DisclosureEventExtractor:
     """Extract zero or more events from one disclosure title."""
 
@@ -65,17 +75,7 @@ class DisclosureEventExtractor:
     ) -> list[ResearchEvent]:
         """Return deterministic events with source evidence."""
 
-        event_types = [
-            event_type
-            for event_type, keywords in KEYWORDS_BY_EVENT.items()
-            if any(keyword in document.title for keyword in keywords)
-        ]
-        if (
-            any(keyword in document.title for keyword in MANAGEMENT_SUBJECTS)
-            and any(keyword in document.title for keyword in MANAGEMENT_ACTIONS)
-        ):
-            event_types.append(EVENT_MANAGEMENT_CHANGE)
-        event_types = list(dict.fromkeys(event_types))
+        event_types = title_topics(document.title)
         if not event_types and include_other:
             event_types = [EVENT_OTHER]
 

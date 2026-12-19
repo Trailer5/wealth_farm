@@ -54,7 +54,11 @@ class EastmoneyResearchReportDataSource:
                 "fields": "",
             },
         )
-        rows = payload.get("data") or []
+        rows = payload.get("data")
+        if rows is None and payload.get("hits") == 0:
+            return []
+        if not isinstance(rows, list):
+            raise DataSourceError("Eastmoney returned no valid research report list")
         return [self._report_from_row(row) for row in rows]
 
     def _report_from_row(self, row: dict[str, Any]) -> ResearchReport:

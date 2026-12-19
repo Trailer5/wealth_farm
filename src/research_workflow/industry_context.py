@@ -52,10 +52,16 @@ def collect_industry_context(
         if found is None:
             raise ValueError("not a current Shenwan industry member")
         index_asset, name = found
+        end = min(windows.bar_end, config.industry_benchmark_end or windows.bar_end)
+        if end < windows.bar_end:
+            gaps.append(ResearchExecutionGap(
+                "benchmark_analysis", "industry_benchmark_truncated",
+                f"申万行业指数日线覆盖不连续，行业比较仅截至{end}，未覆盖至{windows.bar_end}。", False,
+            ))
         industry_benchmark = benchmark_service.compare(
             asset_id=task.asset_id,
             start_date=windows.bar_start,
-            end_date=windows.bar_end,
+            end_date=end,
             as_of_date=task.as_of_date,
             benchmark_asset_id=index_asset.asset_id,
             allow_remote=config.allow_remote,

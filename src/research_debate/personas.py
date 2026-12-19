@@ -320,8 +320,26 @@ def persona_brief(item: Persona, record: dict[str, Any]) -> str:
             f"- {position['position_id']} [{position['party']}，{position.get('layer', LAYER_WORLD)}，"
             f"{POSITION_LABELS[position['status']]}] {position['statement']}｜机制：{position['mechanism']}{subject}"
         )
+        if position.get("supersedes"):
+            lines.append(f"    修订自 {position['supersedes']}")
+        if position.get("evidence_refs"):
+            lines.append("    依据：" + "、".join(position["evidence_refs"]))
+        for index, condition in enumerate(position.get("falsifiers", ()), 1):
+            lines.append(f"    证伪条件 {index}：{condition}")
         for rebuttal in rebuttals.get(position["position_id"], ()):
             lines.append(f"    驳斥 {rebuttal['rebuttal_id']} [{rebuttal['party']}]：{rebuttal['argument']}")
+            if rebuttal.get("evidence_refs"):
+                lines.append("    驳斥依据：" + "、".join(rebuttal["evidence_refs"]))
+            if rebuttal.get("response"):
+                lines.append(f"    答复 [{rebuttal['status']}]：{rebuttal['response']}")
+    for check in record.get("reasoning_checks", ()):
+        if check["kind"] == "stronger_constraint":
+            added = "、".join(check["added_refs"]) or "无"
+            target = check.get("rebuttal_id", check["position_id"])
+            source = "驳斥相对原观点" if check["field"] == "response" else "修订相对前版"
+            lines.append(f"待核对 {target} 的 {check['field']}（{source}新增引用：{added}）：{check['question']}")
+        else:
+            lines.append(f"待核对 {check['rebuttal_id']} 与 {check['position_id']}：{check['question']}")
     if not record["positions"]:
         lines.append("- （还没有观点）")
     open_ids = [position["position_id"] for position in record["positions"] if position["status"] == POSITION_OPEN]
@@ -332,6 +350,8 @@ def persona_brief(item: Persona, record: dict[str, Any]) -> str:
         f"python -m src.research_orchestration.cli <命令> --help 看用法）：{_READ_ONLY[item.layer]}。不要运行任何入账或写入命令"
         "（record-view、define-observable、record-observation、debate、market-archive、macro-archive、sector-archive、discover 等）。",
         f"2. {_TASK[item.layer]}",
+        "区分有约束力的禁令、成本和偏好。给出一种绕开软约束的可行解释。修订新增的前提要单独检验，"
+        "多位参与方复述同一来源不算独立验证。写清哪种结果会推翻哪条推论，不能把相反结果都算支持。",
         f"3. 对仍待驳斥的观点（{', '.join(open_ids) or '无'}）给出最强反驳，优先你所在层级和能力圈内的观点；反驳要基于事实、"
         "数据、推断或领域知识，驳不倒就写进 cannot_rebut 并说明为什么，不和稀泥。",
         "4. 能力圈外的部分写进 outside_circle；这一视角没有可靠观点时，在 no_view 写原因，而不是硬给观点。",

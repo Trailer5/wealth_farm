@@ -32,10 +32,15 @@ class SQLiteResearchLedgerRepository:
     def __init__(
         self,
         db_path: str | Path = "data/database/wealth_farm.sqlite3",
+        *,
+        read_only: bool = False,
     ) -> None:
         self.db_path = Path(db_path)
+        self.read_only = read_only
 
     def initialize(self) -> None:
+        if self.read_only:
+            return
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         triggers = "\n".join(
             f"""
@@ -387,7 +392,8 @@ class SQLiteResearchLedgerRepository:
 
     @contextmanager
     def _connect(self) -> Iterator[sqlite3.Connection]:
-        conn = sqlite3.connect(self.db_path)
+        target = self.db_path.resolve(strict=True).as_uri() + "?mode=ro" if self.read_only else self.db_path
+        conn = sqlite3.connect(target, uri=self.read_only)
         try:
             conn.row_factory = sqlite3.Row
             conn.execute("PRAGMA foreign_keys = ON")

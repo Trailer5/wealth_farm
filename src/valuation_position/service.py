@@ -92,10 +92,13 @@ class ValuationPositionService:
     ) -> tuple[Asset, str] | None:
         """The Shenwan index of a stock's industry at the given level."""
 
-        path = self.sector_data.classify(symbol, allow_remote=allow_remote)
-        if path is None:
+        if level == "l1":
+            node = self.sector_data.level1_industry(symbol, allow_remote=allow_remote)
+        else:
+            path = self.sector_data.classify(symbol, allow_remote=allow_remote)
+            node = getattr(path, level) if path else None
+        if node is None:
             return None
-        node = getattr(path, level)
         return self.sector_data.index_asset(node.code, allow_remote=allow_remote), f"申万{node.name}"
 
     def _peer_position(
@@ -108,8 +111,20 @@ class ValuationPositionService:
     ) -> dict[str, Any] | None:
         peers = self.sector_data.peers(code, allow_remote=allow_remote)
         if peers is None:
+            rows = self.cross_section.repository.list_reference("sw_classification", f"{code}:{as_of_date}")
+            target = next((row for row in rows if row["symbol"] == code), None)
+            if not target:
+                return None
+            classification = target["industry_code"]
+            symbols = [row["symbol"] for row in rows if row["symbol"] != code and row["industry_code"] == classification]
+            industry = {"name": f"三级分类 {classification}", "code": classification, "level": 3}
+            path = {"l3": industry["name"]}
+        else:
+            symbols = [str(item["symbol"]) for item in peers["peers"]]
+            industry = peers["peer_industry"]
+            path = {level: peers["path"][level]["name"] for level in ("l1", "l2", "l3")}
+        if not symbols:
             return None
-        symbols = [str(item["symbol"]) for item in peers["peers"]]
         start = (date.fromisoformat(as_of_date) - timedelta(days=_PEER_LOOKBACK_DAYS)).isoformat()
         history = self.cross_section.valuation_history(
             symbols,
@@ -145,8 +160,8 @@ class ValuationPositionService:
                 )
             metrics[metric] = entry
         return {
-            "industry": peers["peer_industry"],
-            "path": {level: peers["path"][level]["name"] for level in ("l1", "l2", "l3")},
+            "industry": industry,
+            "path": path,
             "peer_symbols": len(symbols),
             "with_valuation": len(latest),
             "metrics": metrics,

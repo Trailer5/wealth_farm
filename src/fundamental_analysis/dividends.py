@@ -64,10 +64,14 @@ class DividendHistoryService:
         *,
         fetcher: Callable[[str, float], list[dict[str, Any]]] | None = None,
         today: Callable[[], date] = date.today,
+        read_only: bool = False,
     ) -> None:
         self.db_path = Path(db_path)
         self.fetcher = fetcher or _fetch_in_process
         self.today = today
+        self.read_only = read_only
+        if read_only:
+            return
         with self._connect() as conn:
             conn.execute(
                 """
@@ -80,6 +84,29 @@ class DividendHistoryService:
                 """
             )
 
+    def cached_snapshot(self, symbol: str) -> tuple[str, tuple[DividendEvent, ...]] | None:
+        """Return the latest cached distribution history and its original acquisition date."""
+        with self._connect() as conn:
+            if self.read_only and not conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='stock_dividend_snapshots'"
+            ).fetchone():
+                return None
+            row = conn.execute(
+                "SELECT fetched_on, payload_json FROM stock_dividend_snapshots WHERE symbol = ? ORDER BY fetched_on DESC LIMIT 1",
+                [symbol],
+            ).fetchone()
+        if row is None:
+            return None
+        return row[0], tuple(DividendEvent(item["announce_date"], item["ex_date"], Decimal(item["cash_per_share"]))
+                             for item in json.loads(row[1]))
+
+    def save_snapshot(self, symbol: str, fetched_on: str, events: tuple[DividendEvent, ...]) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO stock_dividend_snapshots VALUES (?, ?, ?)",
+                [symbol, fetched_on, json.dumps([event.to_dict() for event in events], ensure_ascii=False)],
+            )
+
     def events(
         self,
         symbol: str,
@@ -87,29 +114,25 @@ class DividendHistoryService:
         allow_remote: bool = True,
         timeout_seconds: float = 30.0,
     ) -> tuple[tuple[DividendEvent, ...] | None, str | None]:
-        with self._connect() as conn:
-            row = conn.execute(
-                "SELECT fetched_on, payload_json FROM stock_dividend_snapshots WHERE symbol = ? ORDER BY fetched_on DESC LIMIT 1",
-                [symbol],
-            ).fetchone()
-        cached = None if row is None else (row[0], json.loads(row[1]))
+        cached = self.cached_snapshot(symbol)
         fresh = cached is not None and (self.today() - date.fromisoformat(cached[0])).days <= DIVIDEND_MAX_AGE_DAYS
         error = None
-        if not fresh and allow_remote:
+        if not fresh and allow_remote and not self.read_only:
             try:
                 records = self.fetcher(symbol, timeout_seconds)
-                cached = (self.today().isoformat(), records)
-                with self._connect() as conn:
-                    conn.execute(
-                        "INSERT OR REPLACE INTO stock_dividend_snapshots VALUES (?, ?, ?)",
-                        [symbol, cached[0], json.dumps(records, ensure_ascii=False)],
-                    )
+                events = tuple(DividendEvent(item["announce_date"], item["ex_date"], Decimal(item["cash_per_share"]))
+                               for item in records)
+                fetched_on = self.today().isoformat()
+                self.save_snapshot(symbol, fetched_on, events)
+                cached = (fetched_on, events)
             except Exception as exc:  # noqa: BLE001 - stale cache is still usable
                 error = f"{type(exc).__name__}: {exc}"
         if cached is None:
             return None, error
-        return tuple(DividendEvent(item["announce_date"], item["ex_date"], Decimal(item["cash_per_share"])) for item in cached[1]), error
+        return cached[1], error
 
     def _connect(self) -> sqlite3.Connection:
+        if self.read_only:
+            return sqlite3.connect(self.db_path.resolve(strict=True).as_uri() + "?mode=ro", uri=True)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         return sqlite3.connect(self.db_path)

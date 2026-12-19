@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import io
 import json
+import sqlite3
 import sys
 from contextlib import redirect_stderr, redirect_stdout
 from collections.abc import Sequence
@@ -13,7 +14,7 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Callable, TextIO
 
-from src.event_intel import SOURCES as INTEL_SOURCES, Observable, PoliticalTradeTracker
+from src.event_intel import SOURCES as INTEL_SOURCES, Observable, PoliticalTradeTracker, SQLiteEventIntelRepository
 from src.research_debate import PERSONAS
 from src.event_name_discovery import (
     AlternativeCatalystAssessment,
@@ -57,7 +58,8 @@ from src.portfolio_risk import (
 )
 from src.analog_history import ANALOG_METRICS
 from src.discovery_funnel import DEFAULT_BASE_PACKS, STRATEGIES, DiscoveryScope
-from src.research_ledger import LedgerEntryType
+from src.research_ledger import LedgerEntryType, SQLiteResearchLedgerRepository
+from src.research_ledger.decision_review import review_system_views
 from src.research_routing import (
     QuestionRouter,
     RecipeRunStatus,
@@ -244,6 +246,8 @@ def build_parser() -> argparse.ArgumentParser:
         help="Include this user's personal entries; objective entries are always shown.",
     )
     ledger.add_argument("--subject-id")
+    ledger.add_argument("--verify-on", metavar="YYYY-MM-DD", help="Review final system view outcomes known by this date.")
+    ledger.add_argument("--explain", action="store_true", help="With --verify-on, compare original views, evidence, observations and revisions.")
     ledger.add_argument(
         "--entry-type",
         choices=[item.value for item in LedgerEntryType],
@@ -1187,6 +1191,31 @@ def _main(
     try:
         if args.command == "report-archive":
             print(json.dumps(_report_archive(args), ensure_ascii=False), file=output)
+            return 0
+        if args.command == "ledger" and args.explain and args.verify_on is None:
+            raise ValueError("--explain requires --verify-on")
+        if args.command == "ledger" and args.verify_on is not None:
+            if args.user_id is not None or args.active_on is not None or args.entry_type not in (None, "view"):
+                raise ValueError("--verify-on only supports objective views; omit --user-id and --active-on")
+            repository = SQLiteResearchLedgerRepository(args.db_path, read_only=True)
+            intel = SQLiteEventIntelRepository(args.db_path, read_only=True)
+
+            def event_history(observable_id):
+                observable = intel.get_observable(observable_id)
+                return intel.list_observations(observable_id) if observable and observable.kind == "event" else []
+
+            try:
+                record = review_system_views(
+                    repository.list_entries(user_id=None, entry_type=LedgerEntryType.VIEW),
+                    repository.list_settlements,
+                    as_of_date=args.verify_on,
+                    subject_id=args.subject_id,
+                    explain=args.explain,
+                    observations=event_history,
+                )
+            except sqlite3.Error as exc:
+                raise RuntimeError("Cannot read the existing research ledger; check database path and schema") from exc
+            print(json.dumps(record, ensure_ascii=False), file=output)
             return 0
         container = container_factory(
             db_path=args.db_path,

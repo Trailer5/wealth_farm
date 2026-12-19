@@ -31,8 +31,9 @@ class SQLiteDataStore:
     SCHEMA_VERSION = 1
     SCHEMA_DESCRIPTION = "initial data source, disclosure, document, OCR, and research schema"
 
-    def __init__(self, db_path: str | Path = "data/database/wealth_farm.sqlite3") -> None:
+    def __init__(self, db_path: str | Path = "data/database/wealth_farm.sqlite3", *, read_only: bool = False) -> None:
         self.db_path = Path(db_path)
+        self.read_only = read_only
 
     def initialize(self) -> None:
         """Create required tables if they do not exist."""
@@ -1564,7 +1565,8 @@ class SQLiteDataStore:
         return [dict(row) for row in rows]
 
     def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.db_path)
+        target = self.db_path.resolve(strict=True).as_uri() + "?mode=ro" if self.read_only else self.db_path
+        conn = sqlite3.connect(target, uri=self.read_only)
         conn.row_factory = sqlite3.Row
         return conn
 

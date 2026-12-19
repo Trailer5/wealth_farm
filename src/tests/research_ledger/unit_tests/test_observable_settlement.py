@@ -1,10 +1,12 @@
 import tempfile
 import unittest
+from dataclasses import replace
 from datetime import datetime, timezone
 from decimal import Decimal
 from pathlib import Path
 
 from src.event_intel import EventIntelService, Observable, SQLiteEventIntelRepository
+from src.research_ledger.decision_review import review_system_views
 from src.research_contracts import (
     ClaimComparison,
     Confidence,
@@ -82,6 +84,57 @@ class ObservableSettlementTest(unittest.TestCase):
         )
         self.settlement.settle_due(as_of_date)
         return entry, {item.checkpoint_date: item for item in self.ledger.list_settlements(entry.entry_id, user_id="user:a")}
+
+    def test_event_after_explicit_expiry_cannot_reverse_the_original_judgement(self):
+        expiry = "2027-01-10"
+        self._observe(expiry, "0")
+        self._observe("2027-01-11", "1")
+        entry, = self.ledger.record(
+            (replace(_view(ClaimComparison.BELOW), expires_on=expiry, origin=ViewOrigin.SYSTEM,
+                     user_id=None, falsifiers=("Rule published on or before 2027-01-10",)),),
+            scope=LedgerScope.OBJECTIVE, user_id=None, source_ref="test",
+        )
+        self.settlement.settle_due(FINAL)
+        result, = self.ledger.list_settlements(entry.entry_id, user_id=None)
+        self.assertEqual(result.checkpoint_date, expiry)
+        self.assertEqual(result.claim_result, ClaimResult.MET)
+        self.assertEqual(result.observed_date, expiry)
+
+    def test_review_detects_event_before_checkpoint_without_scoring_or_leaking_corrections(self):
+        entry, = self.ledger.record(
+            (replace(_view(ClaimComparison.BELOW), origin=ViewOrigin.SYSTEM,
+                     user_id=None, falsifiers=("Rule published",)),),
+            scope=LedgerScope.OBJECTIVE, user_id=None, source_ref="test",
+        )
+        entry = replace(entry, recorded_at="2026-11-15T01:00:00+00:00")
+        self._observe("2026-11-17", "1", published="2026-11-18")
+        self._observe("2026-11-19", "0")
+        history = [replace(item, recorded_at=item.available_at + "T01:00:00+00:00")
+                   for item in self.intel.repository.list_observations(OBS)]
+        history[1] = replace(history[1], recorded_at="2026-11-18T16:00:00+00:00")
+        history.append(replace(history[1], value=Decimal(0), recorded_at="2026-11-19T16:00:00+00:00"))
+
+        def review(day):
+            result = review_system_views([entry], lambda _: [], as_of_date=day, explain=True,
+                                         observations=lambda _: history)
+            self.assertEqual(result["overall"]["directional"], 0)
+            self.assertEqual(result["cases"][0]["verdict"], "not_due")
+            return result["cases"][0].get("event_signal")
+
+        self.assertIsNone(review("2026-11-17"))
+        self.assertIsNone(review("2026-11-18"))
+        signal = review("2026-11-19")
+        self.assertEqual(signal["result"], "missed")
+        self.assertEqual(signal["period_end"], "2026-11-17")
+        self.assertEqual(signal["evidence_refs"], list(history[1].evidence_refs))
+        self.assertIsNone(review("2026-11-20"))
+        entry, = self.ledger.record(
+            (replace(_view(ClaimComparison.ABOVE), origin=ViewOrigin.SYSTEM,
+                     user_id=None, falsifiers=("Rule not published",)),),
+            scope=LedgerScope.OBJECTIVE, user_id=None, source_ref="test:above",
+        )
+        entry = replace(entry, recorded_at="2026-11-15T01:00:00+00:00")
+        self.assertEqual(review("2026-11-19")["result"], "met")
 
     def test_event_that_happens_settles_at_the_next_checkpoint(self):
         self._observe("2027-01-10", "1")

@@ -14,21 +14,26 @@ from src.daily_data import (
 )
 from src.daily_data.models import TrackedAsset
 from src.daily_data.runner import DailyDataUpdateRunner, main
+from src.daily_data.tracking import check_tracked, tracking_set
 from src.data_access import (
     DATASET_EXCHANGE_FUND_DAILY_BARS,
     DataAccessResponse,
     DailyDataReader,
+    SQLiteDataAccessRepository,
 )
 from src.data_quality import (
     DataQualityService,
     SQLiteDataQualityRepository,
 )
+from src.data_store import SQLiteDataStore
 from src.master_data import (
     ASSET_TYPE_EXCHANGE_FUND,
     Asset,
     MasterDataService,
     SQLiteMasterDataRepository,
 )
+from src.research_state import ResearchStateService, SQLiteResearchStateRepository
+from src.user_space import SQLiteUserSpaceRepository, UserSpaceService
 
 
 class FakeDataAccess:
@@ -67,6 +72,59 @@ class DailyDataAutomationTest(unittest.TestCase):
 
     def tearDown(self):
         self.temp_dir.cleanup()
+
+    def test_tracking_projects_distinct_sources_without_personal_details(self):
+        database = Path(self.temp_dir.name) / "tracking.sqlite3"
+        users = UserSpaceService(SQLiteUserSpaceRepository(database))
+        master = MasterDataService(SQLiteMasterDataRepository(database))
+        master.register_asset(self.asset, source="fixture", raw_symbol=self.asset.standard_symbol)
+        state = ResearchStateService(SQLiteResearchStateRepository(database), users, master)
+        first = users.default_context()
+        second = users.context_for_user(users.create_user("private user").user_id)
+        key = self.asset.asset_id
+        for context in (first, second):
+            state.add_watchlist_item(context, asset_id=key, reason="private reason", tags=("private tag",))
+        state.upsert_holding(second, asset_id=key, quantity=25, average_cost=3, note="private note")
+        config = database.with_suffix(".json")
+        config.write_text(json.dumps({"public_list": [key, key], "pinned": [key]}), encoding="utf-8")
+        result = check_tracked("2026-01-05", "2026-01-06", database=database, config=config)
+        self.assertEqual(result["assets"], [{
+            "asset_id": key, "asset_type": self.asset.asset_type, "standard_symbol": "518880",
+            "display_name": "黄金ETF", "market": "cn_a", "exchange": "sh", "enabled": True,
+            "sources": ["holding", "pinned", "public_list", "user_watchlist"],
+        }])
+        self.assertNotIn("private", json.dumps(result))
+        self.assertEqual(result["skipped"], {key: "unsupported"})
+        self.assertFalse(result["checks"])
+        state.add_watchlist_item(first, asset_id=key, status="inactive")
+        state.upsert_holding(second, asset_id=key, quantity=0)
+        config.write_text(json.dumps({"public_list": [], "pinned": []}), encoding="utf-8")
+        self.assertEqual(tracking_set(database, config)["assets"][0]["sources"], ["user_watchlist"])
+        state.remove_watchlist_item(second, asset_id=key)
+        self.assertIn("empty", tracking_set(database, config)["gaps"])
+        self.assertFalse(self.root.exists())
+
+    def test_tracking_checks_only_active_stocks_and_reports_unknown_ids(self):
+        database = Path(self.temp_dir.name) / "tracking.sqlite3"
+        master = MasterDataService(SQLiteMasterDataRepository(database))
+        SQLiteResearchStateRepository(database).initialize()
+        SQLiteDataAccessRepository(SQLiteDataStore(database)).initialize()
+        stock = Asset("stock:one", "stock", "600519", "A", "cn_a", "sh")
+        inactive = replace(stock, asset_id="stock:two", standard_symbol="600520", status="inactive")
+        index = Asset("index:one", "index", "000300", "B", "cn_a", "sh")
+        for asset in (stock, inactive, index):
+            master.register_asset(asset, source="fixture", raw_symbol=asset.standard_symbol)
+        config = database.with_suffix(".json")
+        config.write_text(json.dumps({"public_list": [stock.asset_id, "unknown"], "pinned": [inactive.asset_id]}),
+                          encoding="utf-8")
+        result = check_tracked("2026-01-05", "2026-01-06", database=database, config=config)
+        self.assertEqual(result["gaps"]["unresolved_asset_ids"], ["unknown"])
+        self.assertEqual(result["skipped"], {inactive.asset_id: "inactive"})
+        self.assertEqual([item["symbol"] for item in result["checks"]], [stock.standard_symbol])
+        self.assertIn("calendar", result["checks"][0]["gaps"])
+        config.write_text('{"public_list": [], "pinned": [{"user_id": "private"}]}', encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "asset IDs"):
+            tracking_set(database, config)
 
     def test_writer_splits_months_upserts_and_reader_round_trips(self):
         writer = DailyDataWriter(self.root)

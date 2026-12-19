@@ -1353,7 +1353,7 @@ class DataAccessService:
             records = forward_adjusted_bars(records)
             metadata["price_basis"] = PRICE_BASIS_TOTAL_RETURN
             metadata["price_basis_note"] = (
-                "OHLC 按交易所前收盘价链接前复权，收盘比值等于含分红再投资的日总回报；"
+                "OHLC 按除权参考前收盘价链接前复权，参考价可能由复权因子推算，收盘比值等于含分红再投资的日总回报；"
                 "最后一条保持实际成交价，unadjusted_close 为未复权收盘价。"
             )
         return DataAccessResponse(

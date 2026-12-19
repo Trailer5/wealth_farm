@@ -198,13 +198,14 @@ def settlement_schedule(artifact: Artifact) -> SettlementSchedule | None:
             artifact.claim.metric_key != "total_return"
         ):
             reason = "价格结算只支持 total_return 判定"
+        checkpoints = settlement_checkpoints(artifact.horizon, artifact.as_of_date, artifact.expires_on)
+        if (rule is not None and rule.method is SettlementMethod.METRIC_OBSERVATION
+                and rule.observed_id.startswith(OBSERVABLE_METRIC_PREFIX) and artifact.claim is not None
+                and artifact.claim.metric_key in ("min_level", "max_level")):
+            checkpoints = tuple(day for day in checkpoints if day < artifact.expires_on) + (artifact.expires_on,)
         return SettlementSchedule(
             start=artifact.as_of_date,
-            checkpoints=settlement_checkpoints(
-                artifact.horizon,
-                artifact.as_of_date,
-                artifact.expires_on,
-            ),
+            checkpoints=checkpoints,
             rule=artifact.settlement_rule,
             unsettleable_reason=reason,
         )
@@ -413,7 +414,7 @@ def _settle_metric(
     agent_observed = metric_id.startswith(OBSERVABLE_METRIC_PREFIX)
     if agent_observed and claim is not None and key in ("min_level", "max_level"):
         final = schedule.checkpoints[-1] if schedule.checkpoints else checkpoint
-        if not _extreme_decided(key, claim, path):
+        if not any(extreme_result(claim, item.value) for item in path):
             if checkpoint < final:
                 return unsettled(
                     SettlementStatus.NOT_SETTLEABLE,
@@ -472,16 +473,7 @@ def _settle_metric(
         measured = (
             latest.value - reference.value if key == "change" else latest.value
         )
-    if claim is None:
-        result = ClaimResult.NOT_DIRECTIONAL
-    else:
-        threshold = claim.threshold or Decimal(0)
-        met = (
-            measured < threshold
-            if claim.comparison is ClaimComparison.BELOW
-            else measured > threshold
-        )
-        result = ClaimResult.MET if met else ClaimResult.MISSED
+    result = _metric_result(claim, measured) if claim is not None else ClaimResult.NOT_DIRECTIONAL
     return new_settlement(
         entry_id=entry_id,
         checkpoint_date=checkpoint,
@@ -502,20 +494,23 @@ def _settle_metric(
     )
 
 
-def _extreme_decided(key: str, claim, path: list[MetricPoint]) -> bool:
-    """An extreme claim is decided once a value crosses the threshold: later values cannot undo it."""
-
+def _metric_result(claim, value: Decimal) -> ClaimResult:
     threshold = claim.threshold or Decimal(0)
-    values = [item.value for item in path]
-    if key == "max_level":
-        return any(
-            value > threshold if claim.comparison is ClaimComparison.ABOVE else value >= threshold
-            for value in values
-        )
-    return any(
-        value < threshold if claim.comparison is ClaimComparison.BELOW else value <= threshold
-        for value in values
-    )
+    met = value < threshold if claim.comparison is ClaimComparison.BELOW else value > threshold
+    return ClaimResult.MET if met else ClaimResult.MISSED
+
+
+def extreme_result(claim, value: Decimal) -> ClaimResult | None:
+    """Return a verdict only when later values cannot reverse the extreme comparison."""
+
+    result = _metric_result(claim, value)
+    if claim.metric_key == "max_level":
+        decisive = ClaimResult.MET if claim.comparison is ClaimComparison.ABOVE else ClaimResult.MISSED
+    elif claim.metric_key == "min_level":
+        decisive = ClaimResult.MET if claim.comparison is ClaimComparison.BELOW else ClaimResult.MISSED
+    else:
+        return None
+    return result if result == decisive else None
 
 
 _ROLE_LABELS = {"observed": "标的", "benchmark": "基准", "alternative": "备选"}

@@ -32,6 +32,7 @@ from src.research_ledger import (
     SQLiteResearchLedgerRepository,
     SettlementStatus,
 )
+from src.research_ledger.decision_review import review_system_views
 
 
 AS_OF = "2026-01-02"
@@ -68,6 +69,62 @@ class LedgerSettlementTest(unittest.TestCase):
         entry = self._record(artifact)
         self.settlement.settle_due(CHECKPOINT, **kwargs)
         return self.ledger.list_settlements(entry.entry_id, user_id="user:a")
+
+    def test_system_review_uses_only_final_results_known_at_shanghai_cutoff(self):
+        repository = self.ledger.repository
+        self.ledger.clock = lambda: datetime(2026, 1, 2, tzinfo=timezone.utc)
+        view = _view(claim=ViewClaim("total_return", ClaimComparison.UNDERPERFORM))
+        entry, _ = self.ledger.record(
+            (view, replace(view, view_id="view:later", expires_on="2026-02-10")),
+            scope=LedgerScope.OBJECTIVE, user_id=None, source_ref="final-report:hidden",
+        )
+        self._record(replace(view, view_id="view:private"))
+        self.ledger.record((replace(view, view_id="view:demo"),), scope=LedgerScope.OBJECTIVE,
+                           user_id=None, source_ref="dev-seed:demo")
+        self.ledger.clock = lambda: datetime(2026, 1, 3, tzinfo=timezone.utc)
+        self.ledger.record((replace(view, view_id="view:late"),), scope=LedgerScope.OBJECTIVE,
+                           user_id=None, source_ref="request:late")
+        self.prices.set("index:b", _daily(Decimal("100"), Decimal("0")))
+        self.prices.set("stock:a", _daily(Decimal("10"), Decimal("-0.1")))
+        self.settlement.clock = lambda: datetime(2026, 2, 2, 15, 59, tzinfo=timezone.utc)
+        self.settlement.settle_due(CHECKPOINT)
+        self.prices.set("stock:a", _daily(Decimal("10"), Decimal("0.1")))
+        self.settlement.clock = lambda: datetime(2026, 2, 2, 16, tzinfo=timezone.utc)
+        self.settlement.settle_due(CHECKPOINT, recompute=True)
+        self.ledger.clock = lambda: datetime(2026, 2, 4, tzinfo=timezone.utc)
+        self.ledger.record_revision(replace(view, view_id="view:revision"), supersedes_entry_id=entry.entry_id,
+                                    user_id=None, source_ref="request:revision")
+        reader = SQLiteResearchLedgerRepository(repository.db_path, read_only=True)
+
+        def verify(day):
+            return review_system_views(reader.list_entries(user_id=None), reader.list_settlements, as_of_date=day)
+
+        self.assertEqual(verify(CHECKPOINT)["status_counts"]["missing_final"], 1)
+        first = verify("2026-02-02")
+        self.assertEqual(first["status_counts"], {"met": 1, "dev_seed": 1, "backfilled": 1, "not_due": 1})
+        self.assertEqual(first["overall"]["hit_rate"], 1)
+        self.assertEqual(first["upcoming"], {"2026-02-10": 1})
+        self.assertEqual(first["items"][0]["observed_date"], "2026-01-30")
+        self.assertLess(Decimal(first["items"][0]["excess_return"]), 0)
+        self.assertNotIn("hidden", str(first))
+        self.assertEqual(verify("2026-02-03")["overall"]["hit_rate"], 0)
+        self.assertEqual(verify("2026-02-04")["status_counts"]["superseded"], 1)
+        self.assertEqual(verify("2026-02-10")["status_counts"]["missing_final"], 1)
+        def explain(day):
+            return review_system_views(reader.list_entries(user_id=None), reader.list_settlements,
+                                       as_of_date=day, explain=True)
+
+        early = explain("2026-02-02")
+        self.assertEqual(early["overall"], first["overall"])
+        original = next(item for item in early["cases"] if item["entry_id"] == entry.entry_id)
+        self.assertEqual((original["verdict"], original["revisions"], original["prior_final_results"]), ("met", [], []))
+        later = explain("2026-02-04")
+        self.assertEqual(later["overall"]["directional"], 0)
+        original = next(item for item in later["cases"] if item["entry_id"] == entry.entry_id)
+        self.assertEqual(original["verdict"], "missed")
+        self.assertEqual(original["prior_final_results"][0]["result"], "met")
+        self.assertEqual(len(original["revisions"]), 1)
+        self.assertTrue(any(item["interim"] and item["verdict"] == "not_due" for item in later["cases"]))
 
     def test_buy_uses_first_price_after_publication_and_benchmark(self):
         self.prices.set("stock:a", _daily(Decimal("10"), Decimal("0.1")))

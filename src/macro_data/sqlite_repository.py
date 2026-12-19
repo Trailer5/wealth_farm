@@ -19,8 +19,10 @@ class SQLiteMacroDataRepository:
     def __init__(
         self,
         db_path: str | Path = "data/database/wealth_farm.sqlite3",
+        *, read_only: bool = False,
     ) -> None:
         self.db_path = Path(db_path)
+        self.read_only = read_only
 
     def initialize(self) -> None:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -108,6 +110,10 @@ class SQLiteMacroDataRepository:
         end_date: str,
     ) -> list[MacroObservation]:
         with self._connect() as conn:
+            if self.read_only and not conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='macro_observations'"
+            ).fetchone():
+                return []
             rows = conn.execute(
                 """
                 SELECT * FROM macro_observations
@@ -194,7 +200,10 @@ class SQLiteMacroDataRepository:
 
     @contextmanager
     def _connect(self) -> Iterator[sqlite3.Connection]:
-        connection = sqlite3.connect(self.db_path)
+        if self.read_only:
+            connection = sqlite3.connect(self.db_path.resolve(strict=True).as_uri() + "?mode=ro", uri=True)
+        else:
+            connection = sqlite3.connect(self.db_path)
         connection.row_factory = sqlite3.Row
         try:
             with connection:

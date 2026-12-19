@@ -604,6 +604,10 @@ _SETTLE = """\
 _LEDGER = """\
 读取账本条目及每个检查点的最新结算和判定计数（只读）。条目 source_ref 以 dev-seed: 开头的是开发样例，不是真实
 判断，不得当作用户观点或历史记录引用。
+ledger --verify-on 2026-12-18 [--subject-id 标的ID] 只读复盘截至上海当日已知的系统观点，
+只用末次检查点，不含个人观点、开发样例或事后补录。不能与 --user-id、--active-on 合用。
+加 --explain 对照原判断、证据引用、后续观测和修订；补录及被修订的旧版本仅供回查，不计入命中率。
+事件极值判断在正式结算前也会提示已触发的证据。先核对事件定义，再复查依赖该前提的结论。
 """
 
 _USER_CONTEXT = """\
@@ -879,6 +883,7 @@ asset 第二层（具体标的，视角：段永平、巴菲特、芒格、李�
              用户新的约束、持仓或已定规则而调整（如仓位口径变了）；同 subject 的决策被替换、新 subject 追加，
              旧决策与依据留在 amendments。判断本身变了要开新一轮辩论（parent_debate_id），不用 amend
   show / list [--status open|concluded] / scorecard [--debate-id]
+  show：用 reasoning_checks 对照修订、驳斥答复与证伪条件。核实新增约束的依据，勿将提示当作判决。
   personas [--layer world|asset]：可用角色；brief --persona <角色>：给子代理的提示词（只读取证，按 JSON 返回）；
   import --persona <角色> --json <子代理返回的 JSON>：按角色写入观点与驳斥；没有观点时 JSON 写 no_view（原因），
              也记为参与

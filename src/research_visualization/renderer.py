@@ -22,6 +22,8 @@ matplotlib.rcParams["font.sans-serif"] = [
     "Noto Sans CJK SC",
     "DejaVu Sans",
 ]
+if any(font.name == "Droid Sans Fallback" for font in matplotlib.font_manager.fontManager.ttflist):
+    matplotlib.rcParams["font.family"] = ["sans-serif", "Droid Sans Fallback"]
 matplotlib.rcParams["axes.unicode_minus"] = False
 
 

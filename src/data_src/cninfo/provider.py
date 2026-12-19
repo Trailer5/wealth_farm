@@ -109,7 +109,11 @@ class CninfoDataSource:
         except Exception as exc:  # pragma: no cover - network failure
             raise DataSourceError("CNINFO announcement query failed") from exc
 
-        announcements = response.get("announcements") or []
+        announcements = response.get("announcements")
+        if announcements is None and response.get("totalRecordNum") == 0:
+            return []
+        if not isinstance(announcements, list):
+            raise DataSourceError("CNINFO returned no valid announcements list")
         return [self._document_from_announcement(item, category=category) for item in announcements]
 
     def resolve_security(self, symbol: str | None) -> dict[str, Any]:

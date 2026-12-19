@@ -6,8 +6,15 @@ Design notes: docs/modules/5-研究产物/观点账本模块.md「决策复盘�
 from __future__ import annotations
 
 import math
-from collections import defaultdict
+from collections import Counter, defaultdict
+from collections.abc import Callable, Sequence
+from datetime import date, datetime, timedelta, timezone
 from typing import Any
+
+from src.event_intel import Observation
+
+from .models import LedgerEntry, Settlement, SettlementStatus
+from .settlement import OBSERVABLE_METRIC_PREFIX, extreme_result, settlement_schedule
 
 # Below this many settled judgements a group's hit rate is shown but not interpreted.
 MIN_SAMPLE = 5
@@ -34,6 +41,153 @@ ACTION_LABELS = {"buy": "买入", "add": "加仓", "reduce": "减仓", "exit": "
 
 def source_group(source_ref: str) -> str:
     return source_ref.split(":", 1)[0]
+
+
+def review_system_views(
+    entries: Sequence[LedgerEntry],
+    settlements: Callable[[str], Sequence[Settlement]],
+    *,
+    as_of_date: str,
+    subject_id: str | None = None,
+    explain: bool = False,
+    observations: Callable[[str], Sequence[Observation]] | None = None,
+) -> dict[str, Any]:
+    """Review only final checkpoints available by Shanghai day-end, without private text."""
+
+    shanghai = timezone(timedelta(hours=8))
+    cutoff = date.fromisoformat(as_of_date)
+    if cutoff > datetime.now(shanghai).date():
+        raise ValueError("verification date cannot be in the future")
+
+    def instant(value: str) -> datetime:
+        parsed = datetime.fromisoformat(value)
+        if parsed.tzinfo is None:
+            raise ValueError("ledger timestamps must include a time zone")
+        return parsed.astimezone(shanghai)
+
+    known = [
+        entry for entry in entries
+        if entry.entry_type.value == "view" and entry.user_id is None
+        and entry.as_of_date <= cutoff.isoformat() and instant(entry.recorded_at).date() <= cutoff
+    ]
+    revisions = defaultdict(list)
+    for entry in known:
+        if entry.supersedes_entry_id:
+            revisions[entry.supersedes_entry_id].append(entry)
+    cases = []
+    statuses: Counter[str] = Counter()
+    rows = []
+    upcoming: Counter[str] = Counter()
+    for entry in known:
+        if entry.payload.get("origin") != "system" or (subject_id is not None and entry.subject_id != subject_id):
+            continue
+        source = source_group(entry.source_ref)
+        if source == "dev-seed":
+            statuses["dev_seed"] += 1
+            continue
+        backfilled = instant(entry.recorded_at).date().isoformat() > entry.as_of_date
+        excluded = "superseded" if revisions.get(entry.entry_id) else "backfilled" if backfilled else None
+        if excluded and not explain:
+            statuses[excluded] += 1
+            continue
+        schedule = settlement_schedule(entry.artifact)
+        checkpoint = schedule.checkpoints[-1] if schedule and not schedule.unsettleable_reason else None
+        visible = []
+        if checkpoint and (explain or checkpoint <= cutoff.isoformat()):
+            visible = sorted(
+                (item for item in settlements(entry.entry_id) if item.checkpoint_date in schedule.checkpoints
+                 and item.checkpoint_date <= cutoff.isoformat() and instant(item.computed_at).date() <= cutoff),
+                key=lambda item: (item.checkpoint_date, instant(item.computed_at)),
+            )
+        final = visible[-1] if visible and visible[-1].checkpoint_date == checkpoint else None
+        if not checkpoint:
+            result = "not_settleable"
+        elif checkpoint > cutoff.isoformat():
+            result = "not_due"
+            if not excluded:
+                upcoming[checkpoint] += 1
+        elif not final:
+            result = "missing_final"
+        else:
+            result = final.claim_result.value if final.status == SettlementStatus.SETTLED else final.status.value
+        if explain:
+            case = _explain_view(entry, visible, revisions[entry.entry_id], checkpoint, backfilled, result)
+            if observations and not excluded and checkpoint and (not final or final.status != SettlementStatus.SETTLED):
+                signal = _event_signal(entry, observations, cutoff, checkpoint, instant)
+                if signal:
+                    case["event_signal"] = signal
+            cases.append(case)
+        statuses[excluded or result] += 1
+        if excluded or not final or final.status != SettlementStatus.SETTLED:
+            continue
+        rows.append({
+            "entry_id": entry.entry_id, "settlement_id": final.settlement_id,
+            "as_of_date": entry.as_of_date, "checkpoint_date": final.checkpoint_date,
+            "result": result, "interim": False, "horizon": entry.payload.get("horizon"),
+            "source": source if source in SOURCE_LABELS else "other",
+            "reference_date": final.reference_date, "reference_value": str(final.reference_value),
+            "observed_date": final.observed_date, "observed_value": str(final.observed_value),
+            "excess_return": str(final.excess_return) if final.excess_return is not None else None,
+        })
+    return {
+        "as_of_date": cutoff.isoformat(), "status_counts": dict(statuses), "overall": _stats(rows),
+        "upcoming": dict(sorted(upcoming.items())),
+        "by_horizon": _grouped(rows, lambda row: row["horizon"]),
+        "by_source": _grouped(rows, lambda row: row["source"]), "items": rows,
+        **({"cases": cases} if explain else {}),
+    }
+
+
+def _event_signal(entry, observations, cutoff, checkpoint, instant):
+    view = entry.artifact
+    observed_id = view.settlement_rule.observed_id or ""
+    if not observed_id.startswith(OBSERVABLE_METRIC_PREFIX):
+        return None
+    if not view.claim or view.claim.metric_key not in ("min_level", "max_level"):
+        return None
+    end = min(cutoff.isoformat(), checkpoint)
+    latest = {}
+    for item in observations(observed_id):
+        if item.period_end > end or item.available_at > end or instant(item.recorded_at).date() > cutoff:
+            continue
+        prior = latest.get(item.period_end)
+        if not prior or instant(item.recorded_at) >= instant(prior.recorded_at):
+            latest[item.period_end] = item
+    if not any(item.available_at <= entry.as_of_date for item in latest.values()):
+        return None
+    for day, item in sorted(latest.items()):
+        if day <= entry.as_of_date:
+            continue
+        result = extreme_result(view.claim, item.value)
+        if result:
+            return {"observable_id": observed_id, "result": result.value, "period_end": day,
+                    "available_at": item.available_at, "recorded_at": item.recorded_at,
+                    "value": str(item.value), "evidence_refs": list(item.evidence_refs)}
+    return None
+
+
+def _explain_view(entry, visible, revisions, checkpoint, backfilled, verdict):
+    latest = visible[-1] if visible else None
+    fields = ("proposition", "claim", "settlement_rule", "expires_on", "probability", "confidence",
+              "support_refs", "counter_refs", "falsifiers", "base_rate_ref")
+    return {
+        "entry_id": entry.entry_id, "as_of_date": entry.as_of_date, "recorded_at": entry.recorded_at,
+        "backfilled": backfilled,
+        "original": {key: entry.payload.get(key) for key in fields},
+        "revisions": [{
+            "entry_id": revision.entry_id, "recorded_at": revision.recorded_at,
+            "changes": {key: revision.payload.get(key) for key in fields
+                        if revision.payload.get(key) != entry.payload.get(key)},
+        } for revision in revisions],
+        "final_checkpoint": checkpoint, "verdict": verdict,
+        "latest_observation": latest.to_dict() if latest else None,
+        "interim": bool(latest and latest.checkpoint_date != checkpoint),
+        "prior_final_results": [
+            {"settlement_id": item.settlement_id, "computed_at": item.computed_at,
+             "status": item.status.value, "result": item.claim_result.value}
+            for item in visible[:-1] if item.checkpoint_date == checkpoint
+        ],
+    }
 
 
 def timing_contribution(action_type: str, settlement: dict[str, Any]) -> float | None:

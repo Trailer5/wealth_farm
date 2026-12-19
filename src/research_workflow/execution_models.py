@@ -44,6 +44,7 @@ class ResearchPhaseStatus(str, Enum):
 class ResearchExecutionOptions:
     chart_output_root: str = "temp/research"
     allow_remote: bool = True
+    industry_benchmark_end: str | None = field(default=None, kw_only=True)
     bar_remote_sources: tuple[str, ...] = (
         "mootdx",
         "tencent",

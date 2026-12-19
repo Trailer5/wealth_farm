@@ -913,6 +913,7 @@ class AkShareDataSource:
                     "index_name": str(
                         record.get("指数名称") or ""
                     ),
+                    "close": to_optional_float(record.get("收盘指数")),
                     "return_percent": to_optional_float(
                         record.get("涨跌幅")
                     ),
@@ -1277,7 +1278,9 @@ class AkShareDataSource:
         Same record shape as BaoStock's query_trade_dates; the fallback calendar when BaoStock is down.
         """
 
-        api_name = "tool_trade_date_hist_sina"
+        api_name = "calendar_trade_date_hist_sina"
+        if not hasattr(self._load_akshare(), api_name):
+            api_name = "tool_trade_date_hist_sina"
         trading = {
             to_date_string(record.get("trade_date"))
             for record in dataframe_to_records(self._call_dataframe(api_name))
@@ -1781,6 +1784,14 @@ class AkShareDataSource:
 
     def _call_dataframe(self, api_name: str, **kwargs: Any) -> Any:
         ak = self._load_akshare()
+        if not hasattr(ak, api_name):
+            api_name = {
+                "stock_zh_a_daily": "stock_zh_a_hist_sina",
+                "bond_zh_us_rate": "bond_zh_us_yield_em",
+                "sw_index_first_info": "index_first_info_sw",
+                "sw_index_second_info": "index_second_info_sw",
+                "sw_index_third_info": "index_third_info_sw",
+            }.get(api_name, api_name)
         api = getattr(ak, api_name, None)
         if api is None:
             raise DataSourceError(f"AkShare API is not available: {api_name}")

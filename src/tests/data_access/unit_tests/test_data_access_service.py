@@ -17,6 +17,7 @@ from src.data_access import (
     SQLiteDataAccessRepository,
     TradingCalendarService,
 )
+from src.data_access.refresh import refresh, refresh_batch
 from src.data_src.models import DailyBar
 from src.data_store import SQLiteDataStore
 from src.master_data import (
@@ -170,6 +171,102 @@ class DataAccessServiceTest(unittest.TestCase):
 
     def tearDown(self):
         self.temp_dir.cleanup()
+
+    def test_incremental_refresh_repairs_only_missing_days_without_redating_history(self):
+        from datetime import datetime, timedelta, timezone
+
+        for kind, code in (("stock", "600519"), ("index", "000300")):
+            self.master_data.register_asset(
+                Asset(f"asset:{kind}", kind, code, kind, "cn_a", "sh"), source="fixture", raw_symbol=code,
+            )
+        start, middle, end = days = ["2024-12-16", "2024-12-17", "2024-12-18"]
+        checked = datetime.now(timezone.utc) - timedelta(hours=1)
+        calls = []
+
+        def bars(symbol, first, last, **kwargs):
+            calls.append((symbol, first, last))
+            return [DailyBar(symbol, day, 10, 11, 9, 10, 20, 200, "tencent:kline")
+                    for day in days if first <= day <= last]
+
+        self.store.upsert_stock_daily_bars(bars("600519", start, end)[::2])
+        self.repository.mark_coverage(asset_id="asset:stock", dataset=DATASET_STOCK_DAILY_BARS,
+                                      start_date=start, end_date=end, source="tencent", checked_at=checked)
+        calls.clear()
+        fetch = SimpleNamespace(fetch_a_share_daily_bars=bars, fetch_index_daily_bars=bars,
+                                fetch_trade_calendar=self.fetch_service.fetch_trade_calendar)
+        refresh("600519", start, end, store=self.store, fetch=fetch, write=True, incremental=True)
+        self.assertEqual(calls, [("600519", middle, middle), ("000300", start, end)])
+        calls.clear()
+        refresh("600519", start, end, store=self.store, fetch=fetch, write=True, incremental=True)
+        self.assertFalse(calls)
+        full = self.repository.find_fresh_coverage(asset_id="asset:stock", dataset=DATASET_STOCK_DAILY_BARS,
+                                                   start_date=start, end_date=end, max_age_seconds=None)
+        self.assertEqual(full.checked_at, checked.isoformat())
+        self.repository.mark_coverage(asset_id="asset:stock", dataset=DATASET_STOCK_DAILY_BARS,
+                                      start_date=start, end_date=end, source="tencent",
+                                      checked_at=checked - timedelta(days=2))
+        refresh("600519", start, end, store=self.store, fetch=fetch, incremental=True)
+        self.assertEqual(calls, [("600519", start, start), ("600519", end, end)])
+
+    def test_offline_batch_needs_calendar_and_isolates_unknown_stocks(self):
+        for kind, code in (("stock", "600519"), ("index", "000300")):
+            self.master_data.register_asset(
+                Asset(f"asset:{kind}", kind, code, kind, "cn_a", "sh"), source="fixture", raw_symbol=code,
+            )
+        day = "2024-12-18"
+        store = SQLiteDataStore(self.store.db_path, read_only=True)
+        missing = refresh("600519", day, day, store=store, fetch=None, check_local=True)
+        self.assertIn("calendar", missing["gaps"])
+        self.repository.save_trading_calendar(market="cn_a", source="sina", start_date=day, end_date=day,
+                                             rows=[{"calendar_date": day, "is_trading_day": "1"}])
+        failed, valid = refresh_batch(["000001", "600519", "600519"], day, day, store=store, fetch=None,
+                                      check_local=True, research=True)
+        self.assertIn("refresh", failed["gaps"])
+        self.assertEqual(valid["gaps"][DATASET_STOCK_DAILY_BARS], [[day, day]])
+        self.assertIn("dividends", valid["gaps"])
+        self.assertFalse(valid["written"])
+
+    def test_manual_refresh_requires_trading_days_before_writing(self):
+        for kind, code in (("stock", "600519"), ("index", "000300")):
+            self.master_data.register_asset(
+                Asset(f"asset:{kind}", kind, code, kind, "cn_a", "sh"), source="fixture", raw_symbol=code,
+            )
+        start, middle, end = "2024-12-16", "2024-12-17", "2024-12-18"
+        dates = [start, end]
+
+        def bars(symbol, *args, **kwargs):
+            return [DailyBar(symbol, day, 10, 11, 9, 10, 20, 200, "tencent:kline") for day in dates]
+
+        fetch = SimpleNamespace(
+            fetch_a_share_daily_bars=bars, fetch_index_daily_bars=bars,
+            fetch_trade_calendar=lambda *args, **kwargs: [
+                {"calendar_date": day, "is_trading_day": "1"} for day in (start, middle, end)
+            ],
+        )
+        with self.assertRaisesRegex(ValueError, "calendar"):
+            refresh("600519", start, end, store=self.store, fetch=fetch, write=True)
+        dates.insert(1, middle)
+        fetch.fetch_a_share_daily_bars = lambda *args, **kwargs: [
+            DailyBar("600519", end, 10, 11, 9, 12, 20, 200, "tencent:kline")
+        ]
+        with self.assertRaisesRegex(ValueError, "inconsistent"):
+            refresh("600519", start, end, store=self.store, fetch=fetch, write=True)
+        fetch.fetch_a_share_daily_bars = bars
+        fetch.fetch_total_return_bars = bars
+        with self.assertRaisesRegex(ValueError, "reference close"):
+            refresh("600519", start, end, store=self.store, fetch=fetch, write=True, total_return=True)
+        self.assertFalse(refresh("600519", start, end, store=self.store, fetch=fetch)["written"])
+        self.assertFalse(self.store.get_stock_daily_bars("600519"))
+        self.assertFalse(self.store.get_index_daily_bars("000300"))
+        self.assertFalse(self.repository.list_sqlite_coverage("asset:stock", DATASET_STOCK_DAILY_BARS, end))
+        refresh("600519", start, end, store=self.store, fetch=fetch, write=True)
+        response = self.service.get(DataAccessRequest(
+            asset=AssetInput(asset_id="asset:stock"), dataset=DATASET_STOCK_DAILY_BARS,
+            start_date=start, end_date=end, allow_remote=False,
+        ))
+        self.assertTrue(response.complete)
+        self.assertEqual([row["trade_date"] for row in response.records], dates)
+        self.assertEqual(len(self.store.get_index_daily_bars("000300")), 3)
 
     def test_total_return_bars_are_forward_adjusted_by_exchange_preclose(self):
         request = DataAccessRequest(

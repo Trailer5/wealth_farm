@@ -4,8 +4,10 @@ from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
+from src.data_src.models import DailyBar
 from src.master_data import SW_INDEX_EXCHANGE, MasterDataService, SQLiteMasterDataRepository
 from src.sector_data import SectorDataService, SQLiteSectorDataRepository
+from src.sector_data.research import _benchmark_bars, _classified_members
 
 CATALOG = {
     1: [{"code": "801120", "name": "食品饮料", "level": 1, "parent_name": None, "constituent_count": 3}],
@@ -75,6 +77,48 @@ class SectorDataServiceTest(unittest.TestCase):
 
     def tearDown(self):
         self.temp_dir.cleanup()
+
+    def test_classification_respects_both_dates_and_index_membership(self):
+        rows = [
+            {"symbol": symbol, "industry_code": industry, "start_date": start, "update_time": updated}
+            for symbol, industry, start, updated in (
+                ("600519", "340501", "2021-07-30", "2022-05-09"),
+                ("000858", "340501", "2021-07-30", "2022-05-09"),
+                ("000858", "340601", "2026-10-20", "2026-10-27"),
+                ("600059", "340601", "2021-07-30", "2022-05-09"),
+                ("600059", "340501", "2026-10-27", "2026-10-24"),
+                ("000001", "340501", "2021-07-30", "2022-05-09"),
+            )
+        ]
+        members = {item["symbol"] for item in MEMBERS["801120"]}
+        group = _classified_members(rows, members, "600519", "2026-10-26")
+        self.assertEqual({item["symbol"] for item in group}, {"600519", "000858"})
+
+    def test_index_coverage_stops_before_unverified_close(self):
+        days = ["2026-10-12", "2026-10-13", "2026-10-14", "2026-10-15"]
+        bars = [DailyBar("801120", day, None, None, None, 100, None, None, "fixture")
+                for day in (days[0], days[-1])]
+        fetch = SimpleNamespace(fetch_index_daily_bars=lambda *args, **kwargs: bars)
+        index = SimpleNamespace(standard_symbol="801120", exchange=SW_INDEX_EXCHANGE)
+        self.fetcher.level_metrics = lambda category, missing: {
+            days[1]: [{"index_code": "801120", "trade_date": days[1], "close": 99, "source": "fixture"}],
+            days[2]: [{"index_code": "801010", "trade_date": days[2], "close": 101, "source": "fixture"}],
+        }
+        saved, last, missing = _benchmark_bars(fetch, self.service, index, days[0], days[-1], set(days))
+        self.assertEqual((last, missing), (days[1], [days[2]]))
+        self.assertEqual({bar.trade_date for bar in saved}, {days[0], days[1], days[3]})
+        bars.pop(0)
+        saved, last, missing = _benchmark_bars(fetch, self.service, index, days[0], days[-1], set(days))
+        self.assertIsNone(last)
+        self.assertEqual(missing, [days[0], days[2]])
+        self.assertEqual({bar.trade_date for bar in saved}, {days[1], days[3]})
+
+    def test_offline_peers_do_not_refresh_stale_members(self):
+        self.service.peers("600519")
+        self.fetcher.calls.clear()
+        self.service.clock = lambda: datetime(2026, 12, 18, tzinfo=timezone.utc)
+        self.assertEqual(self.service.peers("600519", allow_remote=False)["peer_industry"]["code"], "801125")
+        self.assertEqual(self.fetcher.calls, [])
 
     def test_classify_links_levels_and_caches_reference_data(self):
         path = self.service.classify("600519")

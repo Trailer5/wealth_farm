@@ -72,6 +72,8 @@ def parse_rss(
         root = ET.fromstring(text)
     except ET.ParseError as exc:
         raise DataSourceError(f"Unexpected Google News payload: {exc}") from exc
+    if root.tag != "rss" or root.find("channel") is None:
+        raise DataSourceError("Expected a Google News RSS channel")
     items = []
     for node in root.iter("item"):
         title = (node.findtext("title") or "").strip()

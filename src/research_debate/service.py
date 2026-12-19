@@ -20,6 +20,7 @@ Design notes: docs/modules/5-研究产物/观点辩论模块.md.
 from __future__ import annotations
 
 import hashlib
+import re
 from collections.abc import Callable
 from dataclasses import replace
 from datetime import date, datetime, timezone
@@ -443,6 +444,7 @@ class DebateService:
             "participations": [item.to_dict() for item in record.participations],
             "coverage": coverage,
             "counts": _counts(record),
+            "reasoning_checks": _reasoning_checks(record),
             "next_actions": _next_actions(record, coverage),
             "gaps": _gaps(record, coverage),
         }
@@ -610,6 +612,71 @@ def _lineage(positions: tuple[Position, ...], position: Position) -> set[str]:
     return ids
 
 
+_CONSTRAINT = re.compile(
+    r"(?<!不)(?<!并非)(?<!不是)(?<!未)(?:必须|必然|只能(?!说)|需要满足|会阻止|锁定|一定会)"
+)
+_SUPPORT = re.compile(r"(?<!不)(?<!不能)(?<!无法)(?:强化|支持|印证|证明)(?:了)?(?:原|本|该|这一)?(?:观点|判断|结论|推论)")
+
+
+def _reasoning_checks(record: DebateRecord) -> list[dict[str, Any]]:
+    """Surface textual contrasts for review, not verdicts on evidence or causality."""
+    positions = {item.position_id: item for item in record.positions}
+    checks = []
+    for position in record.positions:
+        previous = positions.get(position.supersedes)
+        if not previous:
+            continue
+        old_markers = set(_CONSTRAINT.findall(previous.statement + "。" + previous.mechanism))
+        old_refs = set(previous.evidence_refs)
+        for field in ("statement", "mechanism"):
+            before, after = getattr(previous, field), getattr(position, field)
+            markers = set(_CONSTRAINT.findall(after)) - old_markers
+            if not markers:
+                continue
+            checks.append({
+                "kind": "stronger_constraint", "position_id": position.position_id,
+                "previous_id": previous.position_id, "field": field, "before": before,
+                **_constraint_check(after, markers, position.evidence_refs, old_refs),
+            })
+    for rebuttal in record.rebuttals:
+        response = rebuttal.response
+        if not response:
+            continue
+        position = positions[rebuttal.position_id]
+        markers = set(_CONSTRAINT.findall(response)) - set(_CONSTRAINT.findall(rebuttal.argument))
+        markers.intersection_update({"会阻止", "必须", "必然", "需要满足", "一定会"})
+        if markers and re.search(r"通常|倾向|可能|建议|风险", rebuttal.argument):
+            checks.append({
+                "kind": "stronger_constraint", "position_id": position.position_id,
+                "rebuttal_id": rebuttal.rebuttal_id, "field": "response", "before": rebuttal.argument,
+                **_constraint_check(response, markers, rebuttal.evidence_refs, set(position.evidence_refs)),
+            })
+        if not _SUPPORT.search(response):
+            continue
+        for index, condition in enumerate(position.falsifiers, 1):
+            labels = [f"第{index}条证伪条件"]
+            if index <= 10:
+                labels.append(f"第{'一二三四五六七八九十'[index - 1]}条证伪条件")
+            if condition not in response and not any(label in response for label in labels):
+                continue
+            checks.append({
+                "kind": "falsifier_reuse", "position_id": position.position_id,
+                "rebuttal_id": rebuttal.rebuttal_id, "falsifier": condition, "response": response,
+                "question": "同一结果究竟推翻哪条假设、支持哪条假设？若是不同命题，拆开写明各自的反例。",
+            })
+    return checks
+
+
+def _constraint_check(text, markers, references, old_refs):
+    refs = {ref for ref in references if not ref.startswith("debate:")}
+    return {
+        "constraint": "；".join(part for part in re.split(r"[。；\n]", text)
+                               if markers.intersection(_CONSTRAINT.findall(part))),
+        "added_refs": sorted(refs - old_refs), "reused_refs": sorted(refs & old_refs),
+        "question": "谁有权阻止？有哪条原始依据排除替代路径？新增引用不等于独立证据，重复引用不增加把握。",
+    }
+
+
 def _counts(record: DebateRecord) -> dict[str, Any]:
     by_status: dict[str, int] = {}
     for item in record.positions:
@@ -718,7 +785,7 @@ def _next_actions(record: DebateRecord, coverage: dict[str, list[dict[str, str]]
         actions.append(
             {
                 "command": f"{_CLI} --action conclude --debate-id {debate_id} --json <path>",
-                "reason": "观点都已结论：写阶段结论（立住的推论、机会与剪枝、决策）"
+                "reason": "先核对 reasoning_checks 中影响决策的前提和反例，再写阶段结论（立住的推论、机会与剪枝、决策）"
                 + ("；重大事件必须写 decisions" if record.debate.significance == SIGNIFICANCE_MAJOR else "")
                 + ("；未参与的视角写进结论的局限" if absent else ""),
             }

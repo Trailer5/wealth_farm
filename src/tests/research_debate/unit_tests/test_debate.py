@@ -43,6 +43,56 @@ class DebateDisciplineTest(unittest.TestCase):
         values.update(overrides)
         return self.service.add_position(self.debate_id, **values)
 
+    def test_revision_exposes_new_constraint_and_evidence_delta(self):
+        original = self._position("agent", mechanism="审批未完成会增加成本", evidence_refs=("intel:one",))
+        revision = self._position("agent", mechanism="扩产必须等审批完成", supersedes=original.position_id,
+                                  evidence_refs=("intel:one", original.position_id, "intel:one"))
+        check, = self.service.show(self.debate_id)["reasoning_checks"]
+        self.assertEqual(check["position_id"], revision.position_id)
+        self.assertEqual(check["previous_id"], original.position_id)
+        self.assertEqual(check["added_refs"], [])
+        self.assertEqual(check["reused_refs"], ["intel:one"])
+        self.assertIn("必须", check["constraint"])
+        self.assertIn("未完成", check["before"])
+
+    def test_answer_turning_advice_into_veto_shows_shared_sources(self):
+        position = self._position("agent", evidence_refs=("intel:one",))
+        rebuttal = self.service.rebut(self.debate_id, position_id=position.position_id, party="user",
+                                      argument="顾问通常建议延后", kind="inference",
+                                      evidence_refs=("intel:one", "intel:two", position.position_id))
+        self.service.answer(self.debate_id, rebuttal_id=rebuttal.rebuttal_id, accepted=True,
+                            response="顾问会阻止董事会表决。")
+        check, = self.service.show(self.debate_id)["reasoning_checks"]
+        self.assertEqual(check["rebuttal_id"], rebuttal.rebuttal_id)
+        self.assertEqual(check["added_refs"], ["intel:two"])
+        self.assertEqual(check["reused_refs"], ["intel:one"])
+        self.assertIn("顾问会阻止", check["constraint"])
+
+    def test_response_using_its_own_falsifier_as_support_is_reviewable(self):
+        position = self._position("agent", falsifiers=("客户取消订单", "交付延期"))
+        rebuttal = self.service.rebut(self.debate_id, position_id=position.position_id,
+                                      party="user", argument="订单可能取消", kind="inference")
+        self.service.answer(self.debate_id, rebuttal_id=rebuttal.rebuttal_id, accepted=False,
+                            response="客户取消订单反而支持原判断。")
+        check, = self.service.show(self.debate_id)["reasoning_checks"]
+        self.assertEqual(check["rebuttal_id"], rebuttal.rebuttal_id)
+        self.assertEqual(check["falsifier"], "客户取消订单")
+        self.assertIn("支持", check["response"])
+        brief = self.service.brief(self.debate_id, "munger")["brief"]
+        self.assertIn("证伪条件 2：交付延期", brief)
+        self.assertIn(check["response"], brief)
+        self.assertIn(check["question"], brief)
+
+    def test_caution_or_rejecting_support_is_not_a_constraint_or_confirmation(self):
+        original = self._position("agent")
+        revision = self._position("agent", mechanism="只能说审批时间无法预测，并非必须停工",
+                                  supersedes=original.position_id, falsifiers=("按时开工",))
+        rebuttal = self.service.rebut(self.debate_id, position_id=revision.position_id,
+                                      party="user", argument="审批可能按时完成", kind="inference")
+        self.service.answer(self.debate_id, rebuttal_id=rebuttal.rebuttal_id, accepted=True,
+                            response="按时开工不能支持原判断。")
+        self.assertEqual(self.service.show(self.debate_id)["reasoning_checks"], [])
+
     def test_unchallenged_view_cannot_stand(self):
         position = self._position()
 
