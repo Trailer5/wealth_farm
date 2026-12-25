@@ -112,10 +112,10 @@ describe("agents", () => {
   it("carries an optional execution profile", () => {
     class Dedicated extends GeneralAgent {
       protected define(): AgentDefinition {
-        return { ...super.define(), id: "dedicated", executionProfile: "container" };
+        return { ...super.define(), id: "dedicated", executionProfile: "custom" };
       }
     }
-    assert.equal(new Dedicated().getDefinition().executionProfile, "container");
+    assert.equal(new Dedicated().getDefinition().executionProfile, "custom");
     assert.equal("executionProfile" in new GeneralAgent().getDefinition(), false);
   });
 });

@@ -23,9 +23,9 @@ node --test --experimental-strip-types --disable-warning=ExperimentalWarning \
 | CLI 配置、会话续跑、取消与 Git 交付 | [`node-host.test.ts`](node-host.test.ts)、[`node-manager.test.ts`](node-manager.test.ts) |
 | Agent 循环、模型适配与上下文 | [`loop.test.ts`](loop.test.ts)、[`openai-responses.test.ts`](openai-responses.test.ts)、[`openai-compatible.test.ts`](openai-compatible.test.ts)、[`context-summary.test.ts`](context-summary.test.ts) |
 | Manager 调度与存储 | [`manager.test.ts`](manager.test.ts)、[`managerArtifactStorage.test.ts`](managerArtifactStorage.test.ts)、[`managerScheduleConcurrency.test.ts`](managerScheduleConcurrency.test.ts) |
-| 技能与沙箱 | [`skills.test.ts`](skills.test.ts)、[`oci-light.test.ts`](oci-light.test.ts)、[`oci.test.ts`](oci.test.ts)、[`docker.test.ts`](docker.test.ts) |
+| 技能与沙箱 | [`skills.test.ts`](skills.test.ts)、[`oci-light.test.ts`](oci-light.test.ts)、[`oci.test.ts`](oci.test.ts)、[`workspace-persistence.test.ts`](workspace-persistence.test.ts) |
 
-完整测试和类型检查需在 `agent_loop/` 安装 [开发依赖](../package.json)。Docker 集成还需要测试镜像；系统前置条件详见 [Node 宿主](../node/README.md#prerequisites)。
+完整测试和类型检查需在 `agent_loop/` 安装 [开发依赖](../package.json)。设置 `AGENT_LOOP_TEST_IMAGE` 启用[可选镜像测试](../docs/worker-command-workspace.md#full-可选-oci-镜像)；系统前置条件详见 [Node 宿主](../node/README.md#prerequisites)。
 
 ```sh
 npm install --ignore-scripts

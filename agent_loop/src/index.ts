@@ -110,7 +110,6 @@ export { createWorkingContextTool } from "./context/working.ts";
 export type { WorkingSession, SessionCheckpoint } from "./context/session.ts";
 export { BoundedOutput, type CommandExecutor, type CommandRequest, type CommandResult } from "./executors/executor.ts";
 export { isOrphanName, isProcessAlive, ownedName, ownerPidFromName } from "./core/ownership.ts";
-export { DOCKER_SANDBOX_PREFIX, DockerExecutor, type DockerExecutorOptions } from "./executors/docker.ts";
 export { DEFAULT_SANDBOX_USER, OciExecutor, type OciExecutorOptions, type ReadOnlyBind } from "./executors/oci.ts";
 export {
   RunRegistry,

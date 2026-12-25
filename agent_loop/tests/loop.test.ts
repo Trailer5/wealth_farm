@@ -60,6 +60,30 @@ function assertEveryCallAnswered(messages: readonly Message[]) {
 }
 
 describe("runAgent", () => {
+  it("applies host updates after the tool batch without persisting temporary instructions", async () => {
+    const model = new ScriptedModel([
+      callTools(call("one", "echo", { text: "a" }), call("two", "echo", { text: "b" })),
+      callTools(call("three", "echo", { text: "c" })), answer("done"),
+    ]);
+    let turn = 0;
+    const result = await runToCompletion(options(model, [echoTool()], { control: {
+      beforeTurn: () => ++turn === 2 ? { userMessages: ["first", "second"] } : turn === 3 ? { instruction: "finish now" } : {},
+      allowAuxiliaryCall: () => true,
+    } }));
+    assert.deepEqual(model.requests[1].messages.slice(-4).map(message => message.role), ["tool", "tool", "user", "user"]);
+    assert.deepEqual(model.requests[2].messages[0], { role: "system", content: "finish now" });
+    assert.equal(model.requests[2].messages.filter(message => message.content === "first").length, 1);
+    assert.equal(result.messages.some(message => message.content === "finish now"), false);
+    assert.equal(result.messages.filter(message => message.content === "second").length, 1);
+  });
+
+  it("does not spend an extra answer call when the host blocks auxiliary calls", async () => {
+    const model = new ScriptedModel([callTools(call("one", "echo", { text: "a" })), answer("extra")]);
+    await runToCompletion(options(model, [echoTool()], { answerOnLimit: true, limits: { maxTurns: 1 },
+      control: { beforeTurn: () => ({}), allowAuxiliaryCall: () => false } }));
+    assert.equal(model.requests.length, 1);
+  });
+
   it("tracks the base role separately from per-run material and exposed tools", async () => {
     const capture = async (input: string, allowedTools: string[]) => {
       const records: TraceRecord[] = [];

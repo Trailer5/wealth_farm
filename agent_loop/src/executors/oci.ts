@@ -8,6 +8,7 @@ import { isOrphanName, ownedName, ownerPidFromName } from "../core/ownership.ts"
 import { egressEnv, egressForwarderSource, EGRESS_PORT, SANDBOX_EGRESS_FORWARDER, SANDBOX_EGRESS_SOCKET, withEgressForwarder, type SandboxEgress } from "../network/sandbox-network.ts";
 import type { FileOwner, Workspace } from "../workspace/workspace.ts";
 import { mountWorkspaceVolume } from "../workspace/volume.ts";
+import { mountImage } from "./image.ts";
 import { ensureWorkspaceHome, runProcess, runSupervised, sandboxWorkdir, validateEnv, workspaceHomeEnv, type CommandExecutor, type CommandRequest, type CommandResult } from "./executor.ts";
 
 export const DEFAULT_SANDBOX_USER: FileOwner = Object.freeze({ uid: 65534, gid: 65534 });
@@ -22,6 +23,7 @@ export type OciExecutorOptions = {
   readonly maxFileMb?: number;
   readonly user?: FileOwner;
   readonly rootfsTemplate?: string;
+  readonly image?: string;
   readonly rootfsMb?: number;
   readonly readOnlyBinds?: readonly ReadOnlyBind[];
   readonly env?: Readonly<Record<string, string>>;
@@ -119,10 +121,14 @@ export class OciExecutor implements CommandExecutor {
   constructor(options: OciExecutorOptions = {}) {
     this.#binary = options.runcBinary ?? "/usr/bin/runc";
     if (!path.isAbsolute(this.#binary)) throw new TypeError("runcBinary must be absolute");
-    if (options.profile === "light" && options.rootfsTemplate) throw new TypeError("Light requires a read-only system");
+    if (options.image !== undefined) {
+      validateSource(options.image);
+      if (options.rootfsTemplate !== undefined) throw new TypeError("image and rootfsTemplate are mutually exclusive");
+    }
+    if (options.profile === "light" && (options.rootfsTemplate || options.image)) throw new TypeError("Light requires a read-only system");
     if (options.rootfsTemplate !== undefined) validateSource(options.rootfsTemplate);
-    if (options.rootfsMb !== undefined && (!options.rootfsTemplate || !Number.isSafeInteger(options.rootfsMb * 1024 ** 2) || !Number.isInteger(options.rootfsMb) || options.rootfsMb < 16)) {
-      throw new TypeError("rootfsMb requires a template and a whole number of at least 16 MiB");
+    if (options.rootfsMb !== undefined && (!(options.rootfsTemplate || options.image) || !Number.isSafeInteger(options.rootfsMb * 1024 ** 2) || !Number.isInteger(options.rootfsMb) || options.rootfsMb < 16)) {
+      throw new TypeError("rootfsMb requires a template or image and a whole number of at least 16 MiB");
     }
     for (const key of ["memoryMb", "tasksMax", "cpuQuotaPercent", "tmpfsMb", "maxFileMb"] as const) {
       const value = options[key];
@@ -132,6 +138,7 @@ export class OciExecutor implements CommandExecutor {
       "Commands run without privileges. The system is read-only. Workspace files and HOME persist, but /tmp and background processes last for one command only.",
     ] : [
       "You are root only inside this worker. Use pip or npm in the workspace HOME for persistent installs.",
+      options.image ? `The image has a private ${options.rootfsMb ?? DEFAULT_ROOTFS_MB} MiB writable layer discarded on reset or release. Mounted dependencies remain read-only.` :
       options.rootfsTemplate ? `The private Linux system is writable (${options.rootfsMb ?? DEFAULT_ROOTFS_MB} MiB including the base system). System installs are lost on reset or release. Mounted dependencies remain read-only.` : "System tools and mounted dependencies are read-only; system package installation is unavailable.",
       "Commands share /tmp, loopback ports and background services during this run. A timeout or cancellation stops the command and its descendants; if separate cleanup is unavailable the worker environment resets. Check service health before reusing it. Redirect background output to a file and close stdin. Only workspace files persist across runs.",
     ];
@@ -161,9 +168,14 @@ export class OciExecutor implements CommandExecutor {
     const name = ownedName(PREFIX);
     const bundle = path.join(RUNTIME, name);
     await mkdir(bundle, { mode: 0o711 });
-    let system: Awaited<ReturnType<typeof mountWorkspaceVolume>> | undefined;
+    let system: { root: string; unmount(): Promise<void> } | undefined;
+    let imageEnv: Record<string, string> = {};
     try {
-      if (options.rootfsTemplate) {
+      if (options.image) {
+        const mounted = await mountImage(options.image, bundle, (options.rootfsMb ?? DEFAULT_ROOTFS_MB) * 1024 ** 2, this.#user);
+        system = mounted;
+        imageEnv = mounted.env;
+      } else if (options.rootfsTemplate) {
         const template = dependencySource(options.rootfsTemplate);
         if (template !== path.resolve(options.rootfsTemplate) || template === RUNTIME || template.startsWith(`${RUNTIME}/`) || RUNTIME.startsWith(`${template}/`)) {
           throw new Error("OCI rootfs template must be a canonical path separate from runtime storage");
@@ -196,20 +208,20 @@ export class OciExecutor implements CommandExecutor {
       for (const mount of spec.mounts) {
         if (!light && mount.type === "devpts") mount.options = mount.options.map((option: string) => option.startsWith("gid=") ? "gid=0" : option);
       }
-      if (!options.rootfsTemplate) {
+      if (!system) {
         for (const target of HOST_PATHS) if (existsSync(target)) spec.mounts.push(bind(realpathSync(target), target));
       }
       spec.mounts.push({ destination: "/tmp", type: "tmpfs", source: "tmpfs", options: ["nosuid", "nodev", "mode=1777", `size=${options.tmpfsMb ?? 1024}m`] });
       for (const entry of options.readOnlyBinds ?? []) spec.mounts.push(bind(dependencySource(entry.source), entry.target ?? entry.source));
       if (options.egress) spec.mounts.push(bind(options.egress.socketPath, SANDBOX_EGRESS_SOCKET), bind(egressForwarderSource(), SANDBOX_EGRESS_FORWARDER), bind("/etc/hosts", "/etc/hosts"));
       spec.mounts.push(bind(workspace.root, workspace.mountPath, true));
-      const env = { LANG: "C.UTF-8", ...workspaceHomeEnv(workspace, PATH), ...Object.fromEntries(validateEnv(options.env)), ...(options.egress ? egressEnv() : {}) };
+      const env = { LANG: "C.UTF-8", ...imageEnv, ...workspaceHomeEnv(workspace, imageEnv.PATH || PATH), ...Object.fromEntries(validateEnv(options.env)), ...(options.egress ? egressEnv() : {}) };
       const caps = light ? [] : options.rootfsTemplate ? ["CAP_DAC_OVERRIDE", "CAP_CHOWN", "CAP_FOWNER"] : ["CAP_DAC_OVERRIDE"];
       const init = ["python3", "-I", "-c", INIT];
       const processSpec = {
         terminal: false, user: light ? { uid, gid } : { uid: 0, gid: 0 }, cwd: "/", noNewPrivileges: true,
         args: options.egress ? [options.egress.python ?? "python3", "-I", SANDBOX_EGRESS_FORWARDER, SANDBOX_EGRESS_SOCKET, String(EGRESS_PORT), "--init"] : init,
-        env: ["PATH=" + PATH, "HOME=/tmp", "LANG=C.UTF-8"],
+        env: ["PATH=" + (imageEnv.PATH || PATH), "HOME=/tmp", "LANG=C.UTF-8"],
         capabilities: { bounding: caps, effective: caps, permitted: caps, inheritable: [], ambient: [] },
         rlimits: [{ type: "RLIMIT_FSIZE", hard: fileBytes, soft: fileBytes }],
       };

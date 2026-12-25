@@ -1,9 +1,10 @@
 import type { BaseAgent } from "../agents/base-agent.ts";
-import { assertContextBudget, compactMessages, messageChars, type ContextBudget } from "../context/compact.ts";
+import { assertContextBudget, compactMessages, messageChars, tokenMeter, type ContextBudget } from "../context/compact.ts";
 import { SUMMARY_PREFIX, summarizeTranscript, summaryBoundary } from "../context/summarize.ts";
 import { WorkingEvidence } from "../context/working.ts";
 import { resumeSession, sessionSignature, type WorkingSession } from "../context/session.ts";
 import { UsageObserver, type UsageObservation } from "../observability/usage.ts";
+import { ModelHttpError } from "../providers/http.ts";
 import { evaluateDecision, type PermissionDecision, type ToolPolicy } from "../policy/policy.ts";
 import { ModelResponseError, type FinishReason, type ModelAdapter, type ModelObserver, type ModelRequestDiagnostics, type ModelResponse, type ModelStreamDiagnostics, type ToolSpec } from "../providers/model.ts";
 import type { ToolRegistry } from "../tools/registry.ts";
@@ -12,6 +13,11 @@ import type { ToolDefinition, ToolExecution, ToolOutput, RunScope } from "../too
 import { raceAbort } from "./abort.ts";
 import type { JsonObject, Message, ToolCall, Usage } from "./types.ts";
 import { errorMessage, quoteName } from "./util.ts";
+
+function contextRejected(error: unknown) {
+  return ((error instanceof ModelHttpError && [400, 413, 422].includes(error.status)) || error instanceof ModelResponseError)
+    && /\bcontext_length_exceeded\b|maximum context length|exceeds? (?:the |your )?(?:model.s )?context window/i.test(error.message);
+}
 
 function modelFailure(error: unknown) {
   const diagnostics = error instanceof ModelResponseError ? error.streamDiagnostics : undefined;
@@ -63,7 +69,7 @@ export type AgentEvent =
       readonly type: "model_request";
       readonly runId: string;
       readonly turn: number;
-      readonly compaction?: { readonly omittedToolOutputs: number; readonly droppedMessages: number; readonly overBudgetChars?: number };
+      readonly compaction?: { readonly omittedToolOutputs: number; readonly droppedMessages: number; readonly overBudgetChars?: number; readonly overBudgetTokens?: number };
     }
   // Partial assistant text from a streaming model; the following model_response carries the complete text.
   | { readonly type: "model_delta"; readonly runId: string; readonly turn: number; readonly text: string }
@@ -127,7 +133,9 @@ export type TraceRecord =
       readonly messagesSent: number;
       readonly charsSent: number;
       readonly summarizedMessages?: number;
-      readonly compaction?: { readonly omittedToolOutputs: number; readonly droppedMessages: number; readonly overBudgetChars?: number };
+      readonly contextRetry?: boolean;
+      readonly estimatedInputTokens?: number;
+      readonly compaction?: { readonly omittedToolOutputs: number; readonly droppedMessages: number; readonly overBudgetChars?: number; readonly overBudgetTokens?: number };
       readonly requestDiagnostics?: ModelRequestDiagnostics;
       readonly durationMs: number;
       readonly content?: string;
@@ -171,7 +179,13 @@ export type RunResult = {
   readonly error?: string;
 };
 
+type TurnUpdate = { readonly userMessages?: readonly string[]; readonly instruction?: string } | null;
+
 export type RunOptions<TContext> = {
+  readonly control?: {
+    readonly beforeTurn: () => TurnUpdate | Promise<TurnUpdate>;
+    readonly allowAuxiliaryCall: () => boolean | Promise<boolean>;
+  };
   readonly agent: BaseAgent;
   readonly model: ModelAdapter;
   // Cheaper model for context summaries and delegated sub-agents; defaults to model.
@@ -293,7 +307,9 @@ export async function* runAgent<TContext>(options: RunOptions<TContext>): AsyncG
   };
   const task: Message = { role: "user", content: options.input };
   const tail: Message = options.session?.resumedInput ? { role: "user", content: options.session.resumedInput } : task;
-  const resumed = signature && options.session ? resumeSession(options.session.previous, signature, [...messages, tail], options.contextBudget) : undefined;
+  const tokens = options.contextBudget?.tokens;
+  const meter = tokens && tokenMeter(tokens, toolSpecs);
+  const resumed = signature && options.session ? resumeSession(options.session.previous, signature, [...messages, tail], tokens ? undefined : options.contextBudget) : undefined;
   const refOffset = resumed ? options.session?.previous?.lastRef ?? 0 : 0;
   const priorStatuses = new Set(resumed ? options.session?.previous?.statusPositions : []);
   messages.push(...(resumed?.filter((_, index) => !priorStatuses.has(index)) ?? options.history ?? []), resumed ? tail : task);
@@ -495,7 +511,7 @@ export async function* runAgent<TContext>(options: RunOptions<TContext>): AsyncG
     if (budget && resumed && tail !== task && working.includes(tail) && charsOf(working) > budget.maxChars) {
       working = [...messages.slice(0, conversationStart), task, ...messages.slice(taskIndex + 1)];
     }
-    const compacted = budget ? compactMessages(working, budget, working.includes(task) ? task : messages[taskIndex]) : undefined;
+    const compacted = budget ? compactMessages(working, budget, working.includes(task) ? task : messages[taskIndex], meter) : undefined;
     const requestMessages = [...(compacted?.messages ?? working)];
     if (options.runtimeStatus && turns > 1 && !finalAnswer) {
       const usage = usageObserver.snapshot().total;
@@ -520,15 +536,16 @@ export async function* runAgent<TContext>(options: RunOptions<TContext>): AsyncG
     return {
       requestMessages,
       ...(summary && summaryMessage && requestMessages.includes(summaryMessage) ? { summarizedMessages: summary.coveredTo - conversationStart } : {}),
-      ...(compacted && (compacted.omittedToolOutputs || compacted.droppedMessages || compacted.overBudgetChars)
+      ...(compacted && (compacted.omittedToolOutputs || compacted.droppedMessages || compacted.overBudgetChars || compacted.overBudgetTokens)
         ? { compaction: { omittedToolOutputs: compacted.omittedToolOutputs, droppedMessages: compacted.droppedMessages,
+          ...(compacted.overBudgetTokens && { overBudgetTokens: compacted.overBudgetTokens }),
           ...(compacted.overBudgetChars ? { overBudgetChars: compacted.overBudgetChars } : {}) } }
         : {}),
     };
   }
 
   async function* concludeAtLimit(status: "max_turns" | "max_tool_calls"): AsyncGenerator<AgentEvent, RunResult> {
-    if (!options.answerOnLimit || controller.signal.aborted) return yield* finish(status);
+    if (!options.answerOnLimit || controller.signal.aborted || await options.control?.allowAuxiliaryCall() === false) return yield* finish(status);
     const limitName = status === "max_turns" ? "turn" : "tool-call";
     messages.push({
       role: "user",
@@ -537,6 +554,7 @@ export async function* runAgent<TContext>(options: RunOptions<TContext>): AsyncG
     const { requestMessages, ...contextTrace } = buildRequest(true);
     const { compaction } = contextTrace;
     yield { type: "model_request", runId, turn: turns, ...(compaction ? { compaction } : {}) };
+    if (await options.control?.allowAuxiliaryCall() === false) return yield* finish(status);
     const callTrace = modelTrace({ type: "model_call", runId, turn: turns, purpose: "final_answer", ...(options.model.model ? { model: options.model.model } : {}), messagesSent: requestMessages.length, charsSent: charsOf(requestMessages), ...contextTrace });
     try {
       const turn = turns;
@@ -651,12 +669,18 @@ export async function* runAgent<TContext>(options: RunOptions<TContext>): AsyncG
       turns += 1;
 
       const budget = options.contextBudget;
-      if (budget?.summarizeAtChars) {
+      if (budget && (budget.summarizeAtChars || tokens)) {
         const from = summary?.coveredTo ?? conversationStart;
         const active = evidence.view(messages);
-        const uncovered = charsOf(messages.slice(from));
-        const boundary = summaryBoundary(active, from, budget.keepRecentChars ?? Math.floor(budget.summarizeAtChars / 4));
-        if (uncovered > budget.summarizeAtChars && boundary > from) {
+        const uncovered = messages.slice(from);
+        const currentView = sentPrefix ? [...sentPrefix.view, ...messages.slice(sentPrefix.through)] : messages;
+        const overTokens = tokens && meter && currentView.reduce((total, item) => total + meter.size(item), meter.overhead) > tokens.summarizeAt;
+        const overChars = budget.summarizeAtChars && charsOf(uncovered) > budget.summarizeAtChars;
+        let boundary = overTokens && tokens && meter ? summaryBoundary(active, from, tokens.keepRecent, meter.size)
+          : summaryBoundary(active, from, budget.keepRecentChars ?? Math.floor((budget.summarizeAtChars ?? budget.maxChars) / 4));
+        const oversizedResume = turns === 1 && resumed && (overTokens || overChars);
+        if (oversizedResume && boundary === from) boundary = taskIndex;
+        if ((overTokens || overChars) && boundary > from && await options.control?.allowAuxiliaryCall() !== false) {
           const covered = active.slice(from, boundary);
           const summaryModel = options.lightModel ?? options.model;
           const callTrace = modelTrace({ type: "model_call", runId, turn: turns, purpose: "summary", ...(summaryModel.model ? { model: summaryModel.model } : {}), messagesSent: covered.length, charsSent: charsOf(covered) });
@@ -669,9 +693,14 @@ export async function* runAgent<TContext>(options: RunOptions<TContext>): AsyncG
               budget.maxChars,
               controller.signal,
               callTrace.observer,
+              tokens,
             );
             // Summarizing spends from the same run budget; it never resets turns, time or usage.
             if (response.usage) scope.addUsage(response.usage);
+            if (inputTokens + outputTokens >= limits.maxTokens) {
+              callTrace.record({ content: text, ...(response.usage ? { usage: response.usage } : {}) });
+              return yield* finish("max_tokens");
+            }
             callTrace.record({ ...(response.model ? { model: response.model } : {}), content: text, ...(response.usage ? { usage: response.usage } : {}) });
             summary = { text, coveredTo: boundary };
             sentPrefix = undefined;
@@ -683,26 +712,59 @@ export async function* runAgent<TContext>(options: RunOptions<TContext>): AsyncG
             yield { type: "context_summarized", runId, turn: turns, summarizedMessages: 0, summaryChars: 0, error: errorMessage(error, 200) };
           }
         }
+        if (oversizedResume && !summary) {
+          sentPrefix = { view: [...messages.slice(0, conversationStart), ...(options.history ?? []), task], through: messages.length };
+        }
       }
 
-      const { requestMessages, ...contextTrace } = buildRequest();
+      const { requestMessages: view, ...contextTrace } = buildRequest();
       const { compaction } = contextTrace;
       yield { type: "model_request", runId, turn: turns, ...(compaction ? { compaction } : {}) };
 
+      if (controller.signal.aborted) return yield* finish(stopCause ?? "cancelled");
+      const update = options.control ? await options.control.beforeTurn() : undefined;
+      if (controller.signal.aborted || update === null) return yield* finish(stopCause ?? "cancelled");
+      if (update?.userMessages?.length) {
+        for (const content of update.userMessages) {
+          const message: Message = { role: "user", content };
+          messages.push(message);
+          view.push(message);
+        }
+        sentPrefix = { view, through: messages.length };
+      }
+      let requestMessages = update?.instruction
+        ? [{ role: "system" as const, content: update.instruction }, ...view] : view;
+
       const turn = turns;
+      let streamed = false;
       const onTextDelta = (text: string) => {
+        if (text) streamed = true;
         if (text !== "") emit({ type: "model_delta", runId, turn, text });
       };
-      const callTrace = modelTrace({ type: "model_call", runId, turn, purpose: "turn", ...(options.model.model ? { model: options.model.model } : {}), messagesSent: requestMessages.length, charsSent: charsOf(requestMessages), ...contextTrace });
+      const traceAttempt = (retry?: ReturnType<typeof compactMessages>) => modelTrace({ type: "model_call", runId, turn, purpose: "turn",
+        ...(options.model.model ? { model: options.model.model } : {}), messagesSent: requestMessages.length, charsSent: charsOf(requestMessages),
+        ...(meter && { estimatedInputTokens: requestMessages.reduce((sum, item) => sum + meter.size(item), meter.overhead) }),
+        ...(retry ? { contextRetry: true, compaction: { omittedToolOutputs: retry.omittedToolOutputs, droppedMessages: retry.droppedMessages } } : contextTrace) });
+      let callTrace = traceAttempt();
       let response: ModelResponse;
-      try {
-        response = yield* waitFor(
-          raceAbort(options.model.generate({ messages: requestMessages, tools: toolSpecs }, controller.signal, { ...callTrace.observer, onTextDelta }), controller.signal),
-        );
-      } catch (error) {
-        callTrace.record(modelFailure(error));
-        if (controller.signal.aborted) return yield* finish(stopCause ?? "cancelled");
-        return yield* finish("model_error", { error: errorMessage(error) });
+      for (let attempt = 0; ; attempt++) {
+        try {
+          response = yield* waitFor(
+            raceAbort(options.model.generate({ messages: requestMessages, tools: toolSpecs }, controller.signal, { ...callTrace.observer, onTextDelta }), controller.signal),
+          );
+          break;
+        } catch (error) {
+          callTrace.record(modelFailure(error));
+          if (controller.signal.aborted) return yield* finish(stopCause ?? "cancelled");
+          if (attempt || streamed || !budget || update?.instruction || !contextRejected(error)) return yield* finish("model_error", { error: errorMessage(error) });
+          const size = charsOf(requestMessages);
+          const retry = compactMessages(requestMessages, { maxChars: Math.max(1, Math.floor(size / 2)), keepRecentToolResults: 0 }, requestMessages.includes(task) ? task : tail);
+          if (charsOf(retry.messages) >= size || await options.control?.allowAuxiliaryCall() === false) return yield* finish("model_error", { error: errorMessage(error) });
+          if (controller.signal.aborted) return yield* finish(stopCause ?? "cancelled");
+          requestMessages = retry.messages;
+          sentPrefix = { view: requestMessages, through: messages.length };
+          callTrace = traceAttempt(retry);
+        }
       }
       callTrace.record({
         ...(response.model ? { model: response.model } : {}),
@@ -713,6 +775,7 @@ export async function* runAgent<TContext>(options: RunOptions<TContext>): AsyncG
       });
 
       previousTurnUsage = response.usage;
+      if (response.usage) meter?.calibrate(requestMessages, response.usage.inputTokens);
       if (response.usage) countUsage(response.usage);
       const problem = protocolProblem(response);
       if (problem) return yield* finish("protocol_error", { error: problem });

@@ -47,6 +47,53 @@ describe("persistent workspaces", () => {
     await restored.dispose();
   });
 
+  it("isolates Full image overlays and preserves only workspace writes", { skip: skipVolumes || !process.env.AGENT_LOOP_TEST_IMAGE }, () => {
+    runInPrivateMounts(`
+      const image = process.env.AGENT_LOOP_TEST_IMAGE;
+      const skill = await mkdtemp("/var/tmp/oci-skill-");
+      await chmod(skill, 0o755);
+      await writeFile(skill + "/original", "skill", { mode: 0o666 });
+      await chmod(skill + "/original", 0o666);
+      const executor = new OciExecutor({ profile: "full", image, rootfsMb: 32,
+        readOnlyBinds: [{ source: skill, target: "/opt/agent" }] });
+      const first = await legacy.create();
+      const second = await legacy.create();
+      const run = async (item, script, expected = 0) => {
+        const result = await executor.run(item.workspace, {
+          argv: ["sh", "-ec", script], cwd: item.workspace.root, timeoutMs: 5000, maxOutputBytes: 2048,
+        }, new AbortController().signal);
+        assert.equal(result.exitCode, expected, result.stderr);
+        return result;
+      };
+      try {
+        assert.throws(() => new OciExecutor({ image, profile: 'light' }), /read-only/);
+        assert.throws(() => new OciExecutor({ image, rootfsTemplate: '/opt/base' }), /mutually exclusive/);
+        const missing = new OciExecutor({ image: skill + '/missing' });
+        await assert.rejects(missing.run(first.workspace, {
+          argv: ['true'], cwd: first.workspace.root, timeoutMs: 5000, maxOutputBytes: 2048,
+        }, new AbortController().signal), /ENOENT/);
+        const check = 'test "$PYTHONDONTWRITEBYTECODE" = 1; python3 -c "import sys; assert sys.version == open(\\'/etc/agent-python\\').read()"';
+        await run(first, check + '; touch kept; echo first > /etc/agent-python');
+        await run(second, check + '; test ! -e kept; echo second > /etc/agent-python');
+        assert.equal((await run(first, 'cat /etc/agent-python')).stdout.trim(), 'first');
+        assert.equal((await run(second, 'cat /etc/agent-python')).stdout.trim(), 'second');
+        assert.match((await run(first, 'touch /opt/agent/original', 1)).stderr, /Read-only file system/);
+        assert.match((await run(first, 'dd if=/dev/zero of=/large bs=1M count=40', 1)).stderr, /No space left/);
+        await executor.release(first.workspace);
+        await run(first, 'test -f kept; test ! -e /large; ' + check);
+      } finally {
+        for (const item of [first, second]) {
+          await executor.release(item.workspace);
+          await item.dispose();
+        }
+        await rm(skill, { recursive: true, force: true });
+      }
+      const prefix = "agent-loop-oci-p" + process.pid + "-";
+      assert.equal((await readFile("/proc/self/mountinfo", "utf8")).includes(prefix), false);
+      assert.deepEqual((await readdir("/var/lib/agent-loop-oci")).filter(name => name.startsWith(prefix)), []);
+    `);
+  });
+
   it("bounds the private system separately and releases it on reset and template failure", { skip: skipVolumes }, () => {
     runInPrivateMounts(`
       const template = await mkdtemp("/var/tmp/oci-template-");

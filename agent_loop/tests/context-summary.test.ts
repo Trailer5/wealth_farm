@@ -2,12 +2,13 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 
 import { createDelegateTool, DELEGATE_TOOL_NAME } from "../src/builtin-tools/delegate.ts";
-import { assertContextBudget } from "../src/context/compact.ts";
+import { assertContextBudget, compactMessages, tokenMeter } from "../src/context/compact.ts";
 import { createWorkingContextTool, WorkingEvidence } from "../src/context/working.ts";
-import { SUMMARY_PREFIX, summaryBoundary } from "../src/context/summarize.ts";
+import { renderTranscript, SUMMARY_PREFIX, summaryBoundary } from "../src/context/summarize.ts";
 import { runAgent, type AgentEvent, type RunResult, type TraceRecord } from "../src/core/loop.ts";
 import type { Message } from "../src/core/types.ts";
 import { allow, type ToolPolicy } from "../src/policy/policy.ts";
+import { describeErrorBody, ModelHttpError } from "../src/providers/http.ts";
 import { ToolRegistry } from "../src/tools/registry.ts";
 import type { ToolDefinition } from "../src/tools/tool.ts";
 import { answer, call, callTools, ScriptedModel, TestAgent } from "./helpers.ts";
@@ -37,6 +38,59 @@ async function drive(iterator: AsyncGenerator<AgentEvent, unknown>) {
 const isSummarizerRequest = (messages: readonly Message[]) => messages[0]?.content.startsWith("You compress the earlier part");
 
 describe("summary compaction", () => {
+  it("retries only an explicit window rejection once without re-consuming steering", async () => {
+    const error = new ModelHttpError(400, describeErrorBody(JSON.stringify({ error: { code: "context_length_exceeded", message: "too long" } })));
+    for (const mode of ["retry", "twice", "denied", "other", "streamed"]) {
+      let turns = 0;
+      const trace: TraceRecord[] = [];
+      const model = new ScriptedModel([mode === "other" ? new ModelHttpError(400, "invalid tools") : error, mode === "twice" ? error : answer("done")]);
+      const { result } = await drive(runAgent({ agent: new TestAgent([]), tools: new ToolRegistry(), allowedTools: [], policy: allowAll, context: {},
+        input: "current", history: [{ role: "user", content: "old".repeat(500) }], contextBudget: { maxChars: 5000 },
+        model: { generate(request, signal, observer) { if (mode === "streamed") observer?.onTextDelta?.("partial"); return model.generate(request, signal); } },
+        control: { beforeTurn() { turns++; return { userMessages: ["steer"] }; }, allowAuxiliaryCall: () => mode !== "denied" }, trace: record => trace.push(record) }));
+      assert.equal(turns, 1);
+      assert.equal(result.status, mode === "retry" ? "completed" : "model_error");
+      assert.equal(model.requests.length, mode === "retry" || mode === "twice" ? 2 : 1);
+      if (model.requests.length === 2) {
+        assert.deepEqual(model.requests[1]!.messages.map(message => message.content), ["Test instructions.", "current", "steer"]);
+        assert.ok(trace.some(record => record.type === "model_call" && record.contextRetry));
+      }
+    }
+  });
+  it("summarizes a compatible oversized checkpoint before falling back to text history", async () => {
+    const checkpoints: import("../src/context/session.ts").SessionCheckpoint[] = [];
+    const session = { scope: "resume-large", capture: (value: typeof checkpoints[number]) => checkpoints.push(value) };
+    const options = { agent: new TestAgent([]), tools: new ToolRegistry(), allowedTools: [], policy: allowAll, context: {}, session };
+    await drive(runAgent({ ...options, input: "earlier".repeat(500), model: new ScriptedModel([answer("evidence")]) }));
+    for (const allowed of [true, false]) {
+      const model = new ScriptedModel([answer("ok")]);
+      const light = new ScriptedModel([answer("decisions".repeat(50))]);
+      await drive(runAgent({ ...options, input: "next", model, lightModel: light, history: [{ role: "user", content: "fallback" }],
+        control: { beforeTurn: () => ({}), allowAuxiliaryCall: async () => allowed },
+        session: { ...session, previous: checkpoints[0]! }, contextBudget: { maxChars: 10000,
+          tokens: { count: text => text.length, max: 2000, summarizeAt: 1500, keepRecent: 500, maxSummary: 100 } } }));
+      assert.equal(light.requests.length, Number(allowed));
+      assert.equal(model.requests[0]!.messages.at(-1)?.content, "next");
+      assert.equal(model.requests[0]!.messages[1]?.content, allowed ? `${SUMMARY_PREFIX}\n${"decisions".repeat(50).slice(0, 100)}` : "fallback");
+    }
+  });
+  it("calibrates token estimates and reports pinned excess separately from characters", () => {
+    const tokens = { count: (text: string) => text.length, max: 200, summarizeAt: 150, keepRecent: 60, maxSummary: 30 };
+    const task: Message = { role: "user", content: "a".repeat(100) };
+    const meter = tokenMeter(tokens, []);
+    meter.calibrate([task], 208);
+    const result = compactMessages([task], { maxChars: 500, tokens }, task, meter);
+    assert.equal(result.overBudgetTokens, 8);
+    assert.equal(result.overBudgetChars, undefined);
+    assert.throws(() => assertContextBudget({ maxChars: 500, tokens: { ...tokens, max: 100 } }));
+  });
+  it("keeps both ends of long tool results, including trailing errors", () => {
+    const render = (content: string) => renderTranscript([{ role: "tool", toolCallId: "one", content }]);
+    const head = "a".repeat(2000);
+    const tail = "b".repeat(1995) + "error";
+    assert.equal(render(head + tail), `RESULT id=one:\n${head}${tail}`);
+    assert.equal(render(head + "middle" + tail), `RESULT id=one:\n${head}\n[6 characters omitted]\n${tail}`);
+  });
   it("starts a new prefix with the full authoritative task after summarizing a resumed delta", async () => {
     const checkpoints: import("../src/context/session.ts").SessionCheckpoint[] = [];
     const session = { scope: "cycle", capture: (value: typeof checkpoints[number]) => checkpoints.push(value) };

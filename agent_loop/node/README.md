@@ -386,7 +386,7 @@ example, not defaults; specify all three for each source:
 "monitors": [
   {
     "id": "web-health",
-    "url": "http://127.0.0.1:10081/health",
+    "url": "http://127.0.0.1:20081/health",
     "intervalMs": 60000,
     "timeoutMs": 5000,
     "staleAfterMs": 180000

@@ -44,3 +44,22 @@
 使用不含符号链接的模板根路径，模板目录由 root 所有且组和其他用户不可写。整个文件树应由宿主管理、允许映射用户读取，不包含凭据、业务数据或外部挂载。模板提供 Python 3、Shell、所需动态库和任务工具链；开发和交付还需要 Git。仅映射单个身份，不保证支持要求额外系统用户、特权设备或内核能力的软件。
 
 系统修改仅在当前实例内延续。释放或重置时先停止容器，再卸载并丢弃系统卷。交付实例从底本重建，因此不要依赖运行中安装的 Git，也不要把交付物只放在系统目录里。
+
+### Full 可选 OCI 镜像
+
+`new OciExecutor({ profile: "full", image: "/var/lib/example-images/python-v1" })` 接受宿主预先准备的绝对目录，不是 registry 标签、归档或 Docker 镜像名。与 `rootfsTemplate` 互斥。未指定镜像时无需构建工具；指定后准备失败不会回退。运行仍需私有挂载命名空间、loop/ext4 和 runc，另需内核 OverlayFS。`rootfsMb` 只限制实例写入层所在的卷（含文件系统开销），不含共享底层、工作区和 `/tmp`。
+
+以默认映射 65534:65534 为例，在 `agent_loop` 根目录用可信宿主执行。准备阶段需要 root、Buildah、umoci 和 GNU coreutils。使用独立的、仅 root 可写的本地存储，目标版本目录必须是新路径。基础镜像已在 Buildah 缓存时可加 `--pull=never` 离线构建。
+
+```sh
+store=/var/lib/example-images
+install -d -m 0700 "$store"
+buildah bud --format oci -t localhost/agent-python:v1 examples/images/python
+buildah push localhost/agent-python:v1 "oci:$store/layout:v1"
+sh examples/images/prepare.sh "$store/layout:v1" "$store/python-v1"
+AGENT_LOOP_TEST_IMAGE="$store/python-v1" node --test --test-name-pattern='Full image' tests/workspace-persistence.test.ts
+```
+
+只接收审核过的原生架构 Linux 镜像。准备脚本一次性解包并调整副本中原属 root 的 UID/GID；原始 OCI layout 不变。非 root 属主不做转换，不能假定支持多用户服务。不要将凭据写入镜像或环境变量，不要在运行中替换或删除底层。升级时准备新目录，旧实例退出后再回收旧目录。
+
+运行时只使用镜像的文件系统和命令环境变量，不执行镜像入口、不采用镜像的权限或挂载配置。镜像需提供 PATH 可找到的 Python 3、Shell 和任务工具。宿主仍控制工作区 HOME、执行目录、网络、只读挂载和命令环境覆盖。将第三方包作为 `readOnlyBinds` 单独挂载，持久输出写入工作区。示例测试使用 [Python Containerfile](../examples/images/python/Containerfile) 的版本标记，普通服务镜像无需该标记。

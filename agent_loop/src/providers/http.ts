@@ -24,6 +24,9 @@ export function describeErrorBody(text: string): string {
     if (isRecord(parsed)) {
       const nested = isRecord(parsed.error) ? parsed.error.message : parsed.error;
       const message = typeof nested === "string" ? nested : parsed.message;
+      if (isRecord(parsed.error) && parsed.error.code === "context_length_exceeded") {
+        return `context_length_exceeded: ${typeof message === "string" ? errorMessage(message, 260) : "input too long"}`;
+      }
       if (typeof message === "string") return errorMessage(message, 300);
     }
   } catch {

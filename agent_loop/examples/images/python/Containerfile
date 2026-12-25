@@ -1,0 +1,5 @@
+FROM python:3.12-slim
+
+ENV PYTHONDONTWRITEBYTECODE=1
+RUN python3 -c "import pathlib, sys; pathlib.Path('/etc/agent-python').write_text(sys.version)"
+WORKDIR /workspace

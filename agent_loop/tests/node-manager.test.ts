@@ -72,7 +72,7 @@ describe("standalone manager configuration and commands", () => {
   });
 
   it("validates opt-in HTTP monitors without defaulting their timing", () => {
-    const monitor = { id: "health", url: "http://127.0.0.1:10081/health", intervalMs: 200, timeoutMs: 100, staleAfterMs: 500 };
+    const monitor = { id: "health", url: "http://127.0.0.1:20081/health", intervalMs: 200, timeoutMs: 100, staleAfterMs: 500 };
     const configWith = (...monitors: unknown[]) => parseHostConfig({ model, manager: { monitors } }, os.tmpdir());
     assert.deepEqual(configWith(monitor).manager?.monitors, [monitor]);
     assert.deepEqual(configWith().manager?.monitors, []);

@@ -67,6 +67,7 @@ export type WorkerAgentOptions = {
   readonly version?: string;
   readonly description?: string;
   readonly role?: string;
+  readonly workspaceOutput?: readonly string[];
   readonly notes?: IdentityNotes;
   readonly toolNames?: readonly string[];
   readonly evidence?: InstructionSection;
@@ -166,7 +167,7 @@ export class WorkspaceAgent extends BaseAgent {
               "Work inside the workspace. In a saved conversation it is kept between turns, so earlier files are still there; otherwise it lasts for this run only.",
               "Verify results by running them before reporting.",
             ],
-            output: [
+            output: options.workspaceOutput ?? [
               "Write text evidence and deliverables under output/. Large files may be returned as previews; check the export notice before treating a preview as the complete file.",
               "In the reply, say what each output file contains and how it was checked.",
             ],
