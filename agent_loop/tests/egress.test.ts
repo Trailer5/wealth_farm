@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
-import { request as httpRequest } from "node:http";
-import { connect } from "node:net";
+import { createServer, request as httpRequest } from "node:http";
+import { connect, createServer as tcpServer } from "node:net";
+import { once } from "node:events";
 import { networkInterfaces } from "node:os";
 import { after, before, describe, it } from "node:test";
 import { EgressProxy, type EgressRecord } from "../src/network/egress-proxy.ts";
@@ -33,6 +34,32 @@ describe("egress proxy policy", () => {
 });
 
 describe("egress proxy protocol", () => {
+  it("attaches a restricted tunnel to an existing HTTP server", async context => {
+    const endpoint = tcpServer(socket => socket.on("data", data => socket.write(data)));
+    const server = createServer();
+    context.after(() => { server.close(); endpoint.close(); });
+    endpoint.listen(0, "127.0.0.1");
+    await once(endpoint, "listening");
+    const address = endpoint.address();
+    assert.ok(address && typeof address !== "string");
+    const target = `127.0.0.1:${address.port}`;
+    const tunnels = new EgressProxy({ allow: [target] });
+    context.after(() => tunnels.close());
+    tunnels.attachTunnels(server, [target]);
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    const local = server.address();
+    assert.ok(local && typeof local !== "string");
+    const request = httpRequest({ host: "127.0.0.1", port: local.port, method: "CONNECT", path: target, agent: false });
+    request.end();
+    const [response, socket] = await once(request, "connect");
+    assert.equal(response.statusCode, 200);
+    socket.write("ok");
+    const [reply] = await once(socket, "data");
+    assert.equal(reply.toString(), "ok");
+    socket.destroy();
+  });
+
   const records: EgressRecord[] = [];
   const proxy = new EgressProxy({ onRequest: (record) => records.push(record) });
   let socketPath = "";

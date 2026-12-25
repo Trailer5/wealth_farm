@@ -307,6 +307,25 @@ describe("summary compaction", () => {
     assert.equal(result.messages.filter((message) => message.role === "tool").length, 2, "returned transcript is complete");
   });
 
+  it("keeps the system prefix across summarization and appends to the new view", async () => {
+    const model = new ScriptedModel([
+      callTools(call("1", "big", { n: 1 })), callTools(call("2", "big", { n: 2 })),
+      answer("Summary of part one"), callTools(call("3", "small", { n: 3 })), answer("done"),
+    ]);
+    const { result } = await drive(runAgent({
+      agent: new TestAgent(["big", "small"]), model, policy: allowAll, context: {}, input: "Collect parts",
+      tools: new ToolRegistry().register(bigTool("big", 3000)).register(bigTool("small", 10)), allowedTools: ["big", "small"],
+      contextBudget: { maxChars: 100_000, summarizeAtChars: 5_000, keepRecentChars: 2_000 },
+    }));
+    assert.equal(result.status, "completed");
+    const compressed = model.requests[3]!.messages;
+    assert.deepEqual(compressed.slice(0, 2), model.requests[1]!.messages.slice(0, 2));
+    assert.ok(compressed[2]!.content.startsWith(SUMMARY_PREFIX));
+    const next = model.requests[4]!.messages;
+    assert.deepEqual(next.slice(0, compressed.length), compressed);
+    assert.deepEqual(next.slice(compressed.length).map(message => message.role), ["assistant", "tool"]);
+  });
+
   it("extends the previous summary instead of starting over", async () => {
     const model = new ScriptedModel([
       callTools(call("1", "big", { n: 1 })),

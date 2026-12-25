@@ -108,11 +108,7 @@ export class EgressProxy {
     await chmod(this.#directory, 0o711);
     this.socketPath = path.join(this.#directory, "egress.sock");
     const server = createServer((request, response) => void this.#forwardHttp(request, response));
-    server.on("connect", (request: IncomingMessage, socket: Socket, head: Buffer) => void this.#tunnel(request, socket, head));
-    server.on("connection", (socket: Socket) => {
-      this.#sockets.add(socket);
-      socket.on("close", () => this.#sockets.delete(socket));
-    });
+    this.attachTunnels(server);
     await new Promise<void>((resolve, reject) => {
       server.once("error", reject);
       server.listen(this.socketPath, () => resolve());
@@ -120,6 +116,21 @@ export class EgressProxy {
     await chmod(this.socketPath, 0o666);
     this.#server = server;
     return this.socketPath;
+  }
+
+  attachTunnels(server: Server, destinations?: readonly string[]): void {
+    const permitted = destinations && new Set(destinations.map(target => target.toLowerCase()));
+    server.on("connect", (request: IncomingMessage, socket: Socket, head: Buffer) => {
+      if (permitted && !permitted.has((request.url ?? "").toLowerCase())) {
+        socket.end("HTTP/1.1 403 Forbidden\r\n\r\n");
+        return;
+      }
+      void this.#tunnel(request, socket, head);
+    });
+    server.on("connection", (socket: Socket) => {
+      this.#sockets.add(socket);
+      socket.on("close", () => this.#sockets.delete(socket));
+    });
   }
 
   async close(): Promise<void> {
@@ -150,6 +161,7 @@ export class EgressProxy {
       return;
     }
     const resolved = await this.resolve(host, port);
+    if (client.destroyed) return;
     if ("reason" in resolved) {
       client.end(`HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\n\r\n${resolved.reason}\n`);
       this.#report({ ...base, allowed: false, reason: resolved.reason, bytesSent: 0, bytesReceived: 0, durationMs: Math.round(performance.now() - started) });
