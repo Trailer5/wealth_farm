@@ -13,6 +13,8 @@
 
 ## 二、探索
 
+初次评价个股时，可用[价格画像五问](../../../docs/evidence/project_comparison/WF投资理念与研究方法.md#价格画像五问)选出最能改变判断的经营问题。反推条件不是市场共识，复查时分开更新经营证据和报价。不能替代第三节的市场定价分析。
+
 需要决策研究时，从同一用户、同一 workflow 的未决问题继续。已有会话用 `resume_for_workflow`；首次用 `container.exploration.start_from_handoff(...)` 绑定决策简报。调用示例见 `exploration_api.md`。
 
 围绕可能改变判断的分歧查证。项目查询通过 `ResearchQueryPlan` 和 `container.queries.execute(...)` 绑定开放问题。一次查询不等于一轮探索；综合证据后记录发现、假设影响和下一步。反证与停止条件见 `exploration_playbook.md`，只查当前轨道需要的输入。需要用户取舍时查 `user_context_questions.md`。

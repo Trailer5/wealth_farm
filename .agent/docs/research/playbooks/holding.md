@@ -7,4 +7,5 @@
 5. 减持、清仓或补仓前跑 `market-pricing --symbol <代码> --benchmark <行业 ETF> --fair-low --fair-high`：下跌是板块重新定价、个股重新定价还是趋势内回调决定信念仓怎么处理，退出条件用其 `signposts`，不用合理区间内的价格破位。
 6. 回看买入日到今天已披露的各期：读定期报告和分红公告，作为探索发现记录（论点检查只从记录日起）。
 7. 按 `mainline.md` 第 5 步起继续探索、装配三轨，发布时把退出计划传给 `assemble_and_publish`。
+	- 成长逻辑受挫时，可参考[动力电池持有实验](../../../../docs/evidence/project_comparison/cases/车卖得越多电池厂越值得坚持吗.md)。先写下什么会推翻原理由。查谁实际承担了新增成本、有其他选择后是否仍愿意付钱，再分别判断趋势是否延续、原股东能否多分到钱、现价是否仍值得占用这份仓位。同行成交不能代替本公司的证据。
 8. 作答：读法见 `exit-plan --help`、`thesis-check --help`、`market-pricing --help`。

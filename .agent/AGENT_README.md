@@ -1,7 +1,7 @@
 # Wealth Farm Agent Memo
 
 - 本项目是个人投资者的投研智囊系统：持续维护对宏观、市场、行业、标的和策略的认识，回答各类投资问题，并结合用户约束给出可验证、可执行、可复盘的分析与规划。方向以 `docs/long_term/长期愿景.md` 为准。
-- 每轮先读本文件，复用上下文中已有的指引。所有任务遵守 `.agent/docs/common/working_principles.md`。简单只读问题可直接查源码。跨层、路由不清或上下文丢失时查 `.agent/SKILL.md`。
+- 其余指引可复用上下文。所有任务遵守 `.agent/docs/common/working_principles.md`。简单只读问题可直接查源码。跨层、路由不清或上下文丢失时查 `.agent/SKILL.md`。
 - 以下路径相对 `.agent/docs/`。开发与测试看 `develop/development_rule.md`；模块归属和依赖看 `develop/architecture.md`；计划与进度看 `develop/development_report_rule.md`。
 - Linux Manager、审阅控制台、Worker、评测和共享运行时看 `develop/manager.md`。`agent_loop/` 是上游共享代码，项目适配在 `src/ai_harness/manager/`。不要因改代码自行启停服务、唤醒调度或调用付费模型。
 - IDE 投研从 `research/question_routing.md` 进入。只给代码或名称时先按 `research/cold_start_intake.md` 判断意图，不能视为买入授权。单标的基础研究走 `src/research_orchestration/`，按 `research/mainline.md` 继续，不手工串服务。
