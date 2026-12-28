@@ -38,7 +38,9 @@ class USValuationService:
         equity_risk_premium: float | None = None,
         terminal_growth: float | None = None,
         allow_remote: bool = True,
+        period_end: str | None = None,
     ) -> dict[str, Any]:
+        """Value the specified fiscal endpoint (default: latest visible report) at the as-of quote."""
         if not allow_remote:
             raise ValueError("美股估值需要 SEC 财报，离线模式未接入本地财报")
         asset = self.price_history.resolve(symbol, market="us")
@@ -57,6 +59,7 @@ class USValuationService:
             price=float(prices["last"]["close"]),
             price_date=prices["last"]["date"],
             as_of_date=as_of_date,
+            period_end=period_end,
             risk_free=rate,
             equity_risk_premium=DEFAULT_ERP if equity_risk_premium is None else equity_risk_premium,
             terminal_growth=DEFAULT_TERMINAL_GROWTH if terminal_growth is None else terminal_growth,
@@ -72,33 +75,46 @@ def value_us_company(
     risk_free: dict[str, Any],
     equity_risk_premium: float,
     terminal_growth: float,
+    period_end: str | None = None,
 ) -> dict[str, Any]:
-    summary = summarize(facts["facts"], as_of_date)
+    """Only matching-period inputs may contribute to a valuation basis."""
+    summary = summarize(facts["facts"], as_of_date, period_end=period_end)
+    period_end = summary["requested_period_end"]
     gaps: list[str] = []
+    next_actions: list[str] = []
+    period_label = period_end or "未识别报告期"
     shares = (summary["shares"] or {}).get("value")
     if not shares:
         raise ValueError("SEC 申报里没有流通股数（dei:EntityCommonStockSharesOutstanding）")
     discount = risk_free["percent"] / 100 + equity_risk_premium
     market_cap = price * shares
-    flows = {name: (item or {}).get("value") for name, item in summary["ttm"].items()}
-    balances = summary["balances"]
+    flows = summary["ttm"]
+    balances = {name: item if item and item["period_status"] == "current" else None
+                for name, item in summary["balances"].items()}
+
+    def current_flow(name: str, label: str, affected: str) -> float | None:
+        item = flows[name]
+        if item and item["period_status"] == "current":
+            return item["value"]
+        actual = f"仅有 {item['period_end']} 旧期参考" if item else "未取到可计算值"
+        gaps.append(f"{period_label} {label}：{actual}，无法按本期{affected}估值")
+        next_actions.append(f"核对 {period_label} 的 10-K/10-Q 原表及{label}累计数、上年同期数后重算。")
+        return None
+
     missing = [name for name in ("cash", "short_investments") if balances[name] is None]
 
     def subtotal(first: str, second: str) -> float | None:
         left, right = balances[first], balances[second]
-        if left is None or right is None or left["period_end"] != right["period_end"]:
+        if left is None or right is None:
             return None
         return left["value"] + right["value"]
 
     cash = subtotal("cash", "short_investments")
-    debt_fields = ("debt", "debt_noncurrent", "debt_current")
-    debt_end = max((balances[key]["period_end"] for key in debt_fields if balances[key]), default=None)
-    total = balances["debt"]
-    debt = total["value"] if total and total["period_end"] == debt_end else None
+    debt = (balances["debt"] or {}).get("value")
     parts = subtotal("debt_noncurrent", "debt_current")
-    if parts is not None and balances["debt_noncurrent"]["period_end"] == debt_end:
+    if parts is not None:
         if debt is not None and debt != parts:
-            gaps.append(f"{debt_end} 债务总额与分项合计冲突，无法确定净债务和企业价值")
+            gaps.append(f"{period_label} 债务总额与分项合计冲突，无法确定净债务和企业价值")
             debt = None
         else:
             debt = parts
@@ -106,30 +122,25 @@ def value_us_company(
         missing.append("同一期债务总额或完整分项")
     net_debt = enterprise_value = None
     if missing:
-        gaps.append(f"资产负债表缺少 {', '.join(missing)}，无法确定净债务和企业价值")
-    elif cash is None or balances["cash"]["period_end"] != debt_end:
-        gaps.append("现金、短期投资与债务期末不一致，无法确定净债务和企业价值")
-    elif debt is not None:
+        gaps.append(f"{period_label} 资产负债表缺少 {', '.join(missing)}，无法确定净债务和企业价值")
+    elif debt is not None and cash is not None:
         net_debt = debt - cash
         enterprise_value = market_cap + net_debt
-    fcf = None
-    operating = summary["ttm"]["operating_cash_flow"]
-    capex = summary["ttm"]["capex"]
-    if operating is None or capex is None:
-        gaps.append("缺经营现金流或资本开支，无法计算自由现金流")
-    elif operating["period_end"] != capex["period_end"]:
-        gaps.append("经营现金流与资本开支期间不一致，无法计算自由现金流")
-    else:
-        fcf = operating["value"] - capex["value"]
+    if enterprise_value is None:
+        next_actions.append(f"核对 {period_label} 资产负债表的现金、短期投资和债务；旧期余额不能填补。")
+    operating = current_flow("operating_cash_flow", "经营现金流", "自由现金流")
+    capex = current_flow("capex", "资本开支（购建支出）", "自由现金流")
+    fcf = operating - capex if operating is not None and capex is not None else None
+    earnings = current_flow("net_income", "净利润", "净利润")
     bases = []
     for name, label, base, target, debt_adjust in (
-        ("net_income", "GAAP 归母净利润（TTM）", flows.get("net_income"), market_cap, 0.0),
+        ("net_income", "GAAP 归母净利润（TTM）", earnings, market_cap, 0.0),
         ("free_cash_flow", "自由现金流（TTM，经营现金流 − 资本开支）", fcf, enterprise_value, net_debt),
     ):
-        if target is None or debt_adjust is None:
+        if target is None or debt_adjust is None or base is None:
             continue
-        if base is None or base <= 0:
-            gaps.append(f"{label}不为正或缺失：该口径的反向 DCF 不适用")
+        if base <= 0:
+            gaps.append(f"{label}不为正：该口径的反向 DCF 不适用")
             continue
         growth = implied_growth(target, base, discount_rate=discount, terminal_growth=terminal_growth, years=EXPLICIT_YEARS)
         value_by_growth = {
@@ -143,6 +154,7 @@ def value_us_company(
         bases.append(
             {
                 "basis": name,
+                "period_end": period_end,
                 "label": label,
                 "base_value": round(base, 0),
                 "multiple": round(target / base, 2),
@@ -169,6 +181,7 @@ def value_us_company(
     gaps.append("GAAP 口径含一次性项目（如税收利益、收购摊销），项目没有接入非 GAAP 与一致预期")
     return {
         "as_of_date": as_of_date,
+        "requested_period_end": period_end,
         "company": facts.get("company"),
         "currency": "USD",
         "market": {
@@ -181,10 +194,9 @@ def value_us_company(
             "debt": None if debt is None else round(debt, 0),
             "enterprise_value": None if enterprise_value is None else round(enterprise_value, 0),
         },
-        "ttm": {
-            name: None if item is None else {"value": round(item["value"], 0), "period_end": item["period_end"], "basis": item["basis"]}
-            for name, item in summary["ttm"].items()
-        },
+        "ttm": {name: None if item is None else {**item, "value": round(item["value"], 0)}
+            for name, item in flows.items()},
+        "balances": summary["balances"],
         "assumptions": {
             "risk_free_10y": round(risk_free["percent"] / 100, 6),
             "risk_free_date": risk_free.get("date"),
@@ -198,5 +210,6 @@ def value_us_company(
         "history": history,
         "historical_cagr": cagr,
         "gaps": gaps,
+        "next_actions": next_actions,
         "notes": [NOT_A_TARGET, "TTM = 上一财年 + 本年迄今 − 上年同期迄今，只用截止日前已申报的数据"],
     }

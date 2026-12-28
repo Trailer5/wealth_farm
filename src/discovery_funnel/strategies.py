@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from functools import cache
 from typing import Any
 
 from .features import MemberFeatures
@@ -43,6 +44,7 @@ class StrategyResult:
             "failed": [text for _, text in self.failed],
             "missing": list(self.missing),
             "counter_evidence": list(self.counter_evidence),
+            "sort_key": self.sort_key,
         }
 
 
@@ -55,6 +57,11 @@ class Strategy:
     conditions: tuple[Condition, ...]
     sort_key: Callable[[MemberFeatures, ScopeContext], float]
     counters: Callable[[MemberFeatures, ScopeContext], list[str]] = field(default=lambda f, c: [])
+
+    def ranking_key(self) -> tuple[Any, ...]:
+        """Identify reused executable rules, not labels, explanation text or sample outcomes."""
+        conditions = frozenset((condition.value, condition.test) for condition in self.conditions)
+        return self.needs_history, conditions, self.sort_key
 
     def evaluate(self, features: MemberFeatures, context: ScopeContext) -> StrategyResult:
         reasons, failed, missing = [], [], []
@@ -87,16 +94,25 @@ class Strategy:
         }
 
 
+@cache
 def _field(name: str) -> Callable[[MemberFeatures, ScopeContext], float | None]:
     return lambda features, context: getattr(features, name)
 
 
+@dataclass(frozen=True)
+class _Minimum:
+    threshold: float
+
+    def __call__(self, value: float, context: ScopeContext) -> bool:
+        return value >= self.threshold
+
+
 def _roe(threshold: float) -> Condition:
     return Condition(
-        f"ROE(TTM) ≥ {threshold:.0f}%",
+        f"ROE(TTM) ≥ {threshold:g}%",
         _field("roe"),
-        lambda v, c: v >= threshold,
-        lambda v, c: f"ROE(TTM) {v:.1f}%（门槛 {threshold:.0f}%）",
+        _Minimum(threshold),
+        lambda v, c: f"ROE(TTM) {v:.1f}%（门槛 {threshold:g}%）",
     )
 
 

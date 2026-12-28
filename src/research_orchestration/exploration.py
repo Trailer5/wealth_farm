@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -10,6 +11,7 @@ from uuid import uuid4
 from src.research_visualization import PublishedReport, ReportArtifactService
 from src.research_contracts import DecisionLane, ResearchTaskSpec
 
+from .suitability_models import SuitabilityDimension
 from .exploration_models import (
     EvidenceTier,
     ExplorationGapKind,
@@ -115,6 +117,7 @@ class ResearchExplorationService:
                 raise ValueError(
                     "blocking question answer requires evidence_refs"
                 )
+            _check_conflict_answer(session, question, evidence_refs)
             questions.append(
                 replace(
                     question,
@@ -151,6 +154,7 @@ class ResearchExplorationService:
                 raise ValueError(
                     "question is no longer open"
                 )
+            _check_conflict_answer(session, question, ())
             questions.append(
                 replace(
                     question,
@@ -204,13 +208,14 @@ class ResearchExplorationService:
             status = QuestionStatus.OPEN
             answer = question.answer
             if resolve_question:
+                _check_conflict_answer(session, question, evidence_refs)
                 if not evidence_refs:
                     raise ValueError(
                         "resolved query requires evidence_refs"
                     )
                 status = QuestionStatus.ANSWERED
                 answer = summary
-            elif defer_question:
+            elif defer_question and question.conflict_hypothesis_id is None:
                 status = QuestionStatus.DEFERRED
                 answer = summary
             questions.append(
@@ -302,11 +307,59 @@ class ResearchExplorationService:
             raise ValueError(
                 "exploration finding exceeds task as_of_date"
             )
-        return replace(
+        pricing_theses = {
+            item.hypothesis_id for item in session.hypotheses
+            if item.role is HypothesisRole.THESIS and item.track is ExplorationTrack.SUITABILITY
+        }
+        for finding in round_result.structured_findings:
+            if (
+                DecisionLane.SUITABILITY in session.decision_lanes
+                and finding.suitability_dimension is SuitabilityDimension.PRICED_EXPECTATION
+                and finding.kind in (ResearchFindingKind.FACT, ResearchFindingKind.INFERENCE)
+                and not any(
+                    item.hypothesis_id in pricing_theses
+                    and item.impact in (HypothesisImpact.CONFLICT, HypothesisImpact.NO_REVERSAL)
+                    for item in finding.hypothesis_impacts
+                )
+            ):
+                raise ValueError(
+                    f"{finding.finding_id}: 定价发现须在适配性主假设上说明替代解释是否改变选择："
+                    "未决且翻转用 conflict，不翻转用 no_reversal，并写明依据"
+                )
+        updated = replace(
             session,
             rounds=(*session.rounds, round_result),
             updated_at=_now(),
         )
+        for impact, refs in _impact_sources(round_result):
+            if impact.impact is not HypothesisImpact.CONFLICT:
+                continue
+            if not refs or not set(refs).issubset(round_result.evidence_refs):
+                raise ValueError("conflict requires evidence recorded in the round")
+            hypothesis = next(item for item in updated.hypotheses if item.hypothesis_id == impact.hypothesis_id)
+            if impact.rationale in hypothesis.unresolved_conflicts:
+                continue
+            updated = self.add_question(
+                updated,
+                ExplorationQuestion(
+                    question_id=f"conflict:{hypothesis.hypothesis_id}:{uuid4()}",
+                    text=impact.rationale,
+                    reason=hypothesis.statement,
+                    blocking=True,
+                    track=hypothesis.track,
+                    evidence_refs=refs,
+                ),
+            )
+            updated = self.update_hypothesis(
+                updated,
+                replace(
+                    hypothesis,
+                    status=HypothesisStatus.ACTIVE,
+                    unresolved_conflicts=(*hypothesis.unresolved_conflicts, impact.rationale),
+                ),
+                reason=impact.rationale,
+            )
+        return updated
 
     def update_hypothesis(
         self,
@@ -326,6 +379,8 @@ class ResearchExplorationService:
                 continue
             found = True
             previous_status = current.status
+            for conflict in set(current.unresolved_conflicts) - set(hypothesis.unresolved_conflicts):
+                _require_resolution(session, hypothesis, conflict, reason)
             hypotheses.append(hypothesis)
         if not found:
             hypotheses.append(hypothesis)
@@ -358,6 +413,9 @@ class ResearchExplorationService:
             raise ValueError(
                 "at least one exploration round is required"
             )
+        review = session.conflict_review()
+        if review["gaps"]:
+            raise ValueError(f"hypothesis conflicts remain unresolved: {review}")
         blocking_open = [
             item.question_id
             for item in session.questions
@@ -421,16 +479,6 @@ class ResearchExplorationService:
                 "theses lack falsification conditions: "
                 f"{missing_falsification}"
             )
-        unresolved_conflicts = [
-            item.hypothesis_id
-            for item in session.hypotheses
-            if item.unresolved_conflicts
-        ]
-        if unresolved_conflicts:
-            raise ValueError(
-                "hypothesis conflicts remain unresolved: "
-                f"{unresolved_conflicts}"
-            )
         counterarguments = [
             item
             for item in session.hypotheses
@@ -472,6 +520,87 @@ class ResearchExplorationService:
             "FinalDecisionReportService so structural and Markdown "
             "review cannot be bypassed"
         )
+
+
+def _impact_sources(
+    round_result: ResearchExplorationRound,
+) -> Iterator[tuple[HypothesisImpactRecord, tuple[str, ...]]]:
+    for finding in round_result.structured_findings:
+        for impact in finding.hypothesis_impacts:
+            yield impact, finding.evidence_refs
+    for impact in round_result.hypothesis_impacts:
+        yield impact, round_result.evidence_refs
+
+
+def _resolution_evidence(
+    session: ResearchExplorationSession,
+    hypothesis_id: str,
+    conflict: str,
+) -> Iterator[tuple[HypothesisImpact, str]]:
+    prior_refs: set[str] = set()
+    start = 0
+    for index, recorded in enumerate(session.rounds):
+        for impact, refs in _impact_sources(recorded):
+            if (
+                impact.hypothesis_id == hypothesis_id
+                and impact.impact is HypothesisImpact.CONFLICT
+                and impact.rationale == conflict
+            ):
+                prior_refs.update(refs)
+                start = index + 1
+    for recorded in session.rounds[start:]:
+        for finding in recorded.structured_findings:
+            if finding.kind not in (ResearchFindingKind.FACT, ResearchFindingKind.INFERENCE):
+                continue
+            if finding.source_tier in (EvidenceTier.UNKNOWN, EvidenceTier.USER_CONTEXT):
+                continue
+            for impact in finding.hypothesis_impacts:
+                if impact.hypothesis_id == hypothesis_id and impact.impact in (
+                    HypothesisImpact.SUPPORTS, HypothesisImpact.WEAKENS, HypothesisImpact.REJECTS
+                ):
+                    for ref in set(finding.evidence_refs).intersection(recorded.evidence_refs) - prior_refs:
+                        yield impact.impact, ref
+
+
+def _check_conflict_answer(
+    session: ResearchExplorationSession,
+    question: ExplorationQuestion,
+    refs: tuple[str, ...],
+) -> None:
+    hypothesis_id = question.conflict_hypothesis_id
+    if hypothesis_id is None:
+        return
+    valid = {ref for _, ref in _resolution_evidence(session, hypothesis_id, question.text)}
+    if not refs or not set(refs).issubset(valid):
+        raise ValueError("冲突不能延期关闭；先记录针对该假设的新发现，再引用其裁决证据回答")
+
+
+def _require_resolution(
+    session: ResearchExplorationSession,
+    hypothesis: ResearchHypothesis,
+    conflict: str,
+    reason: str,
+) -> None:
+    if reason == "Hypothesis reassessed." or hypothesis.status is HypothesisStatus.ACTIVE:
+        raise ValueError("清除未决冲突须说明裁决理由并重新评价假设")
+    question = next((
+        item for item in reversed(session.questions)
+        if item.conflict_hypothesis_id == hypothesis.hypothesis_id and item.text == conflict
+    ), None)
+    cited = set(_hypothesis_evidence(hypothesis))
+    if question is not None:
+        if question.status is not QuestionStatus.ANSWERED:
+            raise ValueError(f"须先用证据回答冲突问题 {question.question_id}，延期不代表裁决")
+        cited.intersection_update(question.evidence_refs)
+    expected = {
+        HypothesisStatus.SUPPORTED: HypothesisImpact.SUPPORTS,
+        HypothesisStatus.WEAKENED: HypothesisImpact.WEAKENS,
+        HypothesisStatus.REJECTED: HypothesisImpact.REJECTS,
+    }[hypothesis.status]
+    for impact, ref in _resolution_evidence(session, hypothesis.hypothesis_id, conflict):
+        if impact is expected and ref in cited:
+            return
+    raise ValueError("裁决须引用已入账、针对该假设的新发现，不能只删除冲突")
 
 
 def _require_exploring(session: ResearchExplorationSession) -> None:

@@ -10,6 +10,33 @@ from src.data_src.total_return_bars import (
 
 
 class ForwardAdjustedBarsTest(unittest.TestCase):
+    def test_third_source_cannot_hide_same_rights_conflicts_after_preview(self):
+        from src.data_access.service import _comparison_metadata
+        from src.data_access import DATASET_STOCK_TOTAL_RETURN_BARS
+
+        selected, records = [], []
+        for day in range(2, 15):
+            for source, basis, preclose in (("a", "hfq_factor", 99.95), ("b", "qfq_factor", 100.05),
+                                            ("c", "split_adjusted_price", 100)):
+                row = {"source": source, "trade_date": f"2026-07-{day:02}", "close": 100, "preclose": preclose,
+                       "raw": {"return_reference": {"date": f"2026-07-{day-1:02}", "close": 100, "basis": basis}}}
+                records.append(row)
+                if source == "a":
+                    selected.append(dict(row))
+        metadata = _comparison_metadata(records, DATASET_STOCK_TOTAL_RETURN_BARS, selected)
+        self.assertEqual(len(metadata["source_conflicts"]), 10)
+        self.assertEqual(metadata["source_conflict_count"], 13)
+        last = forward_adjusted_bars(selected)[-1]
+        self.assertEqual(last["price_basis"], "unavailable")
+        self.assertEqual(last["return_link"]["comparison"], "conflict")
+
+    def test_old_cache_and_mismatched_price_units_are_not_linked(self):
+        anchor = {"trade_date": "2026-07-01", "close": 100}
+        row = {"trade_date": "2026-07-02", "close": 10, "source": "sina_us:qfq_preclose", "preclose": 10}
+        self.assertEqual(forward_adjusted_bars([anchor, row])[-1]["price_basis"], "unavailable")
+        row["raw"] = {"return_reference": {"date": anchor["trade_date"], "close": 10, "basis": "qfq_factor"}}
+        self.assertEqual(forward_adjusted_bars([anchor, row])[-1]["price_basis"], "unavailable")
+
     def test_missing_preclose_falls_back_to_previous_close(self):
         records = [
             {"trade_date": "2026-07-01", "close": 2.0, "preclose": 1.9},
@@ -23,6 +50,7 @@ class ForwardAdjustedBarsTest(unittest.TestCase):
         self.assertAlmostEqual(bars[1]["close"], 1.0)
         self.assertAlmostEqual(bars[0]["close"], 0.98)
         self.assertEqual(bars[2]["return_reference"], "previous_close")
+        self.assertEqual(bars[2]["price_basis"], "price")
         self.assertEqual(bars[1]["return_reference"], "exchange_preclose")
 
 

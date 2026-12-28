@@ -18,6 +18,7 @@ from src.research_contracts import (
     ResearchDecisionBrief,
     ResearchHorizon,
 )
+from src.sector_state.transmission import is_sector_ref, matches_sector
 
 from .exploration_models import (
     ExplorationStatus,
@@ -91,7 +92,7 @@ class SuitabilityAssessmentService:
     ) -> SuitabilityAssessment:
         self._validate_identity(session, decision_brief)
         policy = self.resolve_policy(session.task.profile_id)
-        findings = tuple(
+        recorded_findings = tuple(
             finding
             for round_result in session.rounds
             for finding in round_result.structured_findings
@@ -102,6 +103,7 @@ class SuitabilityAssessmentService:
             for round_result in session.rounds
             for ref in round_result.evidence_refs
         )
+        findings, sector_limits = _check_sector_sources(session, recorded_findings)
         blocks = {
             dimension: tuple(
                 block
@@ -174,6 +176,7 @@ class SuitabilityAssessmentService:
             )
         )
         limitations = _merge_texts(
+            sector_limits,
             *(
                 block.limitations
                 for block in all_blocks
@@ -373,6 +376,15 @@ class SuitabilityAssessmentService:
                 core.append("thesis_evidence_not_recorded")
             if not thesis.falsification_conditions:
                 core.append("thesis_falsification_missing")
+            if thesis.status is HypothesisStatus.SUPPORTED and session.task.profile_id not in (
+                PROFILE_EXCHANGE_FUND, PROFILE_OPEN_FUND,
+            ):
+                sector_refs = {ref for ref in thesis.supporting_evidence_refs if is_sector_ref(ref)}
+                for block in blocks[SuitabilityDimension.EXPECTED_RETURN_SOURCE]:
+                    if _has_decision_evidence((block,)):
+                        sector_refs.difference_update(block.evidence_refs)
+                if sector_refs:
+                    core.append("sector_transmission_unverified")
             if thesis.unresolved_conflicts:
                 core.append("thesis_conflicts_unresolved")
         if counterargument is None:
@@ -659,6 +671,41 @@ def default_suitability_policies(
     )
 
 
+def _check_sector_sources(
+    session: ResearchExplorationSession, findings: tuple[ResearchFinding, ...],
+) -> tuple[tuple[ResearchFinding, ...], tuple[str, ...]]:
+    if session.task.profile_id in (PROFILE_EXCHANGE_FUND, PROFILE_OPEN_FUND):
+        return findings, ()
+    eligible = []
+    limits = []
+    for finding in findings:
+        if finding.suitability_dimension is not SuitabilityDimension.EXPECTED_RETURN_SOURCE:
+            eligible.append(finding)
+            continue
+        comparison = finding.sector_transmission
+        sector_refs = tuple(ref for ref in finding.evidence_refs if is_sector_ref(ref))
+        if comparison is None:
+            if sector_refs:
+                limits.append("行业档案不能直接证明个股回报，需另核终端采用、买方付款、成本、归母利润及稀释每股收益。")
+                continue
+        else:
+            cutoff = min(session.task.as_of_date, finding.as_of_date)
+            if not all(matches_sector(ref, comparison.sector_id, cutoff) for ref in sector_refs):
+                limits.append("引用的行业档案与对照行业或截止日不符。")
+                continue
+            if comparison.asset_id != session.task.asset_id or finding.subject_asset_id not in (None, comparison.asset_id):
+                limits.append("行业传导证据不属于目标公司，不能据此判断其每股所得。")
+                continue
+            review = comparison.review(cutoff)
+            limits.extend(review["counter_evidence"])
+            limits.append(review["limitation"])
+            if not review["can_support_realized_growth"]:
+                limits.extend(review["next_actions"])
+                continue
+        eligible.append(finding)
+    return tuple(eligible), tuple(limits)
+
+
 def _select_thesis(
     session: ResearchExplorationSession,
 ) -> ResearchHypothesis | None:
@@ -768,6 +815,13 @@ def _hypothesis_block(
     )
     if not evidence_refs or not all_recorded:
         return None
+    resolutions = tuple(
+        f"原分歧：{item.text} 裁决：{item.answer}"
+        for item in session.questions
+        if item.conflict_hypothesis_id == hypothesis.hypothesis_id
+        and item.status is QuestionStatus.ANSWERED
+        and item.text not in hypothesis.unresolved_conflicts
+    )
     limitations = _merge_texts(
         tuple(
             f"证伪条件：{item}"
@@ -784,7 +838,7 @@ def _hypothesis_block(
     ) or ("假设未记录证伪条件或预期观察。",)
     return SuitabilityClaimBlock(
         claim_id=claim_id,
-        text=hypothesis.statement,
+        text=" ".join((hypothesis.statement, *(" ".join(item.splitlines()) for item in resolutions))),
         kind=SuitabilityClaimKind.INFERENCE,
         state=SuitabilityClaimState(
             hypothesis.status.value

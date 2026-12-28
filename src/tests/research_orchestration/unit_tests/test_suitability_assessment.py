@@ -1,6 +1,8 @@
 import unittest
 from dataclasses import replace
 
+from src.sector_state.transmission import SectorComparison, SectorTransmission
+
 from src.research_orchestration import (
     EvidenceTier,
     ExplorationQuestion,
@@ -41,6 +43,65 @@ from src.research_contracts import (
 class SuitabilityAssessmentTest(unittest.TestCase):
     def setUp(self):
         self.service = SuitabilityAssessmentService()
+
+    def test_sector_growth_cannot_substitute_for_stock_return_evidence(self):
+        session = _session(PROFILE_ORDINARY_COMPANY, SuitabilityInputKind.COMPANY_FUNDAMENTALS)
+        original = session.rounds[0]
+        source, *others = original.structured_findings
+        sector = "sector:sw:801730"
+        asset = session.task.asset_id
+        comparisons = (
+            SectorComparison("adoption", sector, "新增装机", "GW", 78.42, 102.48, "2024-08-31", "ref:adoption"),
+            SectorComparison("buyer_payment", asset, "采购实付", "万元", 100, 120, "2024-08-31", "ref:buyer", "采购方"),
+            SectorComparison("cost", asset, "营业成本", "万元", 80, 90, "2024-08-31", "ref:cost"),
+            SectorComparison("attributable_profit", asset, "归母利润", "万元", 10, 12, "2024-08-31", "ref:profit"),
+            SectorComparison("diluted_eps", asset, "稀释每股收益", "元/股", 1, 1.1, "2024-08-31", "ref:eps"),
+        )
+        complete = SectorTransmission(sector, asset, "2024-01-01", "2024-06-30", comparisons)
+
+        def assess(comparison, *, independent=False, relies_on_sector=False, sector_ref=sector):
+            refs = (sector_ref, *(item.evidence_ref for item in comparison.comparisons)) if comparison else (sector_ref,)
+            claim = replace(source, finding_id="sector-growth", text="装机增加带来每股增长", evidence_refs=refs,
+                            sector_transmission=comparison)
+            remaining = original.structured_findings if independent else others
+            updated = replace(original, structured_findings=(claim, *remaining), evidence_refs=(*original.evidence_refs, *refs))
+            thesis, counter = session.hypotheses
+            if relies_on_sector:
+                thesis = replace(thesis, supporting_evidence_refs=(sector,))
+            trial = replace(session, rounds=(updated,), hypotheses=(thesis, counter))
+            restored = ResearchExplorationSession.from_dict(trial.to_dict())
+            return self.service.assemble(session=restored, decision_brief=_brief(restored))
+
+        for comparison in (
+            None, replace(complete, comparisons=comparisons[1:]),
+            replace(complete, comparisons=tuple(item for item in comparisons if item.stage != "buyer_payment")),
+            replace(complete, comparisons=tuple(item for item in comparisons if item.stage != "cost")),
+            replace(complete, asset_id="another-company"),
+            replace(complete, comparisons=(*comparisons[:-1], replace(comparisons[-1], published_on="2026-08-24"))),
+        ):
+            with self.subTest(comparison=comparison):
+                blocked = assess(comparison)
+                self.assertEqual(blocked.action, SuitabilityAction.INSUFFICIENT)
+                self.assertFalse(blocked.expected_return_sources)
+                self.assertTrue(blocked.priced_expectations)
+        diluted = assess(replace(complete, comparisons=(*comparisons[:-1], replace(comparisons[-1], current=0.9))))
+        self.assertEqual(diluted.action, SuitabilityAction.INSUFFICIENT)
+        self.assertIn("稀释每股收益未增长", "".join(diluted.limitations))
+        self.assertEqual(assess(complete, relies_on_sector=True).action, SuitabilityAction.CONSIDER)
+        for ref in ("sector-archive:801120:2024-08-31:sample", "sector_archive:801730:2026-08-24"):
+            self.assertEqual(assess(complete, sector_ref=ref).action, SuitabilityAction.INSUFFICIENT)
+        self.assertEqual(assess(None, sector_ref="sector-archive:801730:2026-08-23:sample").action,
+                         SuitabilityAction.INSUFFICIENT)
+        with self.assertRaisesRegex(ValueError, "evidence_refs"):
+            replace(source, sector_transmission=complete)
+        for buyer in (replace(comparisons[1], buyer=None), replace(comparisons[1], subject_id="other"),
+                      replace(comparisons[1], evidence_ref="sector_archive:801730:2024-08-31")):
+            substituted = replace(complete, comparisons=(comparisons[0], buyer, *comparisons[2:]))
+            self.assertEqual(assess(substituted).action, SuitabilityAction.INSUFFICIENT)
+        independent = assess(None, independent=True)
+        self.assertEqual(independent.action, SuitabilityAction.CONSIDER)
+        self.assertEqual(len(independent.expected_return_sources), 1)
+        self.assertIn("sector_transmission_unverified", assess(None, independent=True, relies_on_sector=True).assembly_gaps)
 
     def test_representative_stock_etf_and_open_fund_can_be_considered(self):
         cases = (

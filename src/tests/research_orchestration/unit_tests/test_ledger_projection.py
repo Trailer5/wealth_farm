@@ -8,12 +8,14 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from src.research_contracts import (
+    PROFILE_ORDINARY_COMPANY,
     ActionType,
     ClaimComparison,
     DecisionLane,
     PositionState,
     ProbabilityInterval,
     QuantityRuleKind,
+    ResearchHorizon,
     TriggerKind,
 )
 from src.research_ledger import (
@@ -22,30 +24,45 @@ from src.research_ledger import (
     SQLiteResearchLedgerRepository,
 )
 from src.research_orchestration import (
+    EntryPlanService,
+    EntryPlanStatus,
+    EvidenceTier,
     FinalDecisionLedgerRecorder,
     FinalDecisionOutcome,
     FinalDecisionReportAssemblyService,
     FinalDecisionReportRenderer,
     FinalDecisionReportService,
     FinalDecisionResearchReport,
+    HypothesisImpact,
+    HypothesisImpactRecord,
+    HypothesisStatus,
     LedgerRecordingStatus,
     PositionAction,
+    ResearchExplorationService,
+    ResearchFindingKind,
+    SuitabilityAction,
+    SuitabilityAssessmentService,
+    SuitabilityDimension,
+    SuitabilityInputKind,
     final_report_source_ref,
     project_final_decision,
 )
 from src.research_orchestration.final_decision_models import (
     final_decision_report_id,
 )
+from src.research_orchestration.correction_review import review_correction
 from src.research_orchestration.sqlite_repository import (
     SQLiteResearchWorkflowRepository,
 )
 from src.research_visualization import ReportArtifactService
 from src.tests.research_orchestration.unit_tests.test_final_decision_report import (
     AS_OF,
+    EVIDENCE_URL,
     _FakePortfolioRisk,
     _inputs,
     _namespace,
 )
+from src.tests.research_orchestration.unit_tests.test_suitability_assessment import _brief, _session
 
 
 class FinalDecisionProjectionTest(unittest.TestCase):
@@ -95,10 +112,18 @@ class FinalDecisionProjectionTest(unittest.TestCase):
         )
 
         self.assertIsNone(self._project(watch).views[0].claim)
+        self.assertEqual(self._project(watch).actions, ())
         self.assertIsNone(self._project(benchmark=None).views[0].claim)
         self.assertIsNotNone(
             self._project(watch).views[0].settlement_rule
         )
+
+    def test_no_buy_from_stale_timing_after_reassessment(self):
+        for outcome in (FinalDecisionOutcome.SUITABILITY_AVOID, FinalDecisionOutcome.SUITABILITY_INSUFFICIENT):
+            for timing in (FinalDecisionOutcome.TIMING_WAIT, FinalDecisionOutcome.TIMING_STAGE, FinalDecisionOutcome.TIMING_ACT):
+                with self.subTest(outcome=outcome, timing=timing):
+                    report = _with_outcomes(self.report, suitability=outcome, timing=timing)
+                    self.assertEqual(self._project(report).actions, ())
 
     def test_avoid_without_timing_records_only_the_view(self):
         avoid = _with_outcomes(
@@ -182,7 +207,7 @@ class FinalDecisionLedgerRecordingTest(unittest.TestCase):
     def tearDown(self):
         self.temp_dir.cleanup()
 
-    def _publish(self, ledger):
+    def _publish(self, ledger, inputs=None):
         recorder = FinalDecisionLedgerRecorder(
             ledger=ledger,
             publications=SimpleNamespace(
@@ -196,7 +221,120 @@ class FinalDecisionLedgerRecordingTest(unittest.TestCase):
             ),
             ledger_recorder=recorder,
         )
-        return service.assemble_and_publish(**_inputs()), recorder
+        return service.assemble_and_publish(**(inputs or _inputs())), recorder
+
+    def _explore_pricing(self, impact):
+        inputs = _inputs()
+        sample = _session(PROFILE_ORDINARY_COMPANY, SuitabilityInputKind.COMPANY_FUNDAMENTALS)
+        task = replace(sample.task, asset_id="stock:test", as_of_date=AS_OF, horizon=ResearchHorizon.LONG)
+        service = ResearchExplorationService()
+        session = service.start(
+            session_id="session:test", task=task, baseline_path=Path(inputs["handoff"].report_path),
+            user_id="user:test", workflow_run_id="workflow:test", handoff_id="handoff:test",
+            decision_brief_id="brief:test", decision_lanes=sample.decision_lanes,
+            questions=sample.questions,
+            hypotheses=tuple(replace(item, supporting_evidence_refs=(EVIDENCE_URL,), counterevidence_refs=())
+                             for item in sample.hypotheses),
+        )
+        rationale = ("两种基年均可参与，差异只影响余量。" if impact is HypothesisImpact.NO_REVERSAL
+                     else "换基年使参与变成放弃；哪种单位成本可持续？")
+        original = sample.rounds[0]
+        findings = []
+        for item in original.structured_findings:
+            if item.suitability_dimension is SuitabilityDimension.PRICED_EXPECTATION:
+                item = replace(item, text=rationale, limitations=(rationale,),
+                               hypothesis_impacts=(HypothesisImpactRecord("thesis", impact, rationale),))
+            findings.append(replace(item, evidence_refs=(EVIDENCE_URL,), source_tier=EvidenceTier.PRIMARY))
+        session = service.add_round(session, replace(
+            original, structured_findings=tuple(findings), findings=tuple(item.text for item in findings),
+            evidence_refs=(EVIDENCE_URL,),
+        ))
+        inputs.update(session=session, decision_brief=_brief(session))
+        return inputs
+
+    def _assess(self, inputs):
+        assessment = SuitabilityAssessmentService().assemble(
+            session=inputs["session"], decision_brief=inputs["decision_brief"]
+        )
+        inputs["suitability"] = assessment
+        for name in ("entry_plan", "position_plan"):
+            inputs[name] = _namespace(inputs[name], suitability_assessment_id=assessment.assessment_id)
+        return assessment
+
+    def test_text_only_or_unresolved_reversal_cannot_publish(self):
+        with self.assertRaisesRegex(ValueError, "finding:priced-expectation"):
+            self._explore_pricing(HypothesisImpact.SUPPORTS)
+        inputs = self._explore_pricing(HypothesisImpact.CONFLICT)
+        with self.assertRaisesRegex(ValueError, "换基年"):
+            ResearchExplorationService().mark_ready(inputs["session"])
+        self.assertIs(self._assess(inputs).action, SuitabilityAction.INSUFFICIENT)
+        with self.assertRaisesRegex(ValueError, "not ready"):
+            self._publish(self.ledger, inputs)
+        self.assertEqual(self.attestations, [])
+        self.assertFalse(self.ledger.list_entries(user_id="user:test"))
+        self.assertFalse(list(self.root.glob("*完整决策报告*")))
+
+    def test_non_reversal_can_publish_without_inventing_personal_budget(self):
+        inputs = self._explore_pricing(HypothesisImpact.NO_REVERSAL)
+        inputs["session"] = ResearchExplorationService().mark_ready(inputs["session"])
+        assessment = self._assess(inputs)
+        self.assertIs(assessment.action, SuitabilityAction.CONSIDER)
+        self.assertTrue(assessment.expected_return_sources)
+        self.assertIn("余量", assessment.priced_expectations[0].limitations[0])
+        result, _ = self._publish(self.ledger, inputs)
+        self.assertTrue(result.review.passed, result.review.findings)
+        self.assertEqual(result.ledger.status, LedgerRecordingStatus.RECORDED)
+        (action,) = self.attestations[0].judgements.actions
+        self.assertIs(action.trigger.kind, TriggerKind.CONDITIONAL)
+        self.assertIs(action.quantity_rule.kind, QuantityRuleKind.UNAVAILABLE)
+
+    def test_resolved_reversal_publishes_recomputed_view_without_buy(self):
+        inputs = self._explore_pricing(HypothesisImpact.CONFLICT)
+        service = ResearchExplorationService()
+        session = inputs["session"]
+        original = session.rounds[0]
+        resolution = "低成本源自一次性补贴，重算后不参与。"
+        reference = "https://official.example/costs"
+        finding = replace(
+            original.structured_findings[0], finding_id="costs", text=resolution,
+            kind=ResearchFindingKind.FACT, evidence_refs=(reference,),
+            suitability_dimension=None, suitability_input_kind=None,
+            hypothesis_impacts=(HypothesisImpactRecord("thesis", HypothesisImpact.REJECTS, resolution),),
+        )
+        session = service.add_round(session, replace(
+            original, round_id="review", structured_findings=(finding,), evidence_refs=(reference,),
+            hypothesis_impacts=(), findings=(resolution,),
+        ))
+        session = service.answer_question(session, question_id=session.questions[-1].question_id,
+                                          answer=resolution, evidence_refs=(reference,))
+        with self.assertRaisesRegex(ValueError, "换基年"):
+            service.mark_ready(session)
+        thesis = replace(session.hypotheses[0], unresolved_conflicts=(), counterevidence_refs=(reference,))
+        with self.assertRaisesRegex(ValueError, "新发现"):
+            service.update_hypothesis(session, replace(thesis, status=HypothesisStatus.SUPPORTED), reason=resolution)
+        session = service.update_hypothesis(session, replace(thesis, status=HypothesisStatus.REJECTED), reason=resolution)
+        inputs["session"] = service.mark_ready(session)
+        self.assertIn("换基年", session.questions[-1].text)
+        self.assertEqual(session.hypothesis_history[-1].reason, resolution)
+        self.assertIs(self._assess(inputs).action, SuitabilityAction.AVOID)
+        narrative = inputs["narrative"]
+        citation = replace(narrative.evidence_citations[0], reference_id=reference, url=reference, title="成本披露")
+        inputs["narrative"] = replace(narrative, evidence_citations=(*narrative.evidence_citations, citation))
+        blocked, _ = self._publish(self.ledger, inputs)
+        self.assertIn("suitability_entry_mismatch", {item.code for item in blocked.review.findings})
+        self.assertFalse(self.attestations)
+        inputs["entry_plan"] = EntryPlanService().assemble(
+            session=inputs["session"], suitability=inputs["suitability"], decision_brief=inputs["decision_brief"]
+        )
+        self.assertIs(inputs["entry_plan"].status, EntryPlanStatus.NOT_APPLICABLE)
+        inputs["position_plan"] = _namespace(inputs["position_plan"], entry_plan_id=inputs["entry_plan"].plan_id)
+        result, _ = self._publish(self.ledger, inputs)
+        self.assertTrue(result.review.passed, result.review.findings)
+        self.assertEqual(result.ledger.status, LedgerRecordingStatus.RECORDED)
+        self.assertIn(resolution, result.markdown)
+        (entry,) = self.ledger.list_entries(user_id="user:test")
+        self.assertIs(entry.artifact.claim.comparison, ClaimComparison.UNDERPERFORM)
+        self.assertIn(reference, entry.artifact.support_refs)
 
     def test_publication_is_recorded_once_per_report(self):
         result, recorder = self._publish(self.ledger)
@@ -212,6 +350,29 @@ class FinalDecisionLedgerRecordingTest(unittest.TestCase):
             set(self.attestations[0].judgements.artifacts),
         )
         self.assertEqual(recorder.replay(), ())
+
+    def test_external_correction_targets_published_view_without_rewriting_action(self):
+        self._publish(self.ledger)
+        (publication,) = self.attestations
+        before = self.ledger.track_record(user_id=publication.user_id)
+        session = dict(session_id=publication.session_id, workflow_run_id=publication.workflow_run_id, uses=[])
+        exploration = SimpleNamespace(
+            evidence_uses=lambda context, evidence_ref: [session.copy()],
+            workflow_coordinator=SimpleNamespace(get_workflow_run=lambda run_id: SimpleNamespace(
+                user_id=publication.user_id, exploration_session_id=publication.session_id,
+                final_report_id=publication.report_id,
+            )),
+        )
+        result = review_correction(ledger=self.ledger, exploration=exploration,
+                                   context=SimpleNamespace(user_id=publication.user_id),
+                                   original_ref=EVIDENCE_URL, correction_ref="filing:restated")
+        (original,) = result["originals"]
+        (view,) = original["views"]
+        self.assertEqual(view["source_ref"], final_report_source_ref(publication.report_id))
+        self.assertEqual(view["session_id"], publication.session_id)
+        self.assertEqual(view["disposition"], "check_premises")
+        self.assertIn("原件未在", str(result["gaps"]))
+        self.assertEqual(self.ledger.track_record(user_id=publication.user_id), before)
 
     def test_failed_recording_is_replayed_from_publication(self):
         failing = SimpleNamespace(

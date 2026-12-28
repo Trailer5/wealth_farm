@@ -27,6 +27,9 @@ from src.research_contracts import (
 )
 from src.research_ledger import LedgerEntryType, LedgerScope, ResearchLedgerService
 
+from .position import PositionPlanService
+from .position_models import PositionPlan
+
 SOURCE_PREFIX = "position-guidance:"
 # Changes smaller than one percentage point keep the previous conclusion's position.
 MIN_CHANGE = Decimal("0.01")
@@ -39,9 +42,11 @@ _LABELS = {
 
 
 class PositionGuidanceService:
-    def __init__(self, *, ledger: ResearchLedgerService, master_data: MasterDataService) -> None:
+    def __init__(self, *, ledger: ResearchLedgerService, master_data: MasterDataService,
+                 position: PositionPlanService | None = None) -> None:
         self.ledger = ledger
         self.master_data = master_data
+        self.position = position
 
     def record(
         self,
@@ -58,12 +63,12 @@ class PositionGuidanceService:
         refs: tuple[str, ...] = (),
         current: Decimal | None = None,
         dry_run: bool = False,
+        position_plan: PositionPlan | None = None,
     ) -> dict[str, Any]:
         """Compare with the latest earlier recommendation, then record this one unless dry_run.
 
-        Without an earlier recommendation, ``current`` (the user's actual share now) is the baseline, so a
-        first recommendation can open or close a position. Recording again on the same date revises that
-        day's entry.
+        ``target_direction`` compares with the previous target, or actual weight on first use.
+        ``conclusion`` reports verification, not that direction. Re-recording revises the same day.
         """
 
         if not Decimal(0) <= low <= target <= high <= Decimal(1):
@@ -77,11 +82,38 @@ class PositionGuidanceService:
         asset = self.master_data.get_asset(asset_id)
         if asset is None:
             raise ValueError(f"未知标的 {asset_id}")
+        capacity = None
+        if position_plan is not None:
+            if self.position is None:
+                raise ValueError("无法复核正式仓位方案")
+            capacity = self.position.verify_capacity(
+                user_id=user_id, asset_id=asset_id, as_of_date=as_of_date, plan=position_plan,
+            )
+            if current is not None and current != position_plan.current_weight:
+                raise ValueError("当前占比与持仓快照不一致")
+            current = position_plan.current_weight
         rows = self.history(user_id=user_id, asset_id=asset_id)
         previous = next((item for item in reversed(rows) if item["as_of_date"] < as_of_date), None)
         same_day = next((item for item in rows if item["as_of_date"] == as_of_date), None)
         baseline = previous or (None if current is None else {"target": str(current), "as_of_date": None})
         action_type = _conclusion(baseline, target)
+        execution = []
+        gaps = []
+        status = "unverified"
+        if capacity is None:
+            gaps.append("给定目标尚未验证；相对上期的方向不代表可执行买卖。")
+        else:
+            assert current is not None and capacity.plan.target_weight_max is not None
+            assert capacity.plan.target_weight_min is not None
+            requested = max(Decimal(0), target * capacity.total_value - capacity.held - capacity.pending)
+            if (low < capacity.plan.target_weight_min or high > capacity.plan.target_weight_max
+                    or requested > capacity.allowed):
+                status = "blocked"
+                gaps.append("目标区间或新增量超出正式方案；暂停新增并复核目标，不自动减仓。")
+            else:
+                status = "verified"
+                if action_type is ActionType.ADD and current < low and requested > 0:
+                    execution.append(f"新增上限 {requested} {capacity.plan.currency}，须按正式方案分批和复核条件执行。")
         details = {
             "target": str(target),
             "low": str(low),
@@ -90,6 +122,8 @@ class PositionGuidanceService:
             "previous_as_of_date": previous["as_of_date"] if previous else None,
             "current": None if current is None else str(current),
             "basis": basis.strip(),
+            "budget_status": status,
+            "budget": capacity.to_dict() if capacity else None,
         }
         revision = 1 + sum(1 for item in self._all_entries(user_id, asset_id) if item["as_of_date"] == as_of_date)
         action = SettleableAction(
@@ -104,7 +138,8 @@ class PositionGuidanceService:
                 scheduled_on=as_of_date,
             ),
             quantity_rule=QuantityRule(
-                kind=QuantityRuleKind.USER_DEFINED,
+                kind=QuantityRuleKind.POSITION_PLAN if execution else QuantityRuleKind.UNAVAILABLE,
+                reference=capacity.plan.plan_id if capacity and execution else None,
                 description=json.dumps(details, ensure_ascii=False, sort_keys=True),
             ),
             settlement_rule=SettlementRule(SettlementMethod.PRICE_RELATIVE, asset_id, benchmark_id=benchmark_id),
@@ -134,9 +169,15 @@ class PositionGuidanceService:
             "previous": previous,
             "current": None if current is None else str(current),
             "revises": same_day["ledger_entry_id"] if same_day else None,
-            "conclusion": action_type.value,
-            "conclusion_label": _label(previous, current, action_type),
-            "execution": _execution(low, target, high),
+            "target_direction": action_type.value,
+            "target_direction_label": _label(previous, current, action_type),
+            "conclusion": status,
+            "conclusion_label": {"unverified": "给定目标尚未验证", "blocked": "目标受限", "verified": "目标已核验"}[status],
+            "budget_status": details["budget_status"],
+            "budget": details["budget"],
+            "execution": execution,
+            "gaps": gaps,
+            "next_actions": ["用同日持仓、在途占用和正式约束快照核算可新增量。"] if gaps else [],
             "review_on": review_on,
             "ledger_entry_id": entry_id,
             "recorded": not dry_run,
@@ -165,8 +206,11 @@ class PositionGuidanceService:
                     "target": details["target"],
                     "low": details["low"],
                     "high": details["high"],
-                    "conclusion": artifact["action_type"],
+                    "target_direction": artifact["action_type"],
+                    "conclusion": details.get("budget_status", "unverified"),
                     "basis": details["basis"],
+                    "budget_status": details.get("budget_status", "unverified"),
+                    "budget": details.get("budget"),
                     "latest_settlement": settled[-1] if settled else None,
                 }
             )
@@ -224,14 +268,3 @@ def _label(previous: dict[str, Any] | None, current: Decimal | None, action_type
     if current == 0 and action_type is ActionType.ADD:
         return "首期：建仓"
     return f"首期：{_LABELS[action_type]}（对照当前实际占比）"
-
-
-def _execution(low: Decimal, target: Decimal, high: Decimal) -> list[str]:
-    def pct(value: Decimal) -> str:
-        return f"{value * 100:.1f}%"
-
-    return [
-        f"实际占比高于 {pct(high)}：在可交易时卖出到约 {pct(target)}",
-        f"实际占比在 {pct(low)}–{pct(high)}：不动",
-        f"实际占比低于 {pct(low)}：结论为加持时买到约 {pct(target)}，否则不动",
-    ]

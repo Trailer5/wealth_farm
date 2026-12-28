@@ -42,6 +42,13 @@ class PositionAdjustmentDirection(str, Enum):
 
 @dataclass(frozen=True)
 class PositionCalculationInput:
+    """Cutoff inputs. Cash is gross of outstanding orders and separate cash commitments.
+
+    pending_buy is this asset's pending notional, included in pending_cash across
+    all assets. reserved_cash is additional earmarked cash beyond the cash floor.
+    Confirm all three (including zeroes) before increasing exposure.
+    """
+
     asset_id: str
     as_of_date: str
     subject_price: Decimal
@@ -51,11 +58,20 @@ class PositionCalculationInput:
     benchmark_volatility: Decimal | None
     evidence_refs: tuple[str, ...]
     limitations: tuple[str, ...]
+    pending_buy: Decimal | None = None
+    pending_cash: Decimal | None = None
+    reserved_cash: Decimal | None = None
 
     def __post_init__(self) -> None:
         _text(self.asset_id, "asset_id")
         date.fromisoformat(self.as_of_date)
         _positive_decimal(self.subject_price, "subject_price")
+        amounts = (self.pending_buy, self.pending_cash, self.reserved_cash)
+        if any(amount is not None for amount in amounts):
+            if not all(isinstance(amount, Decimal) and amount.is_finite() and amount >= ZERO for amount in amounts):
+                raise ValueError("pending_buy, pending_cash and reserved_cash must all be non-negative Decimals")
+            if self.pending_buy > self.pending_cash:
+                raise ValueError("pending_cash must include pending_buy")
         _unit_decimal(
             self.realized_volatility,
             "realized_volatility",
@@ -97,6 +113,10 @@ class PositionCalculationInput:
             "asset_id": self.asset_id,
             "as_of_date": self.as_of_date,
             "subject_price": str(self.subject_price),
+            **({
+                "pending_buy": str(self.pending_buy), "pending_cash": str(self.pending_cash),
+                "reserved_cash": str(self.reserved_cash),
+            } if self.pending_buy is not None else {}),
             "realized_volatility": str(
                 self.realized_volatility
             ),
@@ -122,6 +142,9 @@ class PositionCalculationInput:
                 "asset_id",
                 "as_of_date",
                 "subject_price",
+                "pending_buy",
+                "pending_cash",
+                "reserved_cash",
                 "realized_volatility",
                 "current_drawdown",
                 "timing_score_percentile",
@@ -139,6 +162,9 @@ class PositionCalculationInput:
             subject_price=Decimal(
                 str(payload["subject_price"])
             ),
+            pending_buy=_optional_decimal(payload.get("pending_buy")),
+            pending_cash=_optional_decimal(payload.get("pending_cash")),
+            reserved_cash=_optional_decimal(payload.get("reserved_cash")),
             realized_volatility=Decimal(
                 str(payload["realized_volatility"])
             ),
@@ -884,6 +910,7 @@ def _validate_available_semantics(plan: PositionPlan) -> None:
             current_notional - plan.target_notional_min,
         )
     else:
+        current_notional += plan.calculation_inputs.pending_buy or ZERO
         expected_min = max(
             ZERO,
             plan.target_notional_min - current_notional,

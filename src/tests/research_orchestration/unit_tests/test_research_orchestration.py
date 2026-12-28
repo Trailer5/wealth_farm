@@ -4,6 +4,7 @@ import tempfile
 import unittest
 from contextlib import redirect_stdout
 from dataclasses import replace
+from datetime import datetime
 from types import SimpleNamespace
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -30,6 +31,7 @@ from src.research_acceptance import (
     ResearchScenario,
     ScenarioKind,
 )
+from src.research_ledger import LedgerScope, ResearchLedgerService, SQLiteResearchLedgerRepository
 from src.research_orchestration import (
     DiscoveryOrchestrationPipeline,
     DiscoveryRunRequest,
@@ -78,6 +80,7 @@ from src.research_visualization import (
     ReportArtifactService,
 )
 from src.research_visualization.report_archive import ReportArchive
+from src.tests.research_ledger.unit_tests.test_research_ledger import _view
 
 
 class ResearchOrchestrationTest(unittest.TestCase):
@@ -675,6 +678,132 @@ class ResearchOrchestrationTest(unittest.TestCase):
                 build_parser().parse_args(["--help"])
         self.assertEqual(raised.exception.code, 0)
         self.assertIn("run-single", output.getvalue())
+
+    def test_cli_discovery_recovers_displaced_candidate_from_saved_run(self):
+        from src.tests.discovery_funnel.unit_tests.test_discovery_funnel import AS_OF, _CrossSection, _SectorData
+        from src.discovery_funnel import DiscoveryFunnelService, DiscoveryScope, SQLiteDiscoveryFunnelRepository
+
+        with tempfile.TemporaryDirectory() as directory:
+            funnel = DiscoveryFunnelService(
+                cross_section=_CrossSection(), sector_data=_SectorData(),
+                repository=SQLiteDiscoveryFunnelRepository(Path(directory) / "funnel.sqlite3"),
+            )
+            factory = Mock(return_value=SimpleNamespace(discovery_funnel=SimpleNamespace(funnel=funnel)))
+            rules = ("quality_value", "earnings_inflection")
+            runs = [
+                funnel.run(DiscoveryScope.parse("industry:801120"), as_of_date=AS_OF, strategy_ids=strategies,
+                           base_pack_count=1, history=False, allow_remote=False)
+                for strategies in (rules, (*rules, "quality_drawdown"))
+            ]
+            for run, winner, status in zip(runs, ("000004", "000005"), ("selected", "budget_limit")):
+                output = io.StringIO()
+                code = main(["discover", "--run-id", run["run_id"], "--symbols", "4,2,7,99", "--limit", "1"],
+                            container_factory=factory, stdout=output)
+                self.assertEqual(code, 0, output.getvalue())
+                members = json.loads(output.getvalue())
+                self.assertEqual(members["000004"]["selected_for_base_pack"], [winner])
+                self.assertEqual(members["000004"]["candidate"]["base_pack_status"], status)
+                self.assertTrue(members["000002"]["excluded"])
+                self.assertTrue(members["000007"]["results"]["quality_value"]["failed"])
+                self.assertIsNone(members["000007"]["candidate"])
+                self.assertEqual(members["000099"], "不在本次范围内")
+
+    def test_cli_discovery_keeps_given_leads_on_blocked_pack_and_exclusions(self):
+        from src.discovery_funnel import DiscoveryFunnelService, SQLiteDiscoveryFunnelRepository
+        from src.research_orchestration.routing_adapters import DiscoveryFunnelRunner
+        from src.tests.discovery_funnel.unit_tests.test_discovery_funnel import AS_OF, _CrossSection, _SectorData
+
+        with tempfile.TemporaryDirectory() as directory:
+            funnel = DiscoveryFunnelService(cross_section=_CrossSection(), sector_data=_SectorData(),
+                repository=SQLiteDiscoveryFunnelRepository(Path(directory) / "funnel.sqlite3"))
+            baseline = Mock()
+            baseline.run_baseline.side_effect = RuntimeError("unavailable")
+            runner = DiscoveryFunnelRunner(funnel=funnel, single_asset=baseline)
+            factory = Mock(return_value=SimpleNamespace(discovery_funnel=runner))
+            topic = {"origin": "user", "ref": "prompt:1", "mode": "replay", "leads": [
+                {"symbol": "4", "origin": "user", "ref": "prompt:winner"},
+                {"symbol": "2", "origin": "agent", "ref": "idea:bank"},
+            ]}
+            output = io.StringIO()
+            with patch("sys.stdin", io.StringIO(json.dumps(topic))):
+                code = main(["discover", "--scope", "symbols:4,2", "--topic-input-json", "-", "--as-of-date", AS_OF,
+                             "--no-history", "--no-remote", "--base-packs", "1", "--strategies", "earnings_inflection"],
+                            container_factory=factory, stdout=output)
+            self.assertEqual(code, 0, output.getvalue())
+            run = json.loads(output.getvalue())
+            pack, = run["base_packs"]
+            self.assertEqual(pack["status"], "blocked")
+            self.assertEqual(pack["topic_source"]["ref"], "prompt:winner")
+            self.assertFalse(pack["topic_source"]["autonomous"])
+            output = io.StringIO()
+            query = ["discover", "--run-id", run["run_id"], "--symbols", "2,4"]
+            self.assertEqual(main(query, container_factory=factory, stdout=output), 0)
+            members = json.loads(output.getvalue())
+            self.assertEqual(members["000004"]["topic_context"]["ref"], "prompt:1")
+            self.assertTrue(members["000002"]["excluded"])
+            self.assertEqual(members["000002"]["topic_source"]["ref"], "idea:bank")
+            self.assertFalse(members["000002"]["topic_source"]["autonomous"])
+            self.assertEqual(main([*query, "--topic-input-json", "-"], container_factory=factory,
+                                  stdout=io.StringIO(), stderr=io.StringIO()), 2)
+
+    def test_cli_sector_comparison_is_read_only_and_respects_cutoff(self):
+        factory = Mock(side_effect=AssertionError("no container for an evidence comparison"))
+        sector = "sector:sw:801730"
+        data = {"sector_id": sector, "asset_id": "asset:company", "period_start": "2024-01-01",
+                "period_end": "2024-06-30", "comparisons": [
+                    {"stage": "adoption", "subject_id": sector, "metric": "新增装机", "unit": "GW",
+                     "previous": 78.42, "current": 102.48, "published_on": "2024-08-30", "evidence_ref": "ref:adoption"},
+                    {"stage": "sample_profit", "subject_id": sector, "metric": "四家合并毛利", "unit": "亿元",
+                     "previous": 367.35, "current": 144.11, "published_on": "2024-08-31", "evidence_ref": "ref:margin"},
+                ]}
+        for day, code, expected in (("30", "801730", 0), ("31", "801730", 0), ("31", "801120", 2)):
+            output = io.StringIO()
+            with patch("sys.stdin", io.StringIO(json.dumps(data))):
+                result = main(["sector-archive", "--code", code, "--as-of-date", f"2024-08-{day}",
+                               "--transmission-json", "-"], container_factory=factory, stdout=output, stderr=io.StringIO())
+            self.assertEqual(result, expected, output.getvalue())
+            payload = json.loads(output.getvalue())
+            if expected:
+                self.assertIn("--code", payload["error"]["message"])
+                continue
+            self.assertFalse(payload["can_support_realized_growth"])
+            if day == "30":
+                self.assertEqual(payload["stages"]["sample_profit"], {"status": "not_yet_public"})
+                self.assertFalse(payload["counter_evidence"])
+            else:
+                self.assertIn("样本利润下降", payload["counter_evidence"][0])
+                self.assertIn("cost", payload["gaps"])
+
+    def test_cli_ledger_history_uses_existing_database_without_live_metadata(self):
+        factory = Mock(side_effect=AssertionError("historical read must not initialize the container"))
+        with tempfile.TemporaryDirectory() as directory:
+            database = Path(directory) / "history.sqlite3"
+            ledger = ResearchLedgerService(
+                SQLiteResearchLedgerRepository(database), clock=lambda: datetime.fromisoformat("2026-08-24T00:00:00Z")
+            )
+            (entry,) = ledger.record((_view(),), scope=LedgerScope.OBJECTIVE, user_id=None, source_ref="report:original")
+            ledger.clock = lambda: datetime.fromisoformat("2026-09-15T01:00:00Z")
+            revised = ledger.record_revision(
+                replace(_view(), view_id="view:revised"), supersedes_entry_id=entry.entry_id,
+                user_id=None, source_ref="report:revised",
+            )
+            args = ["ledger", "--db-path", str(database), "--entry-type", "view", "--subject-id", entry.subject_id,
+                    "--active-on", "2026-09-01", "--known-at"]
+            for instant, expected in (("2026-09-01T15:00:00+08:00", entry), ("2026-09-15T01:00:00Z", revised)):
+                output = io.StringIO()
+                self.assertEqual(main([*args, instant], container_factory=factory, stdout=output), 0, output.getvalue())
+                payload = json.loads(output.getvalue())
+                self.assertEqual(payload["known_at"], instant)
+                self.assertEqual(payload["active_on"], "2026-09-01")
+                (row,) = payload["entries"]
+                self.assertEqual(row["entry_id"], expected.entry_id)
+                self.assertNotIn("subject_name", row)
+            output = io.StringIO()
+            code = main(["ledger", "--verify-on", "2026-09-01", "--known-at", "2026-09-01T00:00:00Z"],
+                        container_factory=factory, stdout=output, stderr=io.StringIO())
+            self.assertEqual(code, 2)
+            self.assertIn("--known-at", output.getvalue())
+            factory.assert_not_called()
 
     def test_cli_run_single_parses_parameters_and_prints_only_path(self):
         factory = _FakeContainerFactory(

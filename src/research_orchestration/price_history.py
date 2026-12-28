@@ -84,8 +84,9 @@ class PriceHistoryService:
         rows: bool = False,
         state: bool = False,
         allow_remote: bool = True,
+        refresh: bool = False,
     ) -> dict[str, Any]:
-        """``state`` adds the last-day price state used by plan conditions (see ``price_state``)."""
+        """Refresh bypasses coverage for this window; gaps invalidate only returns crossing them."""
 
         dataset = _DATASETS.get(asset.asset_type)
         if dataset is None:
@@ -99,9 +100,11 @@ class PriceHistoryService:
                 as_of_date=end_date,
                 allow_remote=allow_remote,
                 allow_stale_on_error=True,
+                parameters={"refresh": refresh},
             )
         )
         bars = [item for item in response.records if item.get("close")]
+        gaps = response.metadata.get("return_gaps", [])
         payload: dict[str, Any] = {
             "asset": {
                 "asset_id": asset.asset_id,
@@ -117,7 +120,12 @@ class PriceHistoryService:
             "sources": list(response.sources),
             "provider_errors": response.metadata.get("provider_errors") or {},
             "source_conflict_count": response.metadata.get("source_conflict_count", 0),
+            "source_conflicts": response.metadata.get("source_conflicts", []),
+            "price_basis": response.metadata.get("price_basis"),
+            "gaps": gaps,
+            "next_actions": ["核对缺口两端的前收基准日、价格单位和除权分派，补齐行情后重查原窗口。"] if gaps else [],
             "stale": response.stale,
+            "fetched_remote": response.fetched_remote,
             "error": response.error,
         }
         payload.update(_summary(bars))
@@ -125,11 +133,13 @@ class PriceHistoryService:
             payload["state"] = price_state(bars)
         payload["notes"] = _notes(asset, payload)
         if rows:
+            anchor = gaps[-1]["to_date"] if gaps else start_date
             payload["rows"] = [
                 {
                     "date": item["trade_date"],
                     "close": item.get("unadjusted_close"),
-                    "total_return_level": round(float(item["close"]), 6),
+                    "total_return_level": (round(float(item["close"]), 6) if item["trade_date"] >= anchor else None),
+                    "return_link": item.get("return_link"),
                     "source": item.get("source"),
                 }
                 for item in bars
@@ -184,7 +194,7 @@ def price_state(bars: list[dict[str, Any]]) -> dict[str, Any]:
     else:
         missing.append(f"range_{n}")
     for n in STATE_CHANGE_WINDOWS:
-        if len(levels) > n:
+        if len(levels) > n and all(item.get("price_basis", "total_return") == "total_return" for item in bars[-n:]):
             result[f"change_{n}"] = round(levels[-1] / levels[-n - 1] - 1, 6)
         else:
             missing.append(f"change_{n}")
@@ -196,6 +206,12 @@ def _summary(bars: list[dict[str, Any]]) -> dict[str, Any]:
     if not bars:
         return {"bars": 0}
     first, last = bars[0], bars[-1]
+    if len(bars) < 2 or any(item.get("price_basis", "total_return") != "total_return" for item in bars[1:]):
+        return {
+            "bars": len(bars), "first": {"date": first["trade_date"], "close": first.get("unadjusted_close")},
+            "last": {"date": last["trade_date"], "close": last.get("unadjusted_close")},
+            "total_return": None, "max_drawdown": None, "from_high": None,
+        }
     peak = bars[0]
     worst = (0.0, first, first)
     for item in bars:
@@ -224,11 +240,12 @@ def _summary(bars: list[dict[str, Any]]) -> dict[str, Any]:
 
 def _notes(asset: Asset, payload: dict[str, Any]) -> list[str]:
     notes = [
-        "收益与回撤按复权总回报（含分红再投资）计算，close 是当日实际收盘价；区间从第一根日线收盘起算。",
+        "报价不足或存在断点，不能计算整个区间的收益和回撤。" if payload.get("total_return") is None else
+        "收益与回撤按除权参考价再投资，区间从第一根日线收盘起算，不代表实际到账。",
     ]
     if asset.market == MARKET_US:
         notes.append(
-            "美股：美元计价，不做汇率换算；日线按美东收盘后才算可得；新浪原始日线+复权因子为主、Nasdaq（只含拆股调整）交叉核对。"
+            "美股：美元计价，不做汇率换算；新浪日线和复权因子为主，Nasdaq 只含拆股调整，不能单独确认分红。"
         )
     if asset.market == MARKET_HK:
         notes.append(
@@ -237,5 +254,5 @@ def _notes(asset: Asset, payload: dict[str, Any]) -> list[str]:
     if payload.get("source_conflict_count"):
         notes.append("来源之间有收盘或日收益不一致的日期，引用单日数据前先核对。")
     if payload.get("stale"):
-        notes.append("远程获取失败，返回的是本地已有数据，可能不完整。")
+        notes.append("返回的是本地已有数据，覆盖可能不完整。")
     return notes

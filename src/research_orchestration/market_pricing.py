@@ -15,8 +15,10 @@ import statistics
 from datetime import date, timedelta
 from typing import Any, Callable, Sequence
 
-from src.fundamental_analysis.valuation_models import implied_growth, present_value
+from src.fundamental_analysis.valuation_models import earnings_value_factor, implied_growth, present_value
 from src.master_data import MARKET_HK, MARKET_US
+
+from .exploration_models import HypothesisImpact, HypothesisImpactRecord
 
 PEAK_WINDOW = 120
 BETA_WINDOW = 120
@@ -84,6 +86,7 @@ class MarketPricingService:
         fair_low: float | None = None,
         fair_high: float | None = None,
         fair_growth: tuple[float, float] | None = None,
+        earnings_comparison: dict[str, Any] | None = None,
         with_valuation: bool = True,
         allow_remote: bool = True,
     ) -> dict[str, Any]:
@@ -99,7 +102,11 @@ class MarketPricingService:
             history = self.price_history.history(
                 asset, start_date=start, end_date=end_date, rows=True, allow_remote=allow_remote
             )
-            listings[role] = (history["asset"], [row for row in history.get("rows") or () if row.get("close")])
+            if history.get("gaps"):
+                gap = history["gaps"][-1]
+                gaps.append(f"{code} 仅用 {gap['to_date']} 起的连续收益：{gap['reason']}")
+            listings[role] = (history["asset"], [row for row in history.get("rows") or ()
+                                                  if row.get("close") and row.get("total_return_level")])
         curve, model_error = None, None
         if with_valuation and self.valuation is not None:
             try:
@@ -129,7 +136,136 @@ class MarketPricingService:
         result["peer"] = listings["peer"][0] if "peer" in listings else None
         result["view_template"] = view_template(result["state"]["code"], asset, bench, result["as_of"])
         result["gaps"] = gaps + result.pop("analysis_gaps")
+        if earnings_comparison is not None:
+            comparison = compare_earnings_bases(
+                price=result["close"], as_of=result["as_of"], inputs=earnings_comparison,
+            )
+            result["earnings_comparison"] = comparison
+            result["gaps"].extend(comparison["gaps"])
         return result
+
+
+def compare_earnings_bases(*, price: float, as_of: str, inputs: dict[str, Any]) -> dict[str, Any]:
+    """Hold one quoted share, payout path and horizon fixed; vary only normalized unit earnings.
+
+    Use the quote currency and one common scale for shares, earnings and units. Each
+    base and the separate observed period need period, published_on, evidence_ref,
+    basis (adjusted_net_income or net_income), earnings and units. Unit values are
+    in hundredths of the quote currency. A crossing is not an investment decision.
+    """
+    if not isinstance(inputs, dict):
+        raise ValueError("earnings_comparison must be a JSON object")
+    cutoff = date.fromisoformat(as_of)
+    gaps: list[str] = []
+    basis = inputs.get("basis")
+    unit = inputs.get("unit")
+    if basis not in ("adjusted_net_income", "net_income") or not isinstance(unit, str) or not unit.strip():
+        raise ValueError("请指定归母盈利口径 basis (adjusted_net_income/net_income) 和业务量单位 unit")
+    path = {key: inputs.get(key) for key in ("growth", "payout", "discount_rate", "terminal_growth", "years")}
+    shares, volume = inputs.get("shares"), inputs.get("first_year_units")
+    for key, value in {"price": price, "shares": shares, "first_year_units": volume, **path}.items():
+        if value is None:
+            gaps.append(f"缺少 {key}，不能完成首年单位盈利比较")
+        elif type(value) not in (int, float) or not math.isfinite(value) or (
+            key in ("price", "shares", "first_year_units") and value <= 0
+        ):
+            raise ValueError(f"无效的定价输入：{key}")
+    factor = earnings_value_factor(**path) if all(value is not None for value in path.values()) else None
+    required = price * shares / factor if price and shares and factor else None
+    threshold = 100 * required / volume if required is not None and volume else None
+
+    def measure(row: Any, label: str) -> dict[str, Any] | None:
+        if not isinstance(row, dict) or not all(
+            isinstance(row.get(key), str) and row[key].strip() for key in ("period", "published_on", "evidence_ref")
+        ):
+            gaps.append(f"{label}缺少期间、披露日期或原件引用")
+            return None
+        if any(key in row for key in (*path, "price", "shares", "first_year_units")):
+            raise ValueError(f"{label}不能单独设置报价、股数、预测业务量或估值路径")
+        if date.fromisoformat(row["published_on"]) > cutoff:
+            gaps.append(f"{label}在报价日后披露，不能使用")
+            return None
+        if row.get("unit", unit) != unit:
+            gaps.append(f"{label}业务量单位与 {unit} 不同，不能直接比较")
+            return None
+        if row.get("basis") != basis:
+            gaps.append(f"{label}与 {basis} 口径不同，不能用收入或其他利润替代")
+            return None
+        earnings, units = row.get("earnings"), row.get("units")
+        if not all(type(value) in (int, float) and math.isfinite(value) for value in (earnings, units)) or units <= 0:
+            gaps.append(f"{label}缺少有效的同期间盈利和业务量")
+            return None
+        per_unit = earnings * 100 / units
+        return {
+            **row, "per_unit": per_unit,
+            "required_minus_per_unit": None if threshold is None else threshold - per_unit,
+        }
+
+    observed = measure(inputs.get("observed"), "实绩")
+    bases = inputs.get("bases", [])
+    if not isinstance(bases, list):
+        raise ValueError("bases must be a list of earnings observations")
+    scenarios = []
+    for index, row in enumerate(bases, 1):
+        measured = measure(row, f"基数 {index}")
+        if measured is None:
+            continue
+        if measured["earnings"] <= 0:
+            gaps.append(f"{measured['period']} 盈利非正，不适用固定分配增长模型")
+            continue
+        first = measured["earnings"] * volume / measured["units"] if volume is not None else None
+        value = first * factor / shares if first is not None and factor and shares else None
+        scenarios.append({
+            **measured, "first_year_earnings": first, "value_per_share": value,
+            "covers_price": value >= price if value is not None and price is not None else None,
+        })
+    periods = {item["period"].strip() for item in scenarios}
+    if len(periods) < 2 or len(periods) != len(scenarios):
+        gaps.append("至少需要两个有依据的不同基期，不能推定选择不变")
+    reversal = None
+    if threshold is not None and len(periods) == len(bases) and len(periods) >= 2:
+        reversal = len({item["covers_price"] for item in scenarios}) > 1
+    evidence = [*scenarios, observed] if observed else scenarios
+    if reversal is True:
+        action = "核查哪一基期可持续，未裁决前将翻转登记为 conflict"
+    elif reversal is False:
+        action = "补齐实绩后核实选择是否不变" if gaps else "说明选择不变的依据和局限，不把覆盖报价当作买入结论"
+    else:
+        action = "补齐同口径基期和模型条件后重算，不能登记为 no_reversal"
+    return {
+        "as_of": as_of, "price": price, "shares": shares, "first_year_units": volume,
+        "basis": basis, "unit": unit, "path": path, "required_first_year_earnings": required,
+        "required_per_unit": threshold, "observed": observed, "scenarios": scenarios,
+        "reversal": reversal, "gaps": gaps,
+        "evidence_refs": list(dict.fromkeys(item["evidence_ref"] for item in evidence)),
+        "next_actions": [action],
+        "note": "单位值为报价货币的百分之一。集团盈利摊到业务量，不是分部利润；跨期差额仅提示调查，不是同比增量。",
+    }
+
+
+def earnings_comparison_impact(
+    comparison: dict[str, Any], *, hypothesis_id: str, rationale: str,
+) -> HypothesisImpactRecord:
+    """Attach a reviewed price-coverage comparison to the affected thesis.
+
+    Use only when coverage determines the choice. Explain what can distinguish
+    the bases if unresolved, or why the choice holds. Include evidence_refs
+    plus the quote and model sources in the finding and its round.
+    """
+    reversal = comparison.get("reversal")
+    if not isinstance(reversal, bool) or (not reversal and comparison["gaps"]):
+        raise ValueError("缺少可比证据，不能据此登记定价结论；请先处理 gaps")
+    if not rationale.strip():
+        raise ValueError("请说明待查条件或选择不变的依据")
+    paths = "；".join(
+        f"{row['period']} 基数估值 {row['value_per_share']:.4f}（{'覆盖' if row['covers_price'] else '不覆盖'}）"
+        for row in comparison["scenarios"]
+    )
+    return HypothesisImpactRecord(
+        hypothesis_id=hypothesis_id,
+        impact=HypothesisImpact.CONFLICT if reversal else HypothesisImpact.NO_REVERSAL,
+        rationale=f"{comparison['as_of']} 报价 {comparison['price']}，{paths}。{rationale}",
+    )
 
 
 def analyse(
@@ -147,7 +283,7 @@ def analyse(
     bench_by_date = {row["date"]: row for row in bench_rows}
     rows = [(row, bench_by_date[row["date"]]) for row in asset_rows if row["date"] in bench_by_date]
     if len(rows) < MIN_SESSIONS:
-        raise ValueError(f"标的与基准共同交易日只有 {len(rows)} 个，至少需要 {MIN_SESSIONS} 个（200 日均线与高点窗口）")
+        raise ValueError(f"标的与基准共同交易日只有 {len(rows)} 个，至少需要 {MIN_SESSIONS} 个（200 日均线与高点窗口）；用 prices 核对收益缺口")
     dates = [a["date"] for a, _ in rows]
     closes = [float(a["close"]) for a, _ in rows]
     levels = [float(a["total_return_level"]) for a, _ in rows]
@@ -330,13 +466,16 @@ def growth_curve(model: dict[str, Any]) -> dict[str, Any] | None:
     }
     if "bases" in model:
         for item in model["bases"]:
+            if model.get("requested_period_end") and item.get("period_end") != model["requested_period_end"]:
+                continue
             if item.get("implied_growth") is not None:
                 debt = 0.0
                 if item["basis"] == "free_cash_flow":
                     if market.get("enterprise_value") is None or market.get("market_cap") is None:
                         continue
                     debt = float(market["enterprise_value"]) - float(market["market_cap"])
-                return {"basis": item["basis"], "label": item["label"], "base": float(item["base_value"]), "debt_adjust": debt} | common
+                return {"basis": item["basis"], "label": item["label"], "base": float(item["base_value"]),
+                    "period_end": item.get("period_end"), "debt_adjust": debt} | common
         return None
     primary = model.get("primary_basis")
     for item in model.get("implied") or ():
@@ -432,6 +571,8 @@ def _valuation(
     payload: dict[str, Any] = {"price": price}
     if curve is not None:
         payload["basis"] = curve["label"]
+        if curve.get("period_end"):
+            payload["period_end"] = curve["period_end"]
         payload["implied_growth"] = _optional(implied_growth_at(curve, price))
         payload["value_by_growth"] = {f"{g:.0%}": round(price_at_growth(curve, g), 2) for g in VALUE_GRID}
         payload["assumptions"] = {k: curve[k] for k in ("discount_rate", "terminal_growth", "years")}

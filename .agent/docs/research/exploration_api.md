@@ -40,6 +40,8 @@ execution = container.queries.execute(context, session_id=session.session_id, pl
 
 ## 3. 记一轮（`help(ResearchFinding)`、`help(ResearchExplorationRound)`）
 
+可能被更正的前提，按版引用原件并用 `hypothesis_impacts` 指向具体假设。复述当时披露用 `evidence_use="as_disclosed"`，依赖最新有效数字用 `"latest"`，用途不同拆成两条发现。若入选取决于最低增长率，可用 `growth_screen` 保留原门槛和两期原数，见 `help(ResearchFinding)`。否决时写清理由、等什么重查和什么情况推翻，保留在原假设及其变更记录中。
+
 ```python
 finding = ResearchFinding(finding_id="f-1", text="……", kind=ResearchFindingKind.FACT,
     as_of_date=session.task.as_of_date, track=ExplorationTrack.SUITABILITY,
@@ -53,6 +55,29 @@ session = container.exploration.add_round(context, session_id=session.session_id
 ```
 
 ## 4. 假设与问题
+
+若主张确实取决于单位盈利能否覆盖报价，先读 `market-pricing --earnings-comparison` 返回的 `earnings_comparison`。检查基期可比、首年业务量和分配路径有依据；若计算显示翻转且未裁决，或不翻转且比较充分，可直接生成下面要用的 `impact`：
+
+```python
+from src.research_orchestration.market_pricing import earnings_comparison_impact
+
+comparison = pricing["earnings_comparison"]
+impact = earnings_comparison_impact(comparison, hypothesis_id=thesis.hypothesis_id,
+    rationale=review_question_or_reason)
+```
+
+把 `comparison["evidence_refs"]` 连同报价、股数、预测量和路径依据放入定价发现与轮次。分列首年要求和实绩期间，说明差额需要哪些经营事实解释。比较不全先处理 `gaps`，不能把缺证写成选择不变。价格覆盖不决定选择时按下文独立判断。
+
+适配性 `priced_expectation` 事实或推断须在该发现的 `hypothesis_impacts` 中指向适配性主假设。比较后选择不变用 `HypothesisImpact.NO_REVERSAL`，在理由中说清为什么，并保留局限；只有假设或未知时如实标注，不能充作定价依据。任一发现出现未决翻转时，例如：
+
+```python
+impact = HypothesisImpactRecord(thesis.hypothesis_id, HypothesisImpact.CONFLICT,
+    "低成本若可持续则参与，若源自一次性补贴则放弃。剔除补贴后同口径单位成本是多少？")
+```
+
+把 `impact` 放进发现，随引用一起 `add_round`。返回会话的 `conflict_review()` 给出 `gaps` 和 `next_actions`；WF 已将假设转回待评、保存分歧并开阻塞问题，不另造问题。引用必须在本轮。用返回的问题 ID 取证。
+
+有裁决依据后：另记一轮事实或推断，在新发现上指向同一假设并标明支持、削弱或否定。用新引用 `answer_question` 说明裁决，再从最新假设 `replace`，保留其他分歧，更新状态及相应证据，移除**本条**已裁决分歧，调用 `update_hypothesis` 写明重算理由。仅回答问题不会解锁。
 
 以下是按需调用的接口，不是对同一个问题依次执行的脚本。回答与延期二选一；需要继续取证的问题保持开放。
 
@@ -72,6 +97,9 @@ session = container.exploration.resume_for_workflow(context, workflow_run_id=wor
 if session is None:
     raise ValueError("Check user and workflow before assembly")
 brief = container.research_state.get_decision_brief(context, asset_id=session.task.asset_id)
+review = session.conflict_review()
+if review["gaps"]:
+    print(review["gaps"], review["next_actions"])
 suitability = container.suitability.assemble(session=session, decision_brief=brief)
 entry = container.entry.assemble(session=session, suitability=suitability, decision_brief=brief)
 position = container.position.assemble(context=context, session=session, suitability=suitability,
@@ -87,6 +115,10 @@ position = container.position.assemble(context=context, session=session, suitabi
 
 ```python
 session = container.exploration.mark_ready(context, session_id=session.session_id)
+suitability = container.suitability.assemble(session=session, decision_brief=brief)
+entry = container.entry.assemble(session=session, suitability=suitability, decision_brief=brief)
+position = container.position.assemble(context=context, session=session, suitability=suitability,
+    entry_plan=entry, decision_brief=brief, calculation_inputs=calculation_inputs)
 ```
 
 用本次研究构造三个 `FinalScenarioBlock`，引用核实过的原始来源。示例变量需替换为实际值，复查日由下一次可验证的条件决定。

@@ -98,6 +98,7 @@ def bars_with_event_preclose(
             for event in ordered_events:
                 if previous.trade_date[:10] < str(event["ex_date"]) <= day:
                     preclose = ex_rights_price(preclose, event)
+        reference = {"date": previous.trade_date[:10], "close": previous.close, "basis": "xdxr"} if previous else None
         previous = bar
         if day < start_date[:10]:
             continue
@@ -106,6 +107,7 @@ def bars_with_event_preclose(
                 bar,
                 trade_date=day,
                 source=f"{bar.source}:xdxr_preclose",
+                raw={**(bar.raw or {}), "return_reference": reference},
                 preclose=preclose,
             )
         )
@@ -148,6 +150,7 @@ def bars_with_factor_preclose(
             previous_factor = factor_on(previous.trade_date[:10])
             if current_factor and previous_factor:
                 preclose = previous.close * previous_factor / current_factor
+        reference = {"date": previous.trade_date[:10], "close": previous.close, "basis": "hfq_factor"} if previous else None
         previous = bar
         if day < start_date[:10]:
             continue
@@ -156,6 +159,7 @@ def bars_with_factor_preclose(
                 bar,
                 trade_date=day,
                 source=f"{bar.source}:hfq_factor_preclose",
+                raw={**(bar.raw or {}), "return_reference": reference},
                 preclose=preclose,
             )
         )

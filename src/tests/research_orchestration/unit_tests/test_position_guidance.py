@@ -45,11 +45,12 @@ class PositionGuidanceTest(unittest.TestCase):
         first = self._record("2026-11-15", "0.05")
         cases = (("2027-02-15", "0.05", "hold"), ("2027-05-15", "0.03", "reduce"), ("2027-08-15", "0.06", "add"), ("2027-11-15", "0", "exit"))
 
-        self.assertEqual(first["conclusion_label"], "首期基准")
+        self.assertEqual(first["target_direction_label"], "首期基准")
         for as_of, target, expected in cases:
             with self.subTest(as_of):
                 result = self._record(as_of, target, review_on="2028-01-01")
-                self.assertEqual(result["conclusion"], expected)
+                self.assertEqual(result["target_direction"], expected)
+                self.assertEqual(result["conclusion"], "unverified")
         history = self.service.history(user_id="user:a", asset_id=self.amd)
         self.assertEqual([row["target"] for row in history], ["0.05", "0.05", "0.03", "0.06", "0"])
 
@@ -61,6 +62,19 @@ class PositionGuidanceTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             self._record("2026-11-15", "0.2")
 
+    def test_textual_budget_does_not_authorize_a_target(self):
+        for loss in ("未提供", "8%", "2%", "0%"):
+            result = self.service.record(
+                user_id="user:a", asset_id=self.amd, as_of_date="2026-10-28", current=Decimal("0.10"),
+                target=Decimal("0.30"), low=Decimal("0.28"), high=Decimal("0.32"), review_on="2027-02-15",
+                basis=f"集中度35%，压力跌幅含跳空40%，损失预算{loss}", dry_run=True,
+            )
+            self.assertEqual(result["budget_status"], "unverified")
+            self.assertEqual(result["conclusion_label"], "给定目标尚未验证")
+            self.assertEqual(result["execution"], [])
+            self.assertTrue(result["gaps"])
+        self.assertEqual(self.service.history(user_id="user:a", asset_id=self.amd), [])
+
     def test_due_lists_assets_past_their_review_date(self):
         self._record("2026-11-15", "0.05")
 
@@ -68,13 +82,15 @@ class PositionGuidanceTest(unittest.TestCase):
         (row,) = self.service.due(user_id="user:a", as_of_date="2027-02-15")
         self.assertEqual(row["symbol"], "AMD")
 
-    def test_first_recommendation_against_current_share_opens_a_position(self):
+    def test_first_target_compares_with_current_without_opening_a_position(self):
         result = self._record("2026-11-17", "0.02", current=Decimal("0"))
 
-        self.assertEqual(result["conclusion"], "add")
-        self.assertEqual(result["conclusion_label"], "首期：建仓")
+        self.assertEqual(result["target_direction"], "add")
+        self.assertEqual(result["execution"], [])
+        self.assertEqual(result["target_direction_label"], "首期：建仓")
         reduce = self._record("2026-11-17", "0.03", current=Decimal("0.185"))
-        self.assertEqual(reduce["conclusion"], "reduce")
+        self.assertEqual(reduce["target_direction"], "reduce")
+        self.assertEqual(reduce["execution"], [])
 
     def test_same_day_record_revises_that_day(self):
         first = self._record("2026-11-15", "0.05")

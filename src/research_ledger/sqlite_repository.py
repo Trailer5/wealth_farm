@@ -302,7 +302,7 @@ class SQLiteResearchLedgerRepository:
         return settlement, True
 
     def settled_checkpoints(self, statuses: tuple[str, ...]) -> set[tuple[str, str]]:
-        """Return entry/date pairs with any matching historical result."""
+        """Only the latest computation decides whether the checkpoint is still final."""
         placeholders = ",".join("?" for _ in statuses)
         with self._connect() as conn:
             return {
@@ -310,8 +310,12 @@ class SQLiteResearchLedgerRepository:
                 for row in conn.execute(
                     f"""
                     SELECT entry_id, checkpoint_date
-                    FROM research_ledger_settlements
-                    WHERE status IN ({placeholders})
+                    FROM (
+                        SELECT entry_id, checkpoint_date, status, ROW_NUMBER() OVER (
+                            PARTITION BY entry_id, checkpoint_date ORDER BY julianday(computed_at) DESC,
+                            computed_at DESC, settlement_id ASC
+                        ) AS version_rank FROM research_ledger_settlements
+                    ) WHERE version_rank = 1 AND status IN ({placeholders})
                     """,
                     statuses,
                 )

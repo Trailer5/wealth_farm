@@ -13,6 +13,7 @@ from src.fundamental_analysis import (
 )
 from src.fundamental_analysis.valuation_models import (
     cagr,
+    earnings_value_factor,
     implied_discount_rate,
     implied_growth,
     implied_revenue_growth,
@@ -40,6 +41,14 @@ ASSET = Asset(
 
 
 class ValuationMathTest(unittest.TestCase):
+    def test_first_distribution_does_not_grow_before_year_one(self):
+        path = dict(discount_rate=0.08, terminal_growth=0.03, years=1, payout=0.6, growth=0.2)
+        self.assertAlmostEqual(earnings_value_factor(**path), 0.6 / (0.08 - 0.03))
+        for invalid in ({"years": 0}, {"growth": -1}, {"payout": 0}, {"payout": 1.1},
+                        {"discount_rate": 0.03}, {"terminal_growth": float("nan")}):
+            with self.assertRaises(ValueError):
+                earnings_value_factor(**(path | invalid))
+
     def test_implied_growth_recovers_the_growth_used_to_price(self):
         value = present_value(100, 0.08, discount_rate=0.07, terminal_growth=0.02, years=10)
         growth = implied_growth(value, 100, discount_rate=0.07, terminal_growth=0.02, years=10)

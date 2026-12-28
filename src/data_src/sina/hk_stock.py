@@ -81,8 +81,11 @@ def bars_with_factor_preclose(
         if day > end_date[:10]:
             break
         preclose = None
+        reference = None
         if previous is not None and close:
             preclose = float(previous["c"]) * factor_on(previous["d"]) / factor_on(day)
+            reference = {"date": previous["d"], "close": float(previous["c"]),
+                         "basis": "qfq_factor" if dates and dates[0] <= previous["d"] else "price"}
         if close:
             previous = row
         if day < start_date[:10] or not close:
@@ -98,7 +101,8 @@ def bars_with_factor_preclose(
                 volume=_float(row.get("v")),
                 amount=_float(row.get("a")),
                 source=f"{source}:qfq_preclose",
-                raw={key: (None if value is None else str(value)) for key, value in row.items()},
+                 raw={**{key: (None if value is None else str(value)) for key, value in row.items()},
+                     "return_reference": reference},
                 preclose=preclose if preclose and preclose > 0 else None,
             )
         )

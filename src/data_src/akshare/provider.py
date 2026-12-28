@@ -180,14 +180,18 @@ class AkShareDataSource:
         }
         bars = []
         previous_adjusted = None
+        previous = None
         for bar in sorted(raw_bars, key=lambda item: item.trade_date):
             day = bar.trade_date[:10]
             current_adjusted = adjusted.get(day)
             preclose = None
+            reference = None
             if previous_adjusted and current_adjusted and bar.close:
                 preclose = bar.close * previous_adjusted / current_adjusted
+                reference = {"date": previous.trade_date[:10], "close": previous.close, "basis": "hfq_approximate"}
             if current_adjusted:
                 previous_adjusted = current_adjusted
+                previous = bar
             if day < start_date[:10]:
                 continue
             bars.append(
@@ -195,7 +199,7 @@ class AkShareDataSource:
                     bar,
                     trade_date=day,
                     source=f"{bar.source}:hfq_implied_preclose",
-                    raw={**bar.raw, "hfq_close": current_adjusted},
+                    raw={**bar.raw, "hfq_close": current_adjusted, "return_reference": reference},
                     preclose=preclose,
                 )
             )

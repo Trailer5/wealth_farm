@@ -9,6 +9,7 @@ import math
 import re
 from dataclasses import dataclass, field
 from datetime import date, timedelta
+from statistics import covariance
 from typing import Any
 
 from src.research_contracts import (
@@ -209,6 +210,13 @@ def risk_summary(
     )
     return {
         "window": {"start": main["start"], "end": as_of_date, "trading_days_per_year": TRADING_DAYS},
+        "common_observations": main["common_observations"],
+        "common_observations_1y": recent["common_observations"],
+        "gaps": [
+            f"{label}共同收益只有 {block['common_observations']} 期，不足 {MIN_OBSERVATIONS} 期，无法估计组合波动、相关性和风险贡献"
+            for label, block in (("近三年", main), ("近一年", recent))
+            if block["insufficient_overlap"]
+        ],
         "portfolio_volatility": round(math.sqrt(variance), 4) if variance > 0 else None,
         "portfolio_volatility_1y": round(math.sqrt(recent_variance), 4) if recent_variance > 0 else None,
         "risk_contributions": sorted(contributions, key=lambda item: -item["risk_share"]),
@@ -536,7 +544,7 @@ def covariance_matrix(
     as_of_date: str,
     window_days: int = RISK_WINDOW_DAYS,
 ) -> tuple[list[str], dict[str, dict[str, float]]]:
-    """Annualized pairwise covariance of the series with enough history in the window."""
+    """Annualized covariance on common dates; an empty matrix means insufficient history."""
 
     block = _covariance_block(
         {key: 1.0 for key in levels}, levels, as_of_date, window_days, None, frozenset(), frozenset()
@@ -583,23 +591,33 @@ def _covariance_block(
     for asset_id in weights:
         window = _window(levels.get(asset_id, {}), start, as_of_date)
         observations[asset_id] = max(len(window) - 1, 0)
-        if len(window) > MIN_OBSERVATIONS:
-            series[asset_id] = window
-        elif asset_id in zero_variance:
+        if asset_id in zero_variance:
             series[asset_id] = {}
+        elif len(window) > MIN_OBSERVATIONS:
+            series[asset_id] = window
         elif proxy_levels and asset_id in proxy_eligible:
             series[asset_id] = _window(proxy_levels, start, as_of_date)
             proxied.append(asset_id)
         else:
             excluded.append(asset_id)
-    ids = list(series)
+    histories = [set(values) for key, values in series.items() if key not in zero_variance]
+    days = sorted(set.intersection(*histories)) if histories else []
+    common_observations = max(len(days) - 1, 0)
+    insufficient_overlap = bool(histories) and common_observations < MIN_OBSERVATIONS
+    ids = [] if insufficient_overlap else list(series)
+    returns = {
+        key: [series[key][end] / series[key][begin] - 1 for begin, end in zip(days, days[1:])]
+        for key in ids if key not in zero_variance
+    }
     cov: dict[str, dict[str, float]] = {item: {} for item in ids}
     for index, left in enumerate(ids):
         for right in ids[index:]:
-            value = _pair_covariance(series[left], series[right]) or 0.0
+            value = 0.0 if left in zero_variance or right in zero_variance else covariance(returns[left], returns[right])
             cov[left][right] = cov[right][left] = value * TRADING_DAYS
     return {
         "start": start,
+        "common_observations": common_observations,
+        "insufficient_overlap": insufficient_overlap,
         "ids": ids,
         "cov": cov,
         "proxied": proxied,

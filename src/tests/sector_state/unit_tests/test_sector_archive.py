@@ -2,10 +2,12 @@ import math
 import unittest
 from datetime import date, timedelta
 from types import SimpleNamespace
+from unittest.mock import patch
 
 from src.research_contracts import Confidence
 from src.sector_data import IndustryMember, SwIndustry
 from src.sector_state import SectorArchiveService
+from src.sector_state.transmission import SectorComparison, SectorTransmission
 
 AS_OF = "2026-10-23"
 L1 = SwIndustry("801120", "食品饮料", 1, None, 6)
@@ -128,6 +130,28 @@ def _service(industry):
 
 
 class SectorArchiveTest(unittest.TestCase):
+    def test_adoption_can_rise_while_manufacturer_sample_profit_falls(self):
+        sector = "sector:sw:801730"
+        review = SectorTransmission(sector, "asset:manufacturer", "2024-01-01", "2024-06-30", (
+            SectorComparison("adoption", sector, "国内新增装机", "GW", 78.42, 102.48, "2024-08-31", "case:installations"),
+            SectorComparison("sample_profit", sector, "固定四家合并毛利", "亿元", 367.35, 144.11, "2024-08-31", "case:reports"),
+        )).review("2024-09-01")
+        self.assertAlmostEqual(review["stages"]["adoption"]["change"], 24.06)
+        self.assertAlmostEqual(review["stages"]["sample_profit"]["change"], -223.24)
+        self.assertEqual(review["gaps"], ["buyer_payment", "cost", "attributable_profit", "diluted_eps"])
+        self.assertFalse(review["can_support_realized_growth"])
+
+    def test_missing_profit_comparison_is_not_flat_earnings(self):
+        service = _service(L1)
+        financials = service.cross_section.latest_financials(AS_OF)
+        for row in financials["rows"]:
+            row["net_profit_yoy_percent"] = None
+        with patch.object(service.cross_section, "latest_financials", return_value=financials):
+            archive = service.build(AS_OF, code=L1.code, allow_remote=False)
+        self.assertEqual(archive.metrics["盈利"]["revenue_yoy"], 0.1)
+        self.assertIsNone(archive.metrics["盈利"]["net_profit_yoy"])
+        self.assertIn("净利润同比不可比", archive.assessment.label)
+
     def test_level_one_archive_has_all_dimensions(self):
         first = _service(L1).build(AS_OF, code=L1.code, allow_remote=False)
         second = _service(L1).build(AS_OF, code=L1.code, allow_remote=False)
@@ -140,6 +164,10 @@ class SectorArchiveTest(unittest.TestCase):
         self.assertEqual(assessment.subject_id, "sector:sw:801120")
         self.assertEqual(assessment.assessment_id, second.assessment.assessment_id)
         self.assertEqual(assessment.confidence, Confidence.HIGH)
+        boundary = first.to_dict()["evidence_boundary"]
+        self.assertEqual(boundary["member_financials"]["revenue_yoy"], 0.1)
+        self.assertEqual(boundary["stages"]["adoption"]["status"], "missing")
+        self.assertFalse(boundary["can_support_realized_growth"])
         self.assertIn("申万食品饮料", assessment.label)
         earnings = first.metrics["盈利"]
         self.assertEqual(earnings["members_reported"], 6)

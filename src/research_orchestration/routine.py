@@ -44,6 +44,7 @@ class RoutineService:
         guidance: Callable[[str, str], list[dict[str, Any]]] | None = None,
         debates: Callable[[str, str], dict[str, Any]] | None = None,
         calendar: Callable[[str, str], dict[str, Any]] | None = None,
+        reconsider: Callable[[str, str], dict[str, Any]] | None = None,
         political: Callable[[str, bool], dict[str, Any]] | None = None,
     ) -> None:
         self.settlement = settlement
@@ -59,6 +60,7 @@ class RoutineService:
         self.guidance = guidance
         self.debates = debates
         self.calendar = calendar
+        self.reconsider = reconsider
         self.political = political
 
     def run(
@@ -73,28 +75,29 @@ class RoutineService:
     ) -> dict[str, Any]:
         if mode not in {"inspect", "maintain"}:
             raise ValueError("mode must be inspect or maintain")
-        valid = {"calendar", "settlement", "strategies", "events", "political", "guidance", "debates", "market", "macro", "theses", "review"}
+        read_only = {"calendar", "reconsider"}
+        valid = read_only | {"settlement", "strategies", "events", "political", "guidance", "debates", "market", "macro", "theses", "review"}
         if only is not None and (not only or set(only) - valid):
             raise ValueError("unknown or empty routine step selection")
-        if mode == "inspect":
-            if only and set(only) != {"calendar"}:
-                raise ValueError("inspect only reads calendar; choose maintain for other steps")
-            gaps: list[str] = []
-            calendar = _step("全局执行日历", gaps, lambda: self.calendar(user_id, as_of_date)) if self.calendar else None
-            gaps.extend((calendar or {}).get("gaps", []))
-            return {"user_id": user_id, "as_of_date": as_of_date, "mode": mode, "writes": False,
-                    "steps": {"calendar": calendar}, "gaps": gaps,
-                    "next_actions": (calendar or {}).get("next_actions", []),
-                    "summary": ["只读巡检：未联网、未结算、未写入策略或档案。"]}
         selected = set(only) if only is not None else valid
         gaps: list[str] = []
-        steps: dict[str, Any] = {
-            "settlement": _step("结算到期判断", gaps, lambda: self.settlement.settle_due(as_of_date).to_dict())
-                          if "settlement" in selected else None,
-        }
-        if self.calendar is not None and "calendar" in selected:
-            steps["calendar"] = _step("全局执行日历", gaps, lambda: self.calendar(user_id, as_of_date))
+        steps: dict[str, Any] = {}
+        if mode == "inspect" and only and selected - read_only:
+            raise ValueError("inspect only reads calendar and reconsider; choose maintain for other steps")
+        if "calendar" in selected and (self.calendar or mode == "inspect"):
+            steps["calendar"] = _step("全局执行日历", gaps, lambda: self.calendar(user_id, as_of_date)) if self.calendar else None
             gaps.extend((steps["calendar"] or {}).get("gaps", []))
+        if "reconsider" in selected and self.reconsider is not None:
+            steps["reconsider"] = _step("否决后复查", gaps, lambda: self.reconsider(user_id, as_of_date))
+            gaps.extend((steps["reconsider"] or {}).get("gaps", []))
+        elif only and "reconsider" in selected:
+            gaps.append("否决后复查服务不可用")
+        if mode == "inspect":
+            return {"user_id": user_id, "as_of_date": as_of_date, "mode": mode, "writes": False,
+                    "steps": steps, "gaps": gaps,
+                    "next_actions": [action for step in steps.values() if step for action in step.get("next_actions", [])],
+                    "summary": ["只读巡检：未联网、未结算、未写入策略或档案。", *_reconsider_summary(steps)]}
+        steps["settlement"] = _step("结算到期判断", gaps, lambda: self.settlement.settle_due(as_of_date).to_dict()) if "settlement" in selected else None
         if self.strategies is not None and "strategies" in selected:
             steps["strategies"] = _step("策略前向跟踪", gaps, lambda: self.strategies(as_of_date, allow_remote))
         if self.events is not None and "events" in selected:
@@ -174,8 +177,15 @@ def _archive(payload: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _reconsider_summary(steps: dict[str, Any]) -> list[str]:
+    review = steps.get("reconsider")
+    if not review:
+        return []
+    return [f"否决后复查：{len(review['pending'])} 条待重估，{len(review['waiting'])} 条仍观察；不自动恢复参与。"]
+
+
 def _summary(steps: dict[str, Any]) -> list[str]:
-    lines = []
+    lines = _reconsider_summary(steps)
     calendar = steps.get("calendar")
     if calendar is not None:
         counts = calendar["counts"]
@@ -243,6 +253,7 @@ def _next_actions(steps: dict[str, Any], user_id: str, as_of_date: str) -> list[
             }
         )
     actions.extend((steps.get("calendar") or {}).get("next_actions", []))
+    actions.extend((steps.get("reconsider") or {}).get("next_actions", []))
     actions.extend(debate_next_actions(steps.get("debates")))
     for row in steps.get("guidance") or ():
         target = f"--asset-id {row['asset_id']}"

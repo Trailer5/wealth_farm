@@ -15,6 +15,7 @@ _EXACT = {
     "thesis_unresolved": "核心论文仍未完成验证。",
     "thesis_evidence_missing": "核心论文缺少支持证据。",
     "thesis_evidence_not_recorded": "核心论文证据尚未写入探索账本。",
+    "sector_transmission_unverified": "行业趋势尚不能支持这家公司的每股回报，需核实买方付款、成本、归母利润与摊薄。",
     "thesis_falsification_missing": "核心论文缺少可复核的证伪条件。",
     "thesis_conflicts_unresolved": "核心论文仍有未解决冲突。",
     "strongest_counterargument_missing": "尚未形成最强反方。",

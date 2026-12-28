@@ -2,17 +2,19 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import date, datetime
 from enum import Enum
 from pathlib import Path
 from typing import Any
 
+from src.fundamental_analysis.growth_screen import GrowthScreen
 from src.research_contracts import (
     DecisionLane,
     ResearchHorizon,
     ResearchTaskSpec,
 )
+from src.sector_state.transmission import SectorTransmission
 
 from ._decision_text import validate_texts as _unique_texts
 from .entry_models import (
@@ -93,6 +95,8 @@ class HypothesisImpact(str, Enum):
     SUPPORTS = "supports"
     WEAKENS = "weakens"
     REJECTS = "rejects"
+    CONFLICT = "conflict"
+    NO_REVERSAL = "no_reversal"
     NONE = "none"
 
 
@@ -149,6 +153,14 @@ class ExplorationQueryGap:
 
 @dataclass(frozen=True)
 class HypothesisImpactRecord:
+    """Use CONFLICT for an unresolved choice reversal, not ordinary downside.
+
+    Name the competing explanations and the observation needed to decide in rationale.
+    add_round binds the conflict to this hypothesis and opens a blocking question.
+    For a priced expectation that survives the comparison, use NO_REVERSAL and
+    explain why the choice holds. Neither classification is a recommendation.
+    """
+
     hypothesis_id: str
     impact: HypothesisImpact
     rationale: str
@@ -212,6 +224,14 @@ class ResearchFinding:
     queries by result.evidence_refs (evidence:query:<id>); third-party reports by evidence_id; baseline pack
     metrics by the pack's relative path (derived); external official web by evidence:external:* plus the
     original link in the same finding.
+
+    evidence_use: as_disclosed for the original disclosure itself, latest for a premise
+    that must be recomputed after a correction. Split mixed uses into separate findings.
+    Omit when unknown; the citation then requires manual review.
+    growth_screen optionally freezes a latest-use minimum growth rule in basis points
+    against one versioned reference, with unrounded integer amounts in a common unit.
+    sector_transmission binds a realized industry-to-company growth claim to the
+    same comparison and original references checked by sector-archive.
     """
 
     finding_id: str
@@ -237,12 +257,25 @@ class ResearchFinding:
     catalyst_window_start: str | None = None
     catalyst_window_end: str | None = None
     next_tradable_at: str | None = None
+    evidence_use: str | None = None
+    growth_screen: GrowthScreen | None = None
+    sector_transmission: SectorTransmission | None = None
 
     def __post_init__(self) -> None:
         _text(self.finding_id, "finding_id")
         _text(self.text, "text")
         date.fromisoformat(self.as_of_date)
         _unique_texts(self.evidence_refs, "evidence_refs")
+        if self.evidence_use is not None:
+            if self.evidence_use not in ("as_disclosed", "latest") or not self.evidence_refs:
+                raise ValueError("evidence_use requires evidence_refs and must be as_disclosed or latest")
+        if self.growth_screen is not None and (
+            not isinstance(self.growth_screen, GrowthScreen) or self.evidence_use != "latest" or len(self.evidence_refs) != 1
+        ):
+            raise ValueError("growth_screen needs one latest-use reference")
+        if self.sector_transmission is not None:
+            if any(item.evidence_ref not in self.evidence_refs for item in self.sector_transmission.comparisons):
+                raise ValueError("sector_transmission 原件必须在本条发现的 evidence_refs 中登记")
         _unique_texts(self.limitations, "limitations")
         _optional_text(
             self.subject_asset_id,
@@ -333,6 +366,9 @@ class ResearchFinding:
             "as_of_date": self.as_of_date,
             "track": self.track.value,
             "evidence_refs": list(self.evidence_refs),
+            **({"evidence_use": self.evidence_use} if self.evidence_use is not None else {}),
+            **({"growth_screen": asdict(self.growth_screen)} if self.growth_screen is not None else {}),
+            **({"sector_transmission": asdict(self.sector_transmission)} if self.sector_transmission else {}),
             "source_tier": self.source_tier.value,
             "hypothesis_impacts": [
                 item.to_dict()
@@ -393,6 +429,12 @@ class ResearchFinding:
             as_of_date=str(payload["as_of_date"]),
             track=ExplorationTrack(
                 payload.get("track", ExplorationTrack.GENERAL.value)
+            ),
+            evidence_use=payload.get("evidence_use"),
+            growth_screen=GrowthScreen(**payload["growth_screen"]) if payload.get("growth_screen") is not None else None,
+            sector_transmission=(
+                SectorTransmission.from_dict(payload["sector_transmission"])
+                if payload.get("sector_transmission") is not None else None
             ),
             evidence_refs=tuple(
                 str(item)
@@ -492,6 +534,12 @@ class ExplorationQuestion:
     required_capability: str | None = None
     query_ids: tuple[str, ...] = ()
     last_query_outcome: str | None = None
+
+    @property
+    def conflict_hypothesis_id(self) -> str | None:
+        if self.question_id.startswith("conflict:"):
+            return self.question_id.removeprefix("conflict:").rsplit(":", 1)[0]
+        return None
 
     def __post_init__(self) -> None:
         _text(self.question_id, "question_id")
@@ -965,6 +1013,24 @@ class ResearchExplorationSession:
             raise ValueError(
                 "exploration findings must not exceed task as_of_date"
             )
+
+    def conflict_review(self) -> dict[str, list[str]]:
+        """Inspect unresolved choices without locking. Empty gaps are not publication approval."""
+        gaps = []
+        actions = []
+        questions = {(item.conflict_hypothesis_id, item.text): item for item in self.questions}
+        for hypothesis in self.hypotheses:
+            for conflict in hypothesis.unresolved_conflicts:
+                question = questions.get((hypothesis.hypothesis_id, conflict))
+                refs = question.evidence_refs if question else hypothesis.counterevidence_refs
+                gaps.append(
+                    f"{hypothesis.hypothesis_id}：{hypothesis.statement}；分歧：{conflict}；引用：{', '.join(refs)}"
+                )
+                if question and question.status is QuestionStatus.OPEN:
+                    actions.append(f"{question.question_id}：记录独立裁决证据后回答；否则只保留条件判断")
+                else:
+                    actions.append(f"{hypothesis.hypothesis_id}：引用裁决发现并用 update_hypothesis 重新评价")
+        return {"gaps": gaps, "next_actions": actions}
 
     def unresolved_blocking_query_gaps(
         self,

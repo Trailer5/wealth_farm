@@ -12,7 +12,7 @@ from collections.abc import Sequence
 from datetime import date, timedelta
 from decimal import Decimal
 from pathlib import Path
-from typing import Callable, TextIO
+from typing import Any, Callable, TextIO
 
 from src.event_intel import SOURCES as INTEL_SOURCES, Observable, PoliticalTradeTracker, SQLiteEventIntelRepository
 from src.research_debate import PERSONAS
@@ -58,8 +58,9 @@ from src.portfolio_risk import (
 )
 from src.analog_history import ANALOG_METRICS
 from src.discovery_funnel import DEFAULT_BASE_PACKS, STRATEGIES, DiscoveryScope
-from src.research_ledger import LedgerEntryType, SQLiteResearchLedgerRepository
+from src.research_ledger import LedgerEntryType, ResearchLedgerService, SQLiteResearchLedgerRepository
 from src.research_ledger.decision_review import review_system_views
+from src.sector_state.transmission import SectorTransmission
 from src.research_routing import (
     QuestionRouter,
     RecipeRunStatus,
@@ -80,6 +81,8 @@ from .container import (
 from .models import ResearchRunRequest, ResearchRunStatus
 from .cli_help import EPILOGS
 from .agent_protocol import failure, read_json_input
+from .correction_review import review_correction
+from .reconsideration import ReconsiderationService
 from .strategy_archive import StrategyArchiveError
 from src.strategy import LifecycleState
 from .event_name_discovery import EventNameDiscoveryRunRequest
@@ -257,10 +260,21 @@ def build_parser() -> argparse.ArgumentParser:
         help="Keep unexpired, unrevised entries on this date.",
     )
     ledger.add_argument(
+        "--known-at",
+        help="Include only entries and settlements known by this ISO timestamp with timezone.",
+    )
+    ledger.add_argument(
         "--db-path",
         default="data/database/wealth_farm.sqlite3",
     )
     ledger.add_argument("--report-root", default="report")
+    correction = commands.add_parser("review-correction", help="Trace a correction to the original research and views.")
+    correction.add_argument("--correction-ref", required=True, help="Ledger revision entry ID or external version reference.")
+    correction.add_argument("--original-ref", help="Exact prior evidence reference for an external correction.")
+    correction.add_argument("--user-id", help="Also search this user's exploration history and personal views.")
+    correction.add_argument("--revised-growth", metavar="FILE", help="Revised amounts JSON file or - for stdin.")
+    correction.add_argument("--db-path", default="data/database/wealth_farm.sqlite3")
+    correction.add_argument("--report-root", default="report")
     record_view = commands.add_parser(
         "record-view",
         help="Record a falsifiable view (View JSON); metric views settle on macro series.",
@@ -362,7 +376,9 @@ def build_parser() -> argparse.ArgumentParser:
         "--state", action="store_true",
         help="Add the last-day state used by plan conditions: prior highs, moving averages, 60-day range, 5/20-day change.",
     )
-    prices.add_argument("--no-remote", action="store_true")
+    price_access = prices.add_mutually_exclusive_group()
+    price_access.add_argument("--no-remote", action="store_true")
+    price_access.add_argument("--refresh", action="store_true", help="Refetch this price window even if cached.")
     prices.add_argument("--request-id", help="Stable batch ID for checkpoint/resume with unchanged items and parameters.")
     prices.add_argument("--retry-failed", action="store_true")
     prices.add_argument(
@@ -452,6 +468,7 @@ def build_parser() -> argparse.ArgumentParser:
     guidance.add_argument("--current", help="User's actual weight now as a decimal; the baseline of a first recommendation.")
     guidance.add_argument("--as-of-date", default=date.today().isoformat())
     guidance.add_argument("--dry-run", action="store_true")
+    guidance.add_argument("--position-plan", metavar="FILE", help="Formal PositionPlan JSON for a same-day budget check.")
     guidance.add_argument(
         "--db-path",
         default="data/database/wealth_farm.sqlite3",
@@ -601,6 +618,10 @@ def build_parser() -> argparse.ArgumentParser:
     sector_archive.add_argument("--code", required=True, help="Shenwan industry code, e.g. 801120.")
     sector_archive.add_argument("--as-of-date", default=date.today().isoformat())
     sector_archive.add_argument(
+        "--transmission-json", metavar="PATH",
+        help="Check a sector-to-company comparison only (JSON path or -); no fetch or ledger write.",
+    )
+    sector_archive.add_argument(
         "--no-record",
         action="store_true",
         help="Do not record the state assessment in the ledger.",
@@ -631,6 +652,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     valuation_model.add_argument("--report-root", default="report")
     valuation_model.add_argument("--market", choices=("us",), help="us: value a US stock from SEC XBRL facts.")
+    valuation_model.add_argument("--period-end", help="US only: require this fiscal period end (YYYY-MM-DD).")
     valuation_model.add_argument("--risk-free", type=float, help="US only: 10-year yield as a decimal; default FRED DGS10.")
     discover = commands.add_parser(
         "discover",
@@ -641,6 +663,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="industry:<Shenwan code>, index:<index code>, market, or symbols:<code,...>.",
     )
     discover.add_argument("--label", help="Readable scope name, e.g. the theme a symbol list stands for.")
+    discover.add_argument("--topic-input-json", metavar="PATH", help="Scope and named leads before screening; file or - for stdin.")
     discover.add_argument("--as-of-date", default=date.today().isoformat())
     discover.add_argument("--strategies", help="Comma-separated strategy IDs; default all.")
     discover.add_argument("--base-packs", type=int, default=DEFAULT_BASE_PACKS)
@@ -649,7 +672,7 @@ def build_parser() -> argparse.ArgumentParser:
     discover.add_argument("--limit", type=int, default=20, help="Candidates printed; 0 prints all.")
     discover.add_argument("--output", help="Write the full run JSON to this path.")
     discover.add_argument("--run-id", help="Read a stored run instead of running.")
-    discover.add_argument("--symbols", help="With --run-id: per-strategy outcome of these members.")
+    discover.add_argument("--symbols", help="With --run-id: member results, rank and base-pack allocation.")
     discover.add_argument("--list-strategies", action="store_true")
     discover.add_argument(
         "--db-path",
@@ -705,6 +728,7 @@ def build_parser() -> argparse.ArgumentParser:
     pricing.add_argument("--fair-low", type=float, help="Lower end of the Agent's fair value per share.")
     pricing.add_argument("--fair-high", type=float, help="Upper end of the Agent's fair value per share.")
     pricing.add_argument("--fair-growth", help="Fair range as two growth rates low,high (0.20,0.25), converted by the valuation model.")
+    pricing.add_argument("--earnings-comparison", metavar="FILE", help="JSON file: compare unit earnings bases at the same close and payout path.")
     pricing.add_argument("--no-valuation", action="store_true", help="Skip the valuation model (funds, banks, HK).")
     pricing.add_argument("--end-date", default=date.today().isoformat())
     pricing.add_argument("--no-remote", action="store_true")
@@ -750,6 +774,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Route one structured request and run its available steps.",
     )
     run_recipe.add_argument("--request-json", required=True)
+    run_recipe.add_argument("--topic-input-json", metavar="PATH", help="Sector discovery only; see discover --help.")
     run_recipe.add_argument(
         "--discovery-input-json",
         help="Event-name discovery input for sector discovery recipes.",
@@ -946,6 +971,8 @@ def build_parser() -> argparse.ArgumentParser:
     portfolio_plan.add_argument("--user-id", required=True)
     portfolio_plan.add_argument("--as-of-date", default=date.today().isoformat())
     portfolio_plan.add_argument("--cash", type=float)
+    portfolio_plan.add_argument("--position-plan", action="append", default=[], metavar="FILE",
+                                help="Formal PositionPlan JSON, once per asset proposed for purchase.")
     portfolio_plan.add_argument("--candidate", action="append", default=[], metavar="SYMBOL[:ASSET_TYPE]")
     portfolio_plan.add_argument(
         "--record",
@@ -991,6 +1018,7 @@ def build_parser() -> argparse.ArgumentParser:
     decision_review.add_argument("--user-id", required=True)
     decision_review.add_argument("--as-of-date", default=date.today().isoformat())
     decision_review.add_argument("--cash", type=float)
+    decision_review.add_argument("--capital-json", metavar="PATH", help="Replay the same funds across alternatives; file or - for stdin.")
     decision_review.add_argument(
         "--no-calibration",
         action="store_true",
@@ -1008,6 +1036,11 @@ def build_parser() -> argparse.ArgumentParser:
         default="data/database/wealth_farm.sqlite3",
     )
     decision_review.add_argument("--report-root", default=DEFAULT_REPORT_STAGING)
+    reconsider = commands.add_parser("reconsider", help="Append a private watch, observation, review or stop; never trade.")
+    reconsider.add_argument("--user-id", required=True)
+    reconsider.add_argument("--json", required=True, dest="json_path", help="One record, file or - for stdin.")
+    reconsider.add_argument("--db-path", default="data/database/wealth_farm.sqlite3")
+    reconsider.add_argument("--report-root", default="report")
     routine = commands.add_parser(
         "routine",
         help=(
@@ -1017,7 +1050,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     routine.add_argument("--user-id", required=True)
     routine.add_argument("--mode", choices=("inspect", "maintain"), default="inspect")
-    routine.add_argument("--only", help="Comma-separated maintenance steps; inspect only supports calendar.")
+    routine.add_argument("--only", help="Comma-separated steps; inspect supports calendar,reconsider.")
     routine.add_argument("--as-of-date", default=date.today().isoformat())
     routine.add_argument("--no-remote", action="store_true")
     routine.add_argument(
@@ -1192,9 +1225,17 @@ def _main(
         if args.command == "report-archive":
             print(json.dumps(_report_archive(args), ensure_ascii=False), file=output)
             return 0
+        if args.command == "sector-archive" and args.transmission_json is not None:
+            comparison = SectorTransmission.from_dict(read_json_input(args.transmission_json))
+            if comparison.sector_id != f"sector:sw:{args.code}":
+                raise ValueError("sector_id 与 --code 不一致")
+            print(json.dumps(comparison.review(args.as_of_date), ensure_ascii=False), file=output)
+            return 0
         if args.command == "ledger" and args.explain and args.verify_on is None:
             raise ValueError("--explain requires --verify-on")
         if args.command == "ledger" and args.verify_on is not None:
+            if args.known_at is not None:
+                raise ValueError("--verify-on cannot be combined with --known-at")
             if args.user_id is not None or args.active_on is not None or args.entry_type not in (None, "view"):
                 raise ValueError("--verify-on only supports objective views; omit --user-id and --active-on")
             repository = SQLiteResearchLedgerRepository(args.db_path, read_only=True)
@@ -1217,6 +1258,11 @@ def _main(
             except sqlite3.Error as exc:
                 raise RuntimeError("Cannot read the existing research ledger; check database path and schema") from exc
             print(json.dumps(record, ensure_ascii=False), file=output)
+            return 0
+        if args.command == "ledger" and args.known_at is not None:
+            ledger = ResearchLedgerService(SQLiteResearchLedgerRepository(args.db_path, read_only=True))
+            record = _ledger_record(ledger, args)
+            print(json.dumps(record, ensure_ascii=False, sort_keys=True, default=str), file=output)
             return 0
         container = container_factory(
             db_path=args.db_path,
@@ -1345,16 +1391,7 @@ def _main(
             )
             return 0
         if args.command == "ledger":
-            record = container.ledger.track_record(
-                user_id=args.user_id,
-                entry_type=(
-                    LedgerEntryType(args.entry_type)
-                    if args.entry_type
-                    else None
-                ),
-                subject_id=args.subject_id,
-                active_on=args.active_on,
-            )
+            record = _ledger_record(container.ledger, args)
             for item in record["entries"]:
                 asset = container.master_data.get_asset(item["subject_id"])
                 if asset is not None:
@@ -1369,6 +1406,15 @@ def _main(
                 ),
                 file=output,
             )
+            return 0
+        if args.command == "review-correction":
+            payload = review_correction(
+                ledger=container.ledger, exploration=container.exploration,
+                context=container.user_space.context_for_user(args.user_id) if args.user_id is not None else None,
+                correction_ref=args.correction_ref, original_ref=args.original_ref,
+                revised_growth=read_json_input(args.revised_growth) if args.revised_growth else None,
+            )
+            print(json.dumps(payload, ensure_ascii=False, sort_keys=True), file=output)
             return 0
         if args.command == "record-view":
             payload = container.view_recorder.record(
@@ -1462,12 +1508,14 @@ def _main(
                 if asset is None:
                     raise KeyError(f"unknown asset_id {key}")
                 return container.price_history.history(asset, start_date=args.start_date, end_date=args.end_date,
-                    rows=args.rows, state=args.state, allow_remote=not args.no_remote)
+                    rows=args.rows, state=args.state, allow_remote=not args.no_remote, refresh=args.refresh)
 
             parameters = {"start_date": args.start_date, "end_date": args.end_date, "market": args.market,
                           "asset_type": args.asset_type, "rows": args.rows, "state": args.state,
                           "no_remote": args.no_remote,
                           "asset_id": args.asset_id, "symbols": args.symbols}
+            if args.refresh:
+                parameters["refresh"] = True
             payload = container.batch.run(items=targets, parameters=parameters, execute=fetch_price,
                                           request_id=args.request_id, retry_failed=args.retry_failed)
             print(json.dumps(payload, ensure_ascii=False, sort_keys=True, default=str), file=output)
@@ -1590,6 +1638,7 @@ def _main(
                 args.symbol,
                 args.as_of_date,
                 risk_free=args.risk_free,
+                period_end=args.period_end,
                 equity_risk_premium=args.erp,
                 terminal_growth=args.terminal_growth,
                 allow_remote=not args.no_remote,
@@ -1597,6 +1646,8 @@ def _main(
             print(json.dumps(payload, ensure_ascii=False, sort_keys=True, default=str), file=output)
             return 0
         if args.command == "valuation-model":
+            if args.period_end:
+                raise ValueError("--period-end 仅适用于 --market us")
             payload = container.valuation_models.run(
                 args.symbol,
                 args.as_of_date,
@@ -1666,6 +1717,7 @@ def _main(
                 fair_low=args.fair_low,
                 fair_high=args.fair_high,
                 fair_growth=tuple(float(item) for item in args.fair_growth.split(",")) if args.fair_growth else None,
+                earnings_comparison=read_json_input(args.earnings_comparison) if args.earnings_comparison else None,
                 with_valuation=not args.no_valuation,
                 allow_remote=not args.no_remote,
             )
@@ -1713,6 +1765,7 @@ def _main(
             run = container.recipe_executor.run(
                 _read_research_request(args.request_json),
                 discovery_request=discovery_request,
+                topic_input=read_json_input(args.topic_input_json) if args.topic_input_json else None,
                 cash=args.cash,
             )
             print(
@@ -1839,6 +1892,11 @@ def _main(
             )
             return 0
         if args.command == "decision-review":
+            capital = None
+            if args.capital_json is not None:
+                capital = read_json_input(args.capital_json)
+                if not isinstance(capital, dict):
+                    raise ValueError("--capital-json 需要资金情景对象，见 decision-review --help")
             payload = container.decision_review.run(
                 user_id=args.user_id,
                 as_of_date=args.as_of_date,
@@ -1847,6 +1905,7 @@ def _main(
                 allow_remote=not args.no_remote,
                 write_report=not args.no_report,
                 include_dev_seed=args.include_dev_seed,
+                capital_input=capital,
             )
             _archive_report_payload(payload, args)
             print(json.dumps(payload, ensure_ascii=False, sort_keys=True, default=str), file=output)
@@ -1956,6 +2015,11 @@ def _main(
                 return 2
             print(json.dumps(payload, ensure_ascii=False, sort_keys=True, default=str), file=output)
             return 0
+        if args.command == "reconsider":
+            container.user_space.context_for_user(args.user_id)
+            payload = ReconsiderationService(container.ledger).record(args.user_id, read_json_input(args.json_path))
+            print(json.dumps(payload, ensure_ascii=False, sort_keys=True), file=output)
+            return 0
         if args.command == "routine":
             payload = container.routine.run(
                 user_id=args.user_id,
@@ -1983,7 +2047,9 @@ def _main(
             payload = (
                 container.adjustment_proposal.run(**common)
                 if args.command == "adjustment-proposal"
-                else container.portfolio_plan.run(**common, record=args.record)
+                else container.portfolio_plan.run(
+                    **common, record=args.record, position_plans=tuple(_read_position_plan(path) for path in args.position_plan),
+                )
             )
             _archive_report_payload(payload, args)
             print(json.dumps(payload, ensure_ascii=False, sort_keys=True, default=str), file=output)
@@ -2050,6 +2116,16 @@ def _main(
 
     print(result.report_path, file=output)
     return 0
+
+
+def _ledger_record(ledger: ResearchLedgerService, args: argparse.Namespace) -> dict[str, Any]:
+    return ledger.track_record(
+        user_id=args.user_id,
+        entry_type=LedgerEntryType(args.entry_type) if args.entry_type else None,
+        subject_id=args.subject_id,
+        active_on=args.active_on,
+        **({"known_at": args.known_at} if args.known_at is not None else {}),
+    )
 
 
 def main(argv: Sequence[str] | None = None, *, container_factory=create_default_container,
@@ -2273,6 +2349,8 @@ def _discover_payload(
     args: argparse.Namespace,
 ) -> object:
     runner = container.discovery_funnel
+    if args.topic_input_json and (args.run_id or args.list_strategies):
+        raise ValueError("选题来源只能在新筛选前登记，不能覆盖已存批次或与策略列表混用")
     if args.list_strategies:
         return [item.describe() for item in STRATEGIES]
     if args.run_id:
@@ -2281,13 +2359,26 @@ def _discover_payload(
             return None
         if args.symbols:
             wanted = [item.strip().zfill(6) for item in args.symbols.split(",") if item.strip()]
-            return {symbol: run["members"].get(symbol, "不在本次范围内") for symbol in wanted}
+            candidates = {item["symbol"]: item for item in run["candidates"]}
+            return {
+                symbol: {
+                    **run["members"][symbol],
+                    "run_id": run["run_id"],
+                    "topic_context": run.get("topic_context"),
+                    "base_pack_count": run.get("base_pack_count"),
+                    "selected_for_base_pack": run["selected_for_base_pack"],
+                    "strategy_aliases": run.get("strategy_aliases", {}),
+                    "candidate": candidates.get(symbol),
+                } if symbol in run["members"] else "不在本次范围内"
+                for symbol in wanted
+            }
     else:
         if not args.scope:
             raise ValueError("discover needs --scope, --run-id or --list-strategies")
         run = runner.run(
             DiscoveryScope.parse(args.scope, label=args.label),
             as_of_date=args.as_of_date,
+            topic_input=read_json_input(args.topic_input_json) if args.topic_input_json else None,
             base_packs=args.base_packs,
             strategy_ids=tuple(args.strategies.split(",")) if args.strategies else None,
             history=not args.no_history,
@@ -2391,6 +2482,12 @@ def _pricing_valuation(container: ResearchOrchestrationContainer, *, allow_remot
     return value
 
 
+def _read_position_plan(path: str):
+    from .position_models import PositionPlan
+
+    return PositionPlan.from_dict(read_json_input(path))
+
+
 def _guidance_payload(container: ResearchOrchestrationContainer, args: argparse.Namespace) -> object:
     resolve = container.price_history.resolve
     asset_id = args.asset_id or resolve(args.symbol, market=args.market, asset_type=args.asset_type).asset_id
@@ -2414,6 +2511,7 @@ def _guidance_payload(container: ResearchOrchestrationContainer, args: argparse.
         refs=tuple(item.strip() for item in args.refs.split(",") if item.strip()),
         current=Decimal(args.current) if args.current else None,
         dry_run=args.dry_run,
+        position_plan=_read_position_plan(args.position_plan) if args.position_plan else None,
     )
 
 

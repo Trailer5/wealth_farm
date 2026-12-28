@@ -34,6 +34,8 @@ from src.research_contracts import (
 )
 from src.sector_data import SectorDataService, SwIndustry
 
+from .transmission import sector_boundary
+
 SECTOR_ARCHIVE_VERSION = "sector_archive_v1"
 _WINDOW_YEARS = 10
 # Member-level breadth and level-3 valuation fetch one history per member.
@@ -65,6 +67,7 @@ class SectorArchive:
             "as_of_date": self.as_of_date,
             "assessment": self.assessment.to_dict(),
             "metrics": self.metrics,
+            "evidence_boundary": sector_boundary(self.assessment.subject_id, self.metrics.get("盈利")),
             "gaps": list(self.gaps),
             "source_errors": self.source_errors,
         }
@@ -391,9 +394,10 @@ def _earnings(
         )
     if absent:
         parts.append(f"未计入的成分：{'、'.join(absent[:8])}{' 等' if len(absent) > 8 else ''}")
-    label = "盈利" + (
-        "增长" if (profit or 0) > 0.05 else "下滑" if (profit or 0) < -0.05 else "持平"
-    ) + (f"（净利润合计同比 {profit:+.0%}）" if profit is not None else "")
+    label = "净利润同比不可比"
+    if profit is not None:
+        trend = "增长" if profit > 0.05 else "下滑" if profit < -0.05 else "持平"
+        label = f"盈利{trend}（净利润合计同比 {profit:+.0%}）"
     return (
         AssessmentDimension(
             "盈利",

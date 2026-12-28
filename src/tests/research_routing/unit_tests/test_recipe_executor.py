@@ -386,6 +386,7 @@ class RecipeExecutorTest(unittest.TestCase):
         self.assertEqual(run.ledger_entry_ids, ("ledger-sector",))
         self.assertEqual(sector.calls, [(AS_OF, "850818")])
         self.assertIn("（估值、宽度）", archive.summary)
+        self.assertIn("--transmission-json", " ".join(archive.next_actions))
         (needs_input,) = unknown.step_outcomes
         self.assertEqual(unknown.status, RecipeRunStatus.NOT_EXECUTED)
         self.assertEqual(needs_input.status, StepOutcomeStatus.NEEDS_INPUT)
@@ -422,6 +423,9 @@ class RecipeExecutorTest(unittest.TestCase):
             ["801120", "851251"],
         )
         self.assertEqual(runner.resolve_many(SubjectRef("快消", "sector:sw:801120,999999")), [])
+        funnel = DiscoveryFunnelRunner(funnel=_FunnelService(), single_asset=_BaselineRunner(), sector=runner)
+        scope = funnel.resolve_scope(SubjectRef("快消", "sector:sw:801120,851251"))
+        self.assertEqual((scope.kind, scope.code, scope.symbols), ("industry", "801120,851251", ()))
         template = runner.view_template(
             catalog[0], request_id="q9", user_id="user:a", as_of_date=AS_OF, horizon="medium_short"
         )
@@ -443,11 +447,13 @@ class RecipeExecutorTest(unittest.TestCase):
         )
 
         unresolved = executor.run(self.requests["Q6"])
+        topic = {"mode": "replay", "origin": "user", "ref": "topic:6", "leads": []}
         run = executor.run(
             replace(
                 self.requests["Q6"],
                 subject_refs=(SubjectRef("新能源", "sector:sw:801730"),),
-            )
+            ),
+            topic_input=topic,
         )
 
         (needs_input,) = unresolved.step_outcomes
@@ -459,6 +465,9 @@ class RecipeExecutorTest(unittest.TestCase):
         self.assertEqual(run.status, RecipeRunStatus.EXECUTED)
         self.assertEqual(scope.step_id, "research_scope")
         self.assertEqual(funnel_step.artifacts["run_id"], "discovery-funnel:x")
+        self.assertEqual(funnel_step.artifacts["budget_limited_symbols"], ["000003"])
+        self.assertEqual(funnel_step.artifacts["topic_context"]["ref"], "topic:6")
+        self.assertEqual(packs.artifacts["topic_context"], funnel_step.artifacts["topic_context"])
         self.assertIn("质量—估值", funnel_step.summary)
         self.assertEqual(packs.step_id, "multi_strategy_priority")
         self.assertIn("1 个完成", packs.summary)
@@ -541,6 +550,8 @@ class RecipeExecutorTest(unittest.TestCase):
         self.assertEqual(service.calls, [2])
         self.assertEqual([p["status"] for p in payload["base_packs"]], ["completed", "blocked"])
         self.assertEqual(service.saved["base_packs"][0]["report_path"], "r.md")
+        self.assertEqual(service.saved["base_packs"][1]["topic_source"]["origin"], "user")
+        self.assertEqual(service.saved["base_packs"][1]["run_id"], "run")
         self.assertEqual(baseline.asset_ids, ["asset:stock-600519", None])
 
     def test_sector_view_records_once_then_archives_industries_and_runs_funnel(self):
@@ -570,6 +581,7 @@ class RecipeExecutorTest(unittest.TestCase):
             ["record_user_view", "sector_brief", "sector_discovery", "candidate_decisions"],
         )
         self.assertEqual(resolved.step_outcomes[0].artifacts, view.artifacts)
+        self.assertIn("买方付款", " ".join(resolved.step_outcomes[-1].next_actions))
         self.assertEqual(len(self.ledger.list_entries(user_id="user:a")), 1)
         brief = resolved.step_outcomes[1]
         self.assertEqual(brief.artifacts["view_templates"][0]["subject_id"], "sector:sw:801730")
@@ -820,7 +832,9 @@ class _FunnelService:
 
     def run(self, scope, *, as_of_date, base_pack_count, **options):
         self.calls.append(base_pack_count)
-        return {"run_id": "run", "selected_for_base_pack": ["600519", "000858"]}
+        return {"run_id": "run", "selected_for_base_pack": ["600519", "000858"],
+            "members": {"600519": {"topic_source": {"origin": "rule"}},
+                    "000858": {"topic_source": {"origin": "user"}}}}
 
     def save(self, payload):
         self.saved = payload
@@ -853,19 +867,24 @@ class _Funnel:
             return SimpleNamespace(code="801730")
         return None
 
-    def run(self, scope, *, as_of_date):
+    def run(self, scope, *, as_of_date, topic_input=None):
         self.calls.append((scope.code, as_of_date))
         return {
             "run_id": "discovery-funnel:x",
             "scope": {"label": "申万电力设备", "member_count": 280},
+            "topic_context": topic_input or {"origin": "rule"},
+            "base_pack_count": 2,
+            "selected_for_base_pack": ["300750", "601012"],
             "excluded": {},
             "context": {"median_pe_ttm": 30.0},
             "strategies": [
                 {"name": "质量—估值", "computed": True},
                 {"name": "高质量深度回撤", "computed": False},
             ],
-            "candidate_count": 2,
-            "candidates": [{"symbol": "300750"}, {"symbol": "601012"}],
+            "candidate_count": 3,
+            "candidates": [{"symbol": "300750", "base_pack_status": "selected"},
+                           {"symbol": "601012", "base_pack_status": "selected"},
+                           {"symbol": "000003", "base_pack_status": "budget_limit"}],
             "gaps": [],
             "base_packs": [
                 {"symbol": "300750", "status": "completed", "summary": "基础研究完成"},

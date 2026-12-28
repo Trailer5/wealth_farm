@@ -209,6 +209,8 @@ class AdjustmentProposalService:
         ]
         before = _profile(positions, levels, state["benchmark"], as_of_date, preference)
         after = _profile(after_positions, levels, state["benchmark"], as_of_date, preference)
+        gaps.extend(f"调整前：{gap}" for gap in before["risk_gaps"])
+        gaps.extend(f"调整后：{gap}" for gap in after["risk_gaps"])
         band = rolling_return_band(
             weights_of(after_positions),
             levels,
@@ -242,6 +244,10 @@ class AdjustmentProposalService:
             "after_weights": {key: value["target"] for key, value in targets.items() if value["target"] > 0},
             "candidates": [targets[item] | {"asset_id": item} for item in candidate_ids],
             "total_market_value": round(total, 2),
+            "holding_values": None if state.get("weights_snapshot_id") else {
+                item.asset_id: str(item.market_value) for item in positions
+                if item.asset_id != CASH_ASSET_ID and item.market_value > 0
+            },
             "gaps": gaps,
             "limitations": _limitations(),
         }
@@ -476,6 +482,7 @@ def _profile(
         "max_stock": exposures["top_stocks"][0] if exposures["top_stocks"] else None,
         "max_industry": industries[0] if industries else None,
         "volatility": risk["portfolio_volatility"],
+        "risk_gaps": risk["gaps"],
         "risk_contributions": risk["risk_contributions"],
         "stress": [
             {

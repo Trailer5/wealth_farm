@@ -133,6 +133,8 @@ class ConditionalSettlementTest(unittest.TestCase):
         self.assertEqual(settled.checkpoint_date, "2026-05-20")
         self.assertIn("2026-04-20 首次出现", settled.note)
         self.assertEqual(settled.observed_date, "2026-05-04")
+        self.assertEqual(settled.status, SettlementStatus.DATA_INSUFFICIENT)
+        self.assertIsNone(settled.asset_return)
 
     def test_switch_is_judged_against_the_alternative(self):
         (settled,) = self._settle(_action("price_above:110", alternative="asset:alt"), "2026-04-15")

@@ -371,6 +371,14 @@ def derive_preference(
     return _apply_overrides(preference, overrides or {})
 
 
+def near_term_cash_need(preference: InvestmentPreference, as_of_date: str) -> Decimal | None:
+    """Cash already earmarked inside the preference floor, not an additional reserve."""
+    by = preference.liquidity_need_by
+    if by and (date.fromisoformat(by) - date.fromisoformat(as_of_date)).days > LIQUIDITY_WINDOW_DAYS:
+        return None
+    return preference.liquidity_need_amount
+
+
 def effective_cash_floor(
     preference: InvestmentPreference,
     *,
@@ -380,12 +388,10 @@ def effective_cash_floor(
     """Cash floor as a weight: the preference floor, raised to cover money the user needs within two years."""
 
     floor = float(preference.min_cash_weight)
-    amount = preference.liquidity_need_amount
+    amount = near_term_cash_need(preference, as_of_date)
     if amount is None or total_value <= 0:
         return floor, None
     by = preference.liquidity_need_by
-    if by and (date.fromisoformat(by) - date.fromisoformat(as_of_date)).days > LIQUIDITY_WINDOW_DAYS:
-        return floor, None
     need = float(amount) / total_value
     if need <= floor:
         return floor, None

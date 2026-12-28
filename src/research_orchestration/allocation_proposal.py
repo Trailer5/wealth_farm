@@ -149,6 +149,8 @@ class AllocationProposalService:
             {item["asset_id"]: state["levels"].get(item["asset_id"], {}) for item in risky_positions},
             as_of_date=as_of_date,
         )
+        if risky_positions and not cov:
+            gaps.append("权益持仓缺少足够的共同收益样本，无法给出持仓内部等风险贡献参照")
         within = within_risk_assets(risky_positions, cov, target_share=target["middle"], preference=preference)
         total = exposures["total_market_value"]
         direction = (

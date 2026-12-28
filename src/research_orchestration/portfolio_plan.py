@@ -38,6 +38,9 @@ from src.research_ledger.metrics import macro_metric_id
 from src.research_visualization import check_plan_html, render_plan_html
 
 from .adjustment_proposal import AdjustmentProposalService
+from .position import PositionCapacity, PositionPlanService
+from .position_guidance import SOURCE_PREFIX as GUIDANCE_SOURCE_PREFIX
+from .position_models import PositionPlan
 
 PLAN_SOURCE_PREFIX = "portfolio_plan:"
 MIGRATION_HORIZON = ResearchHorizon.MEDIUM_SHORT
@@ -71,8 +74,10 @@ class PortfolioPlanService:
         adjustment: AdjustmentProposalService,
         ledger: ResearchLedgerService,
         report_root: str | Path,
+        position: PositionPlanService | None = None,
     ) -> None:
         self.adjustment = adjustment
+        self.position = position
         self.ledger = ledger
         self.report_root = Path(report_root)
 
@@ -86,7 +91,9 @@ class PortfolioPlanService:
         record: bool = False,
         allow_remote: bool = True,
         write_report: bool = True,
+        position_plans: tuple[PositionPlan, ...] = (),
     ) -> dict[str, Any]:
+        """Only same-cutoff formal plans can fund new buys; research plans never reserve real cash."""
         proposal = self.adjustment.run(
             user_id=user_id,
             as_of_date=as_of_date,
@@ -98,12 +105,24 @@ class PortfolioPlanService:
         if proposal.get("status") == "conflict":
             raise PlanBlockedError("conflict", "；".join(proposal["summary"]))
         preference = self.adjustment.allocation.require_preference(user_id)
+        capacities = {}
+        for submitted in position_plans:
+            if self.position is None or cash is None or proposal.get("holding_values") is None:
+                raise PlanBlockedError("budget", "需要实际持仓、--cash 与同日正式仓位方案，不能用名义资产核算新增。")
+            if submitted.asset_id in capacities:
+                raise PlanBlockedError("budget", "同一标的只能使用一份仓位预算")
+            capacities[submitted.asset_id] = self.position.verify_capacity(
+                user_id=user_id, asset_id=submitted.asset_id, as_of_date=as_of_date, plan=submitted,
+                holdings={key: Decimal(value) for key, value in proposal["holding_values"].items()},
+                cash=Decimal(str(cash)),
+            )
         existing = [
             entry
             for entry in self.ledger.list_entries(
                 user_id=user_id, entry_type=LedgerEntryType.ACTION, active_on=as_of_date
             )
-            if entry.scope is LedgerScope.PERSONAL and not entry.source_ref.startswith(PLAN_SOURCE_PREFIX)
+            if entry.scope is LedgerScope.PERSONAL
+            and not entry.source_ref.startswith((PLAN_SOURCE_PREFIX, GUIDANCE_SOURCE_PREFIX))
         ]
         previous_id, previous_version = self._previous(user_id)
         assembled = assemble_plan(
@@ -116,6 +135,7 @@ class PortfolioPlanService:
                 user_id, as_of_date, {item["asset_id"] for item in proposal["targets"]}
             ),
             previous_version=previous_version,
+            capacities=capacities,
         )
         plan: Plan = assembled["plan"]
         unchanged = None
@@ -140,11 +160,13 @@ class PortfolioPlanService:
                 f"portfolio:{user_id}": "整个组合",
             },
             "nodes": assembled["nodes"],
-            "proposal_summary": proposal["summary"],
-            "return_band": proposal.get("return_band"),
+            "budgets": {key: value.to_dict() for key, value in capacities.items()},
+            "proposal_summary": proposal["summary"] if not assembled["gaps"] else ["原调整目标未全部通过预算复核，不能按原方案推算调整后结果。"],
+            "return_band": None if assembled["gaps"] else proposal.get("return_band"),
             "before": proposal["before"],
-            "after": proposal["after"],
-            "gaps": proposal["gaps"],
+            "after": None if assembled["gaps"] else proposal["after"],
+            "gaps": [*proposal["gaps"], *assembled["gaps"]],
+            "next_actions": ["复核在途、用款和最新持仓，按标的补齐 --position-plan 后重新预览。"] if assembled["gaps"] else [],
             "limitations": _limitations(),
         }
         if write_report:
@@ -163,7 +185,7 @@ class PortfolioPlanService:
 
     def _record(self, plan: Plan, actions: list[SettleableAction], user_id: str) -> list[str]:
         source = f"{PLAN_SOURCE_PREFIX}{plan.plan_id}"
-        entries = list(self.ledger.record(actions, scope=LedgerScope.PERSONAL, user_id=user_id, source_ref=source))
+        entries = list(self.ledger.record(actions, scope=LedgerScope.PERSONAL, user_id=user_id, source_ref=source)) if actions else []
         previous_id, _ = self._previous(user_id)
         if previous_id is None:
             entries += self.ledger.record((plan,), scope=LedgerScope.PERSONAL, user_id=user_id, source_ref=source)
@@ -238,6 +260,7 @@ def assemble_plan(
     existing: list[tuple[str, SettleableAction]],
     review_sources: list[tuple[str, str]],
     previous_version: int,
+    capacities: dict[str, PositionCapacity] | None = None,
 ) -> dict[str, Any]:
     """Build the Plan from an adjustment proposal and the user's recorded actions; no I/O."""
 
@@ -245,6 +268,9 @@ def assemble_plan(
     labels = {item["asset_id"]: item["label"] for item in proposal["targets"]}
     valuation = proposal.get("buy_valuation")
     steps = proposal["migration"]["steps"]
+    capacities = capacities or {}
+    remaining, cash_left = _purchase_limits(capacities, targets, user_id, as_of_date, proposal)
+    gaps: list[str] = []
     conflicts: list[str] = []
     excluded: list[str] = []
     reducing_existing = {
@@ -262,8 +288,20 @@ def assemble_plan(
                     f"第 {step['step']} 步买入{leg['label']}：账本里已有该标的的减仓或退出动作（{reducing_existing[asset_id]}），风险降低优先，不再加仓"
                 )
                 continue
+            capacity = None
+            if leg["action"] == "buy":
+                capacity = capacities.get(asset_id)
+                amount, fee = Decimal(str(leg["amount"])), Decimal(str(leg["cost"]))
+                reason = _purchase_conflict(leg, capacity, amount, fee, remaining.get(asset_id), cash_left)
+                if reason:
+                    message = f"第 {step['step']} 步买入{leg['label']}：{reason}"
+                    gaps.append(message)
+                    excluded.append(message)
+                    continue
+                remaining[asset_id] -= amount
+                cash_left -= amount + fee
             action = _migration_action(
-                user_id, as_of_date, step, leg, target, valuation, last=last
+                user_id, as_of_date, step, leg, target, valuation, last=last, capacity=capacity,
             )
             new_actions.append(action)
             nodes.append(_node(action, labels.get(asset_id, asset_id), leg, step["step"], len(steps)))
@@ -284,19 +322,24 @@ def assemble_plan(
         ):
             excluded.append(f"{label}的{_ACTION_LABELS[action.action_type]}（{entry_id}）：该股已达单只个股上限 {cap:.0%}")
             continue
+        if action.action_type in _RISK_ADDING:
+            excluded.append(f"{label}（{entry_id}）：原买入动作不能重复占用额度，只按复核后的迁移步骤列入")
+            continue
         kept_existing.append(action)
         nodes.append(_node(action, label, None, None, len(steps), source=entry_id))
     shortfall = proposal["migration"]["cash_shortfall"]
     conflicts.append("同一时间窗内先卖后买，买入金额不超过已释放的资金；风险降低类动作（减仓、退出）优先于加仓。")
     if shortfall > 1:
         conflicts.append(f"按计划买入还差约 {shortfall:,.0f} 元：最后一步的买入按比例缩小，需要新增资金或接受更低的目标。")
-    if any(item.startswith("第") for item in excluded):
+    if reducing_existing and any("风险降低优先" in item for item in excluded):
         conflicts.append("账本已有的减仓或退出动作与本次加仓冲突时，保留减仓，删掉对应的买入步骤。")
     if valuation and not valuation["met"]:
         conflicts.append("截止日沪深300 估值分位高于条件，前两步的权益买入可能顺延到最后一步。")
     actions = tuple(new_actions) + tuple(kept_existing)
+    if not actions:
+        raise PlanBlockedError("budget", "没有可列入计划的动作。" + "；".join(excluded) + " 请复核 --position-plan 与实际现金。")
     review_nodes = _review_nodes(steps, review_sources, as_of_date)
-    plan_targets = _targets(proposal, user_id=user_id, steps=steps, as_of_date=as_of_date)
+    plan_targets = () if gaps else _targets(proposal, user_id=user_id, steps=steps, as_of_date=as_of_date)
     digest = hashlib.sha256(
         json.dumps(
             to_payload((actions, review_nodes, plan_targets, tuple(conflicts), tuple(excluded))),
@@ -315,7 +358,41 @@ def assemble_plan(
         conflicts=tuple(conflicts),
         excluded_actions=tuple(excluded),
     )
-    return {"plan": plan, "new_actions": new_actions, "nodes": sorted(nodes, key=lambda item: item["date"])}
+    return {"plan": plan, "new_actions": new_actions, "nodes": sorted(nodes, key=lambda item: item["date"]), "gaps": gaps}
+
+
+def _purchase_limits(capacities, targets, user_id, as_of_date, proposal) -> tuple[dict[str, Decimal], Decimal]:
+    remaining = {}
+    funding = set()
+    for asset_id, capacity in capacities.items():
+        plan = capacity.plan
+        inputs = plan.calculation_inputs
+        if (asset_id not in targets or plan.asset_id != asset_id or capacity.user_id != user_id
+                or plan.as_of_date != as_of_date or inputs is None
+                or Decimal(str(proposal["total_market_value"])) != round(capacity.total_value, 2)):
+            raise PlanBlockedError("budget", "正式方案与本次组合标的、用户、时点或总资产不一致")
+        funding.add((plan.portfolio_snapshot_id, plan.currency, capacity.total_value, inputs.pending_cash, inputs.reserved_cash))
+        target_amount = Decimal(str(targets[asset_id]["target"])) * capacity.total_value
+        remaining[asset_id] = min(capacity.allowed, max(Decimal(0), target_amount - capacity.held - capacity.pending))
+    if len(funding) > 1 or (funding and sum(item.pending for item in capacities.values()) > next(iter(funding))[3]):
+        raise PlanBlockedError("budget", "各标的必须共用同一估值、在途占款与用款口径")
+    return remaining, min((item.cash_available for item in capacities.values()), default=Decimal(0))
+
+
+def _purchase_conflict(leg, capacity, amount, fee, remaining, cash_left) -> str | None:
+    if capacity is None:
+        return "给定目标尚未验证，缺同日正式仓位预算"
+    if not amount.is_finite() or amount <= 0 or not fee.is_finite() or fee < 0:
+        return "金额或费用无效"
+    if leg.get("quantity") is not None and Decimal(str(leg["quantity"])) * capacity.plan.calculation_inputs.subject_price != amount:
+        return "份数、价格与金额不一致"
+    if amount > remaining:
+        return "超过扣除已有、在途和前序步骤后的可新增量，整笔排除"
+    if amount + fee > cash_left:
+        return "扣除在途、用款与前序步骤后现金不足（含费用），不预支卖出款"
+    if len(capacity.plan.tranche_adjustments) > 1:
+        return "正式方案有独立分批条件，须按原条件逐批复核，不能改按组合日历买入"
+    return None
 
 
 def _migration_action(
@@ -327,6 +404,7 @@ def _migration_action(
     valuation: dict[str, Any] | None,
     *,
     last: bool,
+    capacity: PositionCapacity | None,
 ) -> SettleableAction:
     buy = leg["action"] == "buy"
     if buy:
@@ -345,11 +423,12 @@ def _migration_action(
     else:
         trigger = ActionTrigger(kind=TriggerKind.SCHEDULED, valid_from=start, valid_until=end, scheduled_on=start)
     quantity = QuantityRule(
-        kind=QuantityRuleKind.USER_DEFINED,
+        kind=QuantityRuleKind.POSITION_PLAN if capacity else QuantityRuleKind.USER_DEFINED,
+        reference=capacity.plan.plan_id if capacity else None,
         description=(
             (f"{leg['quantity']:,} 股（份），" if leg.get("quantity") else "")
-            + f"约 {abs(leg['amount']):,.0f} 元（第 {step['step']} 步）；调整后目标占组合 "
-            f"{target['low']:.1%}–{target['high']:.1%}"
+            + (f"上限 {leg['amount']:,.2f} 元（第 {step['step']} 步，费用 {leg['cost']:,.2f} 元，约束 {capacity.plan.constraint_snapshot_id}）"
+               if capacity else f"约 {abs(leg['amount']):,.0f} 元（第 {step['step']} 步）；调整后目标占组合 {target['low']:.1%}–{target['high']:.1%}")
         ),
     )
     # Same content keeps the same ID so re-recording is idempotent; changed amounts get a new action.
@@ -405,7 +484,7 @@ def _review_nodes(
     nodes = [
         (
             step["window_end"],
-            f"第 {step['step']} 步结束：核对是否按计划成交、成交价与成本；持仓偏离目标区间超过 2 个百分点时在下一步补做，未执行要写下原因",
+            f"第 {step['step']} 步结束：核对是否按计划成交、成交价与成本；偏离时复核剩余额度，未执行要写下原因",
         )
         for step in steps
     ]
@@ -534,6 +613,6 @@ def _limitations() -> list[str]:
         "日期是时间窗，不是精确成交日；有条件节点时在窗口内条件满足才执行（只有前两步的权益买入设估值条件，最后一步不设），其余按时间执行。",
         "数量按截止日价格换算：股票与场内基金按每手 100 股（份）取整，场外基金按金额申购、按份额赎回；成交时价格变化会让金额与目标略有偏差。",
         "目标权重区间是执行纪律，不是收益承诺；一年收益区间是目标权重下的历史回放，样本里重叠窗口很多，概率区间按独立年份估计。",
-        "计划只汇总已入账的动作和本次调整的迁移步骤；单标的研究产生的买入条件要先发布最终报告入账，才会进入计划。",
+        "买入仅使用同日正式仓位预算，执行前仍须核实原条件、实际成交和在途占款；新旧计划不能叠加执行。",
         "重新生成并入账的计划会作为新版本替代旧版本，但旧版本已入账的迁移动作仍会按原规则结算，复盘时以最新版本为准。",
     ]

@@ -1,6 +1,8 @@
+import io
+import json
 import unittest
 from copy import deepcopy
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from src.fundamental_analysis.us_facts import summarize, ttm
 from src.research_orchestration.market_pricing import growth_curve
@@ -52,6 +54,11 @@ class USFactsTest(unittest.TestCase):
         self.accounts["PaymentsToAcquirePropertyPlantAndEquipment"] = {"units": {"USD": [
             _flow("2024-12-29", "2025-12-27", 0, "2026-02-04", "10-K"),
         ]}}
+        for name in ("NetCashProvidedByUsedInOperatingActivities", "PaymentsToAcquirePropertyPlantAndEquipment"):
+            self.accounts[name]["units"]["USD"].extend([
+                _flow("2024-12-29", "2025-09-27", 0, "2025-11-04"),
+                _flow("2025-12-28", "2026-09-26", 0, "2026-11-04"),
+            ])
         for name in ("ShortTermInvestments", "LongTermDebtNoncurrent", "LongTermDebtCurrent"):
             self.accounts[name] = {"units": {"USD": [
                 {"end": "2026-09-26", "val": 0, "filed": "2026-11-04", "form": "10-Q"},
@@ -77,6 +84,127 @@ class USFactsTest(unittest.TestCase):
         self.assertLess(values["10%"], values["20%"])
         self.assertEqual(cash_flow["basis"], "free_cash_flow")
         self.assertEqual(result["market"]["enterprise_value"], 7000.0 - 50.0)
+
+    def test_losing_both_current_flows_cannot_reinstate_prior_quarter_valuation(self):
+        operating = self.accounts["NetCashProvidedByUsedInOperatingActivities"]["units"]["USD"]
+        capex = self.accounts["PaymentsToAcquirePropertyPlantAndEquipment"]["units"]["USD"]
+        for rows, prior, current in ((operating, 110123, 118548), (capex, 39547, 44477)):
+            rows[:] = [
+                _flow("2024-12-29", "2025-12-27", prior, "2026-02-04", "10-K"),
+                _flow("2024-12-29", "2025-09-27", 10000, "2025-11-04"),
+                _flow("2025-12-28", "2026-09-26", 10000 + current - prior, "2026-11-04"),
+            ]
+        full = self.value()
+        self.assertEqual(full["bases"][1]["base_value"], 74071)
+        operating.pop()
+        single = self.value()
+        capex.pop()
+        both = self.value()
+        for result in (single, both):
+            self.assertEqual(result["market"], full["market"])
+            self.assertEqual(growth_curve(result), growth_curve(full))
+            self.assertEqual(result["bases"], full["bases"][:1])
+            self.assertEqual(result["requested_period_end"], "2026-09-26")
+            self.assertEqual(result["bases"][0]["period_end"], "2026-09-26")
+            self.assertEqual(result["ttm"]["operating_cash_flow"]["period_status"], "prior_reference")
+            self.assertIn("2025-12-27", str(result["gaps"]))
+        self.assertEqual(both["ttm"]["capex"]["period_status"], "prior_reference")
+        self.assertIn("购建", str(both["next_actions"]))
+
+    def test_cli_june_fiscal_year_and_march_ttm_at_one_quote(self):
+        from src.research_orchestration.cli import main
+
+        march, june, filed = "2024-03-31", "2024-06-30", "2024-07-30"
+        million = 1_000_000
+        shares = 7_433_038_381
+        quote = 1_481_420 * million / shares
+        container = Mock()
+        asset = container.price_history.resolve.return_value
+        asset.standard_symbol, asset.display_name = "MSFT", "Test"
+        container.price_history.history.return_value = {"last": {"date": filed, "close": quote}}
+        operating = "NetCashProvidedByUsedInOperatingActivities"
+        capex = "PaymentsToAcquirePropertyPlantAndEquipment"
+        accounts = {}
+        for name, previous, current in ((operating, 110123, 118548), (capex, 39547, 44477), ("NetIncomeLoss", 80000, 88136)):
+            accounts[name] = {"units": {"USD": [
+                _flow("2022-07-01", "2023-06-30", previous * million, "2023-07-27", "10-K"),
+                _flow("2022-07-01", "2023-03-31", 10000 * million, "2023-04-25"),
+                _flow("2023-07-01", march, 10000 * million, "2024-04-25"),
+                _flow("2023-07-01", june, current * million, filed, "10-K"),
+            ]}}
+        for name, amount in (("CashAndCashEquivalentsAtCarryingValue", 30606), ("ShortTermInvestments", 0), ("LongTermDebt", 0)):
+            accounts[name] = {"units": {"USD": [
+                {"end": march, "val": amount * million, "filed": "2024-04-25", "form": "10-Q"},
+                {"end": june, "val": amount * million, "filed": filed, "form": "10-K"},
+            ]}}
+        cover = {"EntityCommonStockSharesOutstanding": {"units": {"shares": [
+            {"end": "2024-07-25", "val": shares, "filed": filed, "form": "10-K"},
+        ]}}}
+
+        def run(*missing, target=None):
+            data = deepcopy(accounts)
+            for name in missing:
+                data[name]["units"]["USD"].pop()
+            args = ["valuation-model", "--market", "us", "--symbol", "MSFT", "--as-of-date", filed, "--risk-free", "0.05"]
+            if target:
+                args.extend(["--period-end", target])
+            output = io.StringIO()
+            facts = {"facts": {"us-gaap": data, "dei": cover}}
+            with patch("src.research_orchestration.cli.run_provider_task", return_value=facts):
+                code = main(args, container_factory=Mock(return_value=container), stdout=output)
+            self.assertEqual(code, 0, output.getvalue())
+            return json.loads(output.getvalue())
+
+        full = run()
+        earnings, cash = full["bases"]
+        self.assertEqual((cash["period_end"], cash["base_value"], cash["multiple"], cash["implied_growth"]),
+                         (june, 74071 * million, 19.59, 0.0743))
+        for missing in ((operating,), (capex,), (operating, capex)):
+            result = run(*missing)
+            self.assertEqual(result["requested_period_end"], june)
+            self.assertEqual(result["market"], full["market"])
+            self.assertEqual(result["bases"], [earnings])
+            self.assertEqual(growth_curve(result), growth_curve(full))
+            self.assertIn(march, str(result["gaps"]))
+        prior = run(operating, capex, target=march)
+        prior_cash = prior["bases"][1]
+        self.assertEqual(prior["market"]["price"], full["market"]["price"])
+        self.assertEqual((prior_cash["period_end"], prior_cash["base_value"], prior_cash["implied_growth"]),
+                         (march, 70576 * million, 0.0809))
+        self.assertIsNone(growth_curve(full | {"bases": [prior_cash]}))
+
+    def test_quarter_alone_is_not_ytd_and_future_filing_cannot_fill_the_gap(self):
+        rows = self.accounts["NetIncomeLoss"]["units"]["USD"]
+        rows[-2]["filed"] = "2026-11-18"
+        self.accounts["SubsequentEvent"] = {"units": {"USD": [
+            {"end": "2026-10-31", "filed": "2026-11-04", "form": "10-Q", "val": 123},
+        ]}}
+        model = self.value()
+        self.assertEqual(model["requested_period_end"], "2026-09-26")
+        self.assertEqual(model["ttm"]["net_income"]["period_status"], "prior_reference")
+        self.assertEqual(growth_curve(model)["basis"], "free_cash_flow")
+        self.assertEqual(growth_curve(model)["period_end"], "2026-09-26")
+        self.accounts["PaymentsToAcquirePropertyPlantAndEquipment"]["units"]["USD"].pop()
+        self.assertIsNone(growth_curve(self.value()))
+
+    def test_period_request_and_filing_cutoff_are_independent(self):
+        summary = summarize(self.facts, "2026-11-17", period_end="2025-12-27")
+        self.assertEqual(summary["requested_period_end"], "2025-12-27")
+        self.assertEqual(summary["ttm"]["net_income"]["value"], 400)
+        self.assertEqual(summary["shares"]["period_end"], "2026-10-28")
+        early = summarize(self.facts, "2026-11-01", period_end="2026-09-26")
+        self.assertEqual(early["ttm"]["net_income"]["period_status"], "prior_reference")
+        self.assertEqual(summarize(self.facts, "2026-11-01")["requested_period_end"], "2025-12-27")
+        with self.assertRaisesRegex(ValueError, "报告期末"):
+            summarize(self.facts, "2026-11-01", period_end="2026-12-31")
+
+    def test_old_balance_sheet_blocks_only_enterprise_valuation(self):
+        for name in ("CashAndCashEquivalentsAtCarryingValue", "ShortTermInvestments", "LongTermDebtCurrent", "LongTermDebtNoncurrent"):
+            self.accounts[name]["units"]["USD"][0]["end"] = "2025-12-27"
+        result = self.value()
+        self.assertIsNone(result["market"]["enterprise_value"])
+        self.assertEqual(result["balances"]["cash"]["period_status"], "prior_reference")
+        self.assertEqual([item["basis"] for item in result["bases"]], ["net_income"])
 
     def test_missing_or_misaligned_capex_is_not_zero(self):
         rows = self.accounts["PaymentsToAcquirePropertyPlantAndEquipment"]["units"]["USD"]

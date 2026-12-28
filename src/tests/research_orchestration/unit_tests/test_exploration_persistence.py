@@ -1,3 +1,5 @@
+import io
+import json
 import sqlite3
 import tempfile
 import unittest
@@ -9,6 +11,8 @@ from src.benchmark_analysis import (
     BenchmarkDefinitionIncompleteError,
     BenchmarkKind,
 )
+from src.fundamental_analysis.growth_screen import GrowthScreen
+from src.sector_state.transmission import SectorComparison, SectorTransmission
 from src.master_data import (
     ASSET_TYPE_STOCK,
     Asset,
@@ -55,6 +59,12 @@ from src.research_orchestration import (
     ResearchWorkflowCoordinator,
     default_capability_registry,
 )
+from src.research_ledger import LedgerScope, ResearchLedgerService, SQLiteResearchLedgerRepository
+from src.research_orchestration.correction_review import review_correction
+from src.research_orchestration.cli import main
+from src.research_orchestration.container import create_default_container
+from src.tests.user_space.unit_tests.test_plan_registry import sample_plan
+from src.tests.research_ledger.unit_tests.test_research_ledger import _view
 from src.research_orchestration.query_routing import (
     DataAccessQueryHandler,
     BenchmarkQueryHandler,
@@ -135,6 +145,136 @@ class PersistentResearchExplorationTest(unittest.TestCase):
 
     def tearDown(self):
         self.temp_dir.cleanup()
+
+    def test_evidence_use_survives_restart_without_guessing_legacy_citations(self):
+        run = self._create_workflow("workflow:correction")
+        session = self.exploration.start_from_handoff(self.context, workflow_run_id=run.workflow_run_id)
+        impact = HypothesisImpactRecord(
+            hypothesis_id=session.hypotheses[0].hypothesis_id, impact=HypothesisImpact.SUPPORTS,
+            rationale="按正式列报选样",
+        )
+        result = self._round(impact, as_of_date=self.task.as_of_date)
+        (original,) = result.structured_findings
+        self.assertNotIn("evidence_use", original.to_dict())
+        with self.assertRaisesRegex(ValueError, "evidence_use"):
+            replace(original, evidence_use="guess")
+        sector = "sector:sw:801730"
+        comparison = SectorTransmission(sector, self.task.asset_id, "2024-01-01", "2024-06-30", (
+            SectorComparison("adoption", sector, "新增装机", "GW", 78.42, 102.48, "2024-08-31", "evidence:round"),
+        ))
+        findings = (replace(original, evidence_use="latest", sector_transmission=comparison),
+                    replace(original, finding_id="original", evidence_use="as_disclosed"),
+                    replace(original, finding_id="legacy"))
+        self.exploration.add_round(self.context, session_id=session.session_id,
+                                   round_result=replace(result, structured_findings=findings))
+        repository = SQLiteResearchStateRepository(self.db_path)
+        self.assertEqual(repository.list_exploration_sessions("another-user"), ())
+        (saved,) = repository.list_exploration_sessions(self.context.user_id)
+        restored = ResearchExplorationSession.from_dict(saved.payload)
+        self.assertEqual(restored.rounds[0].structured_findings, findings)
+        restarted = self._new_exploration_service(self._new_workflow_coordinator(), self.user_space)
+        (match,) = restarted.evidence_uses(self.context, evidence_ref="evidence:round")
+        self.assertEqual(match["workflow_run_id"], run.workflow_run_id)
+        self.assertEqual([item["evidence_use"] for item in match["uses"]], ["latest", "as_disclosed", None])
+        (premise,) = match["uses"][0]["hypotheses"]
+        self.assertEqual(premise["statement"], session.hypotheses[0].statement)
+        self.assertEqual(premise["rationale"], impact.rationale)
+        self.assertEqual(restarted.evidence_uses(self.context, evidence_ref="evidence:rou"), [])
+
+    def test_correction_alone_recovers_the_right_tasks_and_keeps_old_views(self):
+        ledger = ResearchLedgerService(SQLiteResearchLedgerRepository(self.db_path))
+        (original,) = ledger.record(
+            (replace(_view(), proposition="原报营业利润 6773/6142"),),
+            scope=LedgerScope.OBJECTIVE, user_id=None, source_ref="filing:original",
+        )
+        ref = original.entry_id
+        for purpose, text in (("as_disclosed", "原报列示 6773"), ("latest", "最新列报增长至少 9% 才入选")):
+            run = self._create_workflow(f"workflow:{purpose}")
+            session = self.exploration.start_from_handoff(self.context, workflow_run_id=run.workflow_run_id)
+            thesis = session.hypotheses[0]
+            impact = HypothesisImpactRecord(hypothesis_id=thesis.hypothesis_id,
+                                            impact=HypothesisImpact.SUPPORTS, rationale=text)
+            result = self._round(impact, as_of_date=self.task.as_of_date)
+            finding = replace(result.structured_findings[0], evidence_refs=(ref,), evidence_use=purpose, text=text)
+            if purpose == "latest":
+                finding = replace(finding, growth_screen=GrowthScreen("营业利润", "2016", "2017", "百万美元", 6142, 6773, 900))
+            self.exploration.add_round(self.context, session_id=session.session_id, round_result=replace(
+                result, evidence_refs=(ref,), structured_findings=(finding,), findings=(text,),
+            ))
+            if purpose == "latest":
+                self.exploration.update_hypothesis(
+                    self.context, session_id=session.session_id, reason="原报不再可靠，否决沿用筛选",
+                    hypothesis=replace(thesis, status=HypothesisStatus.REJECTED, counterevidence_refs=(ref,),
+                                       expected_observations=("等正式重述",), falsification_conditions=("最新列报未达标",)),
+                )
+        ledger.record(tuple(replace(_view(), view_id=f"view:{key}", proposition=claim, support_refs=(ref,))
+                            for key, claim in (("history", "原报列示 6773"), ("screen", "按最新列报仍入选"))),
+                      scope=LedgerScope.OBJECTIVE, user_id=None, source_ref="views:prior")
+        notice = ledger.record_revision(
+            replace(_view(), view_id="view:notice", proposition="暂停采用"),
+            supersedes_entry_id=ref, user_id=None, source_ref="filing:notice",
+        )
+        corrected = ledger.record_revision(
+            replace(_view(), view_id="view:corrected", proposition="最新列报 6057/5601"),
+            supersedes_entry_id=notice.entry_id, user_id=None, source_ref="filing:recast",
+        )
+        before = ledger.track_record(user_id=self.context.user_id)
+        fresh = self._new_exploration_service(self._new_workflow_coordinator(), self.user_space)
+        request = dict(ledger=ResearchLedgerService(SQLiteResearchLedgerRepository(self.db_path, read_only=True)),
+                       exploration=fresh, context=self.context, correction_ref=corrected.entry_id)
+        review = review_correction(**request)
+        self.assertEqual(review_correction(**request), review)
+        self.assertEqual(ledger.track_record(user_id=self.context.user_id), before)
+        upstream, source = review["originals"]
+        self.assertEqual(upstream["original_ref"], notice.entry_id)
+        self.assertEqual(source["original_ref"], ref)
+        self.assertEqual(len(source["views"]), 2)
+        self.assertTrue(all(row["disposition"] == "verify_use" for row in source["views"]))
+        self.assertEqual({task["workflow_run_id"]: task["uses"][0]["disposition"] for task in source["tasks"]},
+                         {"workflow:as_disclosed": "retain_disclosure", "workflow:latest": "recompute"})
+        self.assertIn("暂停采用", str(review["gaps"]))
+        amounts = dict(original_ref=ref, correction_ref=corrected.entry_id, metric="营业利润", base_period="2016",
+                       period="2017", unit="百万美元", value=6057, base=5601)
+        revised = review_correction(**request, revised_growth=amounts)
+        uses = {task["workflow_run_id"]: task["uses"][0] for task in revised["originals"][1]["tasks"]}
+        self.assertNotIn("comparison", uses["workflow:as_disclosed"])
+        screen = uses["workflow:latest"]
+        self.assertTrue(screen["comparison"]["original"]["selected"])
+        self.assertFalse(screen["comparison"]["revised"]["selected"])
+        (prior,) = screen["hypotheses"]
+        self.assertEqual(prior["status"], "rejected")
+        self.assertIn("否决沿用", prior["history"][-1]["reason"])
+        self.assertEqual(prior["expected_observations"], ["等正式重述"])
+        for wrong in (dict(unit="元"), dict(period="2018"), dict(minimum_bps=800), dict(base=0)):
+            blocked = review_correction(**request, revised_growth={**amounts, **wrong})
+            self.assertIn("不能确认入选", str(blocked["gaps"]))
+        public = review_correction(**{**request, "context": None})
+        self.assertFalse(public["originals"][1]["tasks"])
+        missing = review_correction(**{**request, "correction_ref": "filing:v2"}, original_ref="filing:missing")
+        self.assertIn("原件未在", str(missing["gaps"]))
+        with self.assertRaisesRegex(ValueError, "predecessor"):
+            review_correction(**request, original_ref="unrelated")
+        late = review_correction(**{**request, "correction_ref": notice.entry_id},
+                                 revised_growth={**amounts, "correction_ref": notice.entry_id})
+        self.assertEqual(late["superseded_by"], [corrected.entry_id])
+        self.assertNotIn("comparison", str(late["originals"][0]["tasks"]))
+        container = create_default_container(db_path=self.db_path, report_root=self.temp_dir.name)
+        plan = sample_plan()
+        plan["source_refs"].append(ref)
+        registered = container.execution_plans.register(user_id=self.context.user_id, registration_key="prior", plan=plan)
+        plan_key = dict(user_id=self.context.user_id, plan_id=registered["plan_id"])
+        snapshot = container.execution_plans.show(**plan_key)
+        output = io.StringIO()
+        with tempfile.NamedTemporaryFile(mode="w+", suffix=".json") as handle:
+            json.dump(amounts, handle)
+            handle.flush()
+            code = main(["review-correction", "--user-id", self.context.user_id, "--correction-ref", corrected.entry_id,
+                         "--db-path", str(self.db_path), "--report-root", self.temp_dir.name,
+                         "--revised-growth", handle.name], stdout=output)
+        self.assertEqual(code, 0, output.getvalue())
+        self.assertEqual(json.loads(output.getvalue()), revised)
+        self.assertEqual(container.execution_plans.show(**plan_key), snapshot)
+        self.assertEqual(ledger.track_record(user_id=self.context.user_id), before)
 
     def test_start_links_handoff_and_preserves_user_isolation(self):
         workflow_run = self._create_workflow(
@@ -376,6 +516,49 @@ class PersistentResearchExplorationTest(unittest.TestCase):
             ),
             session,
         )
+
+    def test_conflict_survives_restart_and_requires_new_targeted_evidence(self):
+        run = self._create_workflow("workflow:exploration:conflict")
+        session = self.exploration.start_from_handoff(self.context, workflow_run_id=run.workflow_run_id)
+        thesis = next(item for item in session.hypotheses if item.role is HypothesisRole.THESIS)
+        impact = HypothesisImpactRecord(
+            thesis.hypothesis_id, HypothesisImpact.CONFLICT, "换基年使参与变放弃，哪一年的成本可持续？"
+        )
+        self.exploration.add_round(
+            self.context, session_id=session.session_id,
+            round_result=self._round(impact, as_of_date=self.task.as_of_date),
+        )
+        restarted = self._new_exploration_service(
+            self._new_workflow_coordinator(), UserSpaceService(SQLiteUserSpaceRepository(self.db_path))
+        )
+        session = restarted.resume_for_workflow(self.context, workflow_run_id=run.workflow_run_id)
+        question = session.questions[-1]
+        self.assertTrue(question.blocking)
+        self.assertEqual(question.reason, thesis.statement)
+        self.assertEqual(question.text, impact.rationale)
+        self.assertEqual(question.evidence_refs, ("evidence:round",))
+        review = session.conflict_review()
+        self.assertIn(thesis.statement, review["gaps"][0])
+        self.assertIn("evidence:round", review["gaps"][0])
+        self.assertIn(question.question_id, review["next_actions"][0])
+        session = restarted.record_query_result(
+            self.context, session_id=session.session_id, question_id=question.question_id,
+            query_id="query:unsupported", outcome="unsupported", summary="暂不支持",
+            evidence_refs=(), plan_payload={}, result_payload={}, defer_question=True,
+        )
+        self.assertEqual(session.questions[-1].status, question.status)
+        with self.assertRaisesRegex(ValueError, "换基年"):
+            restarted.mark_ready(self.context, session_id=session.session_id)
+        with self.assertRaisesRegex(ValueError, "延期"):
+            restarted.defer_question(self.context, session_id=session.session_id,
+                                     question_id=question.question_id, reason="暂缺")
+        with self.assertRaisesRegex(ValueError, "须先"):
+            restarted.update_hypothesis(self.context, session_id=session.session_id,
+                                        hypothesis=replace(thesis, status=HypothesisStatus.SUPPORTED), reason="沿用")
+        for ref in ("evidence:round", "evidence:other-session"):
+            with self.assertRaisesRegex(ValueError, "新发现"):
+                restarted.answer_question(self.context, session_id=session.session_id,
+                                          question_id=question.question_id, answer="仍可参与", evidence_refs=(ref,))
 
     def test_ready_gate_requires_tracks_falsification_and_counterargument(self):
         workflow_run = self._create_workflow(

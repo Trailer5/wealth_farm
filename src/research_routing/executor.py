@@ -33,6 +33,10 @@ _SINGLE_ASSET_RECIPES = {
 }
 _VIEW_RECIPES = frozenset({"view_test", "sector_view_recommendation"})
 _Q9_STEP_IDS = {"strategy_funnel": "sector_discovery", "multi_strategy_priority": "candidate_decisions"}
+_SECTOR_HANDOFF = (
+    "按档案 evidence_boundary 区分行业与公司证据。候选只供调查；用 sector-archive --transmission-json "
+    "核对实际采用、买方付款、成本、归母利润与稀释每股收益，不从行业趋势直接推断个股值得买。"
+)
 # Steps whose available part is reading the user's holdings and valuation.
 _PORTFOLIO_READ_STEPS = frozenset(
     {"portfolio_overlay", "portfolio_impact", "portfolio_valuation"}
@@ -146,7 +150,7 @@ class SectorRunnerProtocol(Protocol):
 class FunnelRunnerProtocol(Protocol):
     def resolve_scope(self, ref: Any) -> Any: ...
 
-    def run(self, scope: Any, *, as_of_date: str) -> dict[str, Any]: ...
+    def run(self, scope: Any, *, as_of_date: str, topic_input: dict[str, Any] | None = None) -> dict[str, Any]: ...
 
 
 class ThesisCheckerProtocol(Protocol):
@@ -222,17 +226,22 @@ class RecipeExecutor:
         request: ResearchRequest,
         *,
         discovery_request: Any | None = None,
+        topic_input: dict[str, Any] | None = None,
         cash: float | None = None,
     ) -> RecipeRunResult:
         """Route, then run executable steps; blocked routing has no side effects.
 
         ``cash`` is uninvested cash the user stated, passed to the portfolio steps.
+        ``topic_input`` records public attribution before a sector discovery screen.
         """
 
         routing = self.router.route(request)
         if routing.status in _NOT_EXECUTABLE:
             return RecipeRunResult(routing, RecipeRunStatus.NOT_EXECUTED)
         recipe_id = routing.recipe_ids[0]
+        if topic_input is not None and (recipe_id != "sector_discovery" or discovery_request is not None
+                                        or self.funnel is None or not request.subject_refs):
+            raise ValueError("选题来源只用于有范围的 sector_discovery 截面漏斗，不与事件名称发现混用")
         if recipe_id in _SINGLE_ASSET_RECIPES:
             outcomes = tuple(
                 outcome
@@ -273,7 +282,7 @@ class RecipeExecutor:
             outcomes = (
                 (self._discover(discovery_request),)
                 if discovery_request is not None or self.funnel is None or not request.subject_refs
-                else self._funnel(request)
+                else self._funnel(request, topic_input=topic_input)
             )
         elif recipe_id == "sector_brief":
             outcomes = self._sector_brief(request)
@@ -1129,6 +1138,7 @@ class RecipeExecutor:
                 artifacts=artifacts,
                 next_actions=(
                     "逐个维度引用数值、分位窗口和样本数，不只引用标签",
+                    _SECTOR_HANDOFF,
                     "代表性标的用 industry --code <代码> --members 与 valuation-position 比较",
                 ),
             ),
@@ -1235,6 +1245,7 @@ class RecipeExecutor:
                 "把用户观点改写为行业指数相对沪深300 的可证伪命题：填写 view_templates 中的 proposition 与 "
                 "expires_on，用 cli record-view --view-json <path> --supersedes-entry-id <用户观点条目> 入账",
                 "逐个行业引用档案维度的数值与分位，先写反对用户观点的证据",
+                _SECTOR_HANDOFF,
             ),
         )
         outcomes = [recorded, sector_outcome]
@@ -1246,14 +1257,14 @@ class RecipeExecutor:
                     item.status,
                     item.summary,
                     artifacts=item.artifacts,
-                    next_actions=item.next_actions,
+                    next_actions=(*item.next_actions, _SECTOR_HANDOFF) if item.step_id == "multi_strategy_priority" else item.next_actions,
                 )
                 for item in discovery
                 if item.step_id not in ("research_scope", "event_name_discovery")
             )
         return tuple(outcomes)
 
-    def _funnel(self, request: ResearchRequest) -> tuple[StepOutcome, ...]:
+    def _funnel(self, request: ResearchRequest, *, topic_input: dict[str, Any] | None = None) -> tuple[StepOutcome, ...]:
         ref = request.subject_refs[0]
         try:
             scope = self.funnel.resolve_scope(ref)  # type: ignore[union-attr]
@@ -1276,7 +1287,7 @@ class RecipeExecutor:
                 ),
             )
         try:
-            run = self.funnel.run(scope, as_of_date=request.as_of_date)  # type: ignore[union-attr]
+            run = self.funnel.run(scope, as_of_date=request.as_of_date, topic_input=topic_input)  # type: ignore[union-attr]
         except Exception as exc:  # noqa: BLE001 - reported to the Agent as a blocked step
             return (
                 StepOutcome(
@@ -1304,6 +1315,11 @@ class RecipeExecutor:
                 f"这里只列前 {shown} 个，全量用 cli discover --run-id <运行> --limit 0。",
                 artifacts={
                     "run_id": run["run_id"],
+                    "topic_context": run["topic_context"],
+                    "base_pack_count": run["base_pack_count"],
+                    "selected_for_base_pack": run["selected_for_base_pack"],
+                    "budget_limited_symbols": [item["symbol"] for item in run["candidates"]
+                                               if item["base_pack_status"] == "budget_limit"],
                     "context": run["context"],
                     "excluded": run["excluded"],
                     "rule_history_basis": run.get("rule_history_basis"),
@@ -1313,6 +1329,7 @@ class RecipeExecutor:
                 },
                 next_actions=(
                     "逐个候选引用入选理由、反证和数据缺口；候选是研究邀请，不是买入结论",
+                    "区分谁给范围、谁提标的和规则命中。给定赢家回放不算自主发现，转载不算独立复核",
                     "引用规则历史表现时写明样本数；insufficient_samples 的不得作为依据",
                     "未入选标的的原因用 cli discover --run-id <id> --symbols <代码> 查询",
                 ),
@@ -1327,7 +1344,7 @@ class RecipeExecutor:
                 )
                 if packs
                 else "没有候选，未生成基础包。",
-                artifacts={"base_packs": packs},
+                artifacts={"run_id": run["run_id"], "topic_context": run["topic_context"], "base_packs": packs},
                 next_actions=("从基础包开始深度研究；未完成的包按 summary 处理或用 run-single 重跑",) if packs else (),
             ),
             StepOutcome(

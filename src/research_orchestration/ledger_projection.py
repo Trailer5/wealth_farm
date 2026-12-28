@@ -35,7 +35,7 @@ from .final_decision_models import (
     FinalDecisionResearchReport,
 )
 from .position_models import PositionAction, PositionPlan
-from .suitability_models import SuitabilityAssessment, SuitabilityConfidence
+from .suitability_models import SuitabilityAction, SuitabilityAssessment, SuitabilityConfidence
 
 
 _SUITABILITY_CLAIMS = {
@@ -200,7 +200,12 @@ def project_final_decision(
         )
 
     timing = timing_section.outcome
-    if timing is FinalDecisionOutcome.TIMING_ACT:
+    if action_type in (ActionType.BUY, ActionType.ADD) and (
+        suitability_section.outcome is not FinalDecisionOutcome.SUITABILITY_CONSIDER
+        or suitability.action is not SuitabilityAction.CONSIDER
+    ):
+        actions = ()
+    elif timing is FinalDecisionOutcome.TIMING_ACT:
         actions = (scheduled_now(),)
     elif timing is FinalDecisionOutcome.TIMING_STAGE:
         actions = (

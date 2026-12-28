@@ -53,7 +53,7 @@ def parse_daily_k(text: str) -> list[dict[str, Any]]:
 
 
 def parse_qfq_factors(text: str) -> list[tuple[str, float, float]]:
-    """(effective date, f, c) ascending; an empty table means no corporate actions."""
+    """(effective date, f, c) ascending; an empty table supplies no distribution evidence."""
 
     start = text.find("{")
     if start < 0:
@@ -93,10 +93,20 @@ def bars_with_qfq_preclose(
         if day > end_date[:10]:
             break
         preclose = None
+        reference = None
         if previous is not None and close:
-            f_prev, c_prev = factor_on(str(previous["d"])[:10])
+            base_day = str(previous["d"])[:10]
+            f_prev, c_prev = factor_on(base_day)
             f_now, c_now = factor_on(day)
             preclose = (float(previous["c"]) * f_prev - (c_now - c_prev)) / f_now
+            reference = {
+                "date": base_day, "close": float(previous["c"]),
+                "basis": "qfq_factor" if dates and dates[0] <= base_day else "price",
+                "factor_changed": any(
+                    (factor, cash) != (f_prev, c_prev)
+                    for _, factor, cash in factors[bisect.bisect_right(dates, base_day):bisect.bisect_right(dates, day)]
+                ),
+            }
         if close:
             previous = row
         if day < start_date[:10] or not close:
@@ -112,7 +122,7 @@ def bars_with_qfq_preclose(
                 volume=to_optional_float(row.get("v")),
                 amount=to_optional_float(row.get("a")),
                 source=f"{source}:qfq_preclose",
-                raw=dict(row),
+                raw={**row, "return_reference": reference},
                 preclose=preclose if preclose and preclose > 0 else None,
             )
         )

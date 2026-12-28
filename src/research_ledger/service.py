@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections import Counter
 from collections.abc import Callable, Sequence
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from typing import Any
 
 from src.research_contracts import InvestmentThesis, Plan, View, ViewOrigin
@@ -119,8 +119,21 @@ class ResearchLedgerService:
         subject_id: str | None = None,
         source_ref: str | None = None,
         active_on: str | None = None,
+        known_at: str | None = None,
     ) -> tuple[LedgerEntry, ...]:
-        """With active_on, keep unexpired entries that were not revised."""
+        """Limit knowledge by inclusive, timezone-aware recorded_at, validity by active_on.
+
+        With known_at alone, return all versions recorded by that instant. With
+        both, apply only revisions known then and effective by active_on. Without
+        known_at, active_on retains the current ledger's supersession semantics.
+        """
+
+        if known_at is not None:
+            entries, _ = self._historical_entries(
+                user_id=user_id, entry_type=entry_type, subject_id=subject_id,
+                source_ref=source_ref, active_on=active_on, cutoff=_instant(known_at),
+            )
+            return entries
 
         entries = self.repository.list_entries(
             user_id=user_id,
@@ -137,6 +150,49 @@ class ResearchLedgerService:
             if item.as_of_date <= active_on <= item.effective_until
             and item.entry_id not in superseded
         )
+
+    def views_citing(
+        self, *, evidence_ref: str, user_id: str | None, known_at: str | None = None,
+    ) -> tuple[LedgerEntry, ...]:
+        """Find all visible versions citing this exact evidence or ledger entry ID.
+
+        Support and counterevidence both count. A report source, same subject,
+        or revision alone does not establish a dependency.
+        """
+        if not evidence_ref.strip():
+            raise ValueError("evidence_ref is required")
+        matches = []
+        for entry in self.list_entries(user_id=user_id, entry_type=LedgerEntryType.VIEW, known_at=known_at):
+            view = entry.artifact
+            if isinstance(view, View) and (evidence_ref in view.support_refs or evidence_ref in view.counter_refs):
+                matches.append(entry)
+        return tuple(matches)
+
+    def _historical_entries(
+        self, *, user_id: str | None, entry_type: LedgerEntryType | None,
+        subject_id: str | None, source_ref: str | None, active_on: str | None, cutoff: datetime,
+    ) -> tuple[tuple[LedgerEntry, ...], set[str]]:
+        """Resolve revisions before subject/source filters, even if a revision has since expired."""
+        if active_on is not None and date.fromisoformat(active_on).isoformat() != active_on:
+            raise ValueError("active_on must be YYYY-MM-DD")
+        visible = tuple(
+            item for item in self.repository.list_entries(user_id=user_id, entry_type=entry_type)
+            if _instant(item.recorded_at) <= cutoff
+        )
+        superseded = {
+            item.supersedes_entry_id for item in visible
+            if item.supersedes_entry_id is not None
+            and (active_on is None or item.as_of_date <= active_on)
+        }
+        entries = tuple(
+            item for item in visible
+            if (subject_id is None or item.subject_id == subject_id)
+            and (source_ref is None or item.source_ref == source_ref)
+            and (active_on is None or (
+                item.as_of_date <= active_on <= item.effective_until and item.entry_id not in superseded
+            ))
+        )
+        return entries, superseded
 
     def has_source(self, source_ref: str) -> bool:
         return self.repository.has_source(source_ref)
@@ -166,26 +222,45 @@ class ResearchLedgerService:
         entry_type: LedgerEntryType | None = None,
         subject_id: str | None = None,
         active_on: str | None = None,
+        known_at: str | None = None,
     ) -> dict[str, Any]:
-        """Entries with the latest settlement of each checkpoint, plus counts."""
+        """List versions and count the latest settlement per checkpoint visible at known_at.
 
-        superseded = self.repository.superseded_entry_ids() if active_on is None else set()
+        Entry visibility uses recorded_at; settlement visibility uses computed_at.
+        Both include the cutoff instant. See list_entries for active_on semantics.
+        """
+
+        cutoff = _instant(known_at) if known_at is not None else None
+        if cutoff is not None:
+            entries, superseded = self._historical_entries(
+                user_id=user_id, entry_type=entry_type, subject_id=subject_id,
+                source_ref=None, active_on=active_on, cutoff=cutoff,
+            )
+        else:
+            superseded = self.repository.superseded_entry_ids() if active_on is None else set()
+            entries = self.list_entries(
+                user_id=user_id, entry_type=entry_type, subject_id=subject_id, active_on=active_on,
+            )
         counts: Counter[str] = Counter()
         items = []
-        entries = self.list_entries(
-            user_id=user_id,
-            entry_type=entry_type,
-            subject_id=subject_id,
-            active_on=active_on,
-        )
         by_entry: dict[str, dict[str, Settlement]] = {}
-        for item in self.repository.iter_settlements(
-            tuple(entry.entry_id for entry in entries)
-        ):
+        changes: dict[str, list[dict[str, Any]]] = {}
+        history = self.repository.iter_settlements(tuple(entry.entry_id for entry in entries))
+        for item in sorted(history, key=lambda version: _instant(version.computed_at)):
+            if cutoff is not None and _instant(item.computed_at) > cutoff:
+                continue
             latest = by_entry.setdefault(item.entry_id, {})
             current = latest.get(item.checkpoint_date)
-            if current is None or item.computed_at > current.computed_at:
-                latest[item.checkpoint_date] = item
+            if current is not None:
+                before, after = current.to_dict(), item.to_dict()
+                changes.setdefault(item.entry_id, []).append({
+                    "checkpoint_date": item.checkpoint_date,
+                    "previous_id": current.settlement_id, "new_id": item.settlement_id,
+                    "computed_at": item.computed_at,
+                    "differences": {key: {"before": before[key], "after": after[key]} for key in before
+                                    if key not in ("settlement_id", "computed_at") and before[key] != after[key]},
+                })
+            latest[item.checkpoint_date] = item
         for entry in entries:
             latest = by_entry.pop(entry.entry_id, {})
             settlements = [latest[key] for key in sorted(latest)]
@@ -207,8 +282,13 @@ class ResearchLedgerService:
                     "superseded": entry.entry_id in superseded,
                     "artifact": entry.payload,
                     "settlements": [item.to_dict() for item in settlements],
+                    "settlement_changes": changes.get(entry.entry_id, []),
                 }
             )
+            if cutoff is not None:
+                items[-1].update(recorded_at=entry.recorded_at, supersedes_entry_id=entry.supersedes_entry_id)
+        if cutoff is not None:
+            return {"known_at": known_at, "active_on": active_on, "entries": items, "checkpoint_counts": dict(counts)}
         return {"entries": items, "checkpoint_counts": dict(counts)}
 
     def append_review(self, review: Review) -> Review:
@@ -230,6 +310,13 @@ class ResearchLedgerService:
 
     def _now(self) -> str:
         return self.clock().isoformat()
+
+
+def _instant(value: str) -> datetime:
+    instant = datetime.fromisoformat(value)
+    if instant.tzinfo is None:
+        raise ValueError("ledger history requires a timezone-aware timestamp")
+    return instant.astimezone(timezone.utc)
 
 
 def _check_ownership(

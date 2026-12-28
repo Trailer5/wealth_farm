@@ -1,9 +1,11 @@
 import unittest
+from datetime import date, timedelta
 from decimal import Decimal
 
 from src.portfolio_risk import (
     PreferenceHorizon,
     RiskProfile,
+    class_risk,
     equity_range,
     erc_weights,
     initial_preference,
@@ -35,6 +37,15 @@ def _preference(profile: RiskProfile, **overrides):
 
 
 class EquityRangeTest(unittest.TestCase):
+    def test_missing_shared_history_cannot_fund_an_equity_target(self):
+        days = [(date(2025, 1, 1) + timedelta(days=index)).isoformat() for index in range(122)]
+        risk = class_risk(
+            {"equity": dict(zip(days[1:], range(100, 221))), "bond": dict(zip(days[:-1], range(100, 221))), "cash": {}},
+            as_of_date=days[-1],
+        )
+        with self.assertRaisesRegex(ValueError, "共同收益"):
+            equity_range(_preference(RiskProfile.BALANCED), risk, defensive_mix={"bond": 1.0})
+
     def test_volatility_budget_binds_for_balanced(self):
         result = equity_range(
             _preference(RiskProfile.BALANCED, max_drawdown="0.30"), RISK, defensive_mix={"bond": 0.5, "cash": 0.5}

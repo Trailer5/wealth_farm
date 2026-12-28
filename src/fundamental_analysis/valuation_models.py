@@ -5,6 +5,8 @@ Design notes: docs/modules/3-分析工具/估值与财务分析模块.md, “设
 
 from __future__ import annotations
 
+from math import isfinite
+
 _GROWTH_BOUNDS = (-0.5, 1.0)
 _ITERATIONS = 100
 
@@ -27,6 +29,31 @@ def present_value(
         value += flow / (1 + discount_rate) ** year
     terminal = flow * (1 + terminal_growth) / (discount_rate - terminal_growth)
     return value + terminal / (1 + discount_rate) ** years
+
+
+def earnings_value_factor(
+    *,
+    growth: float,
+    payout: float,
+    discount_rate: float,
+    terminal_growth: float,
+    years: int,
+) -> float:
+    """Equity value per unit of year-one earnings, with a constant payout through perpetuity.
+
+    The first distribution occurs at year end. Growth starts in year two;
+    after the final explicit year only terminal growth applies.
+    """
+    if type(years) is not int or years < 1:
+        raise ValueError("years must be a positive integer")
+    if not all(isfinite(value) for value in (growth, payout, discount_rate, terminal_growth)):
+        raise ValueError("valuation assumptions must be finite")
+    if not 0 < payout <= 1 or min(growth, terminal_growth) <= -1:
+        raise ValueError("payout must be in (0, 1] and growth rates must exceed -100%")
+    return present_value(
+        payout / (1 + growth), growth, discount_rate=discount_rate,
+        terminal_growth=terminal_growth, years=years,
+    )
 
 
 def implied_growth(

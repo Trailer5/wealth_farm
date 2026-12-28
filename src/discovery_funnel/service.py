@@ -1,4 +1,4 @@
-"""Multi-strategy discovery funnel: scope → cross-section → strategy ranking → candidates."""
+"""Multi-strategy discovery funnel. See docs/modules/5-研究产物/标的发现模块.md."""
 
 from __future__ import annotations
 
@@ -8,6 +8,8 @@ from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
+from itertools import groupby
+from operator import itemgetter
 from statistics import mean
 from typing import Any
 
@@ -27,6 +29,7 @@ from .features import (
 from .history import RETURN_BASIS, replay, scope_context
 from .sqlite_repository import SQLiteDiscoveryFunnelRepository
 from .strategies import STRATEGIES, STRATEGY_VERSION, Strategy, StrategyResult, strategy
+from .topic_sources import topic_sources
 
 FUNNEL_VERSION = "discovery_funnel_v1"
 # Member-level history (own valuation percentile, drawdown, rule replay) is fetched per stock.
@@ -116,11 +119,18 @@ class DiscoveryFunnelService:
         base_pack_count: int = DEFAULT_BASE_PACKS,
         history: bool = True,
         allow_remote: bool = True,
+        topic_input: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        strategies = tuple(strategy(i) for i in strategy_ids) if strategy_ids else STRATEGIES
+        requested = tuple(strategy(key) for key in dict.fromkeys(strategy_ids)) if strategy_ids else STRATEGIES
+        strategies, aliases = _unique_strategies(requested)
         errors: dict[str, Any] = {}
         gaps: list[str] = []
         label, names, notes = self._scope_members(scope, allow_remote)
+        created_at = self.clock()
+        topic_context, sources = topic_sources(
+            topic_input, symbols=set(names), supplied=scope.kind == "symbols",
+            as_of_date=as_of_date, recorded_on=created_at.astimezone(timezone.utc).date().isoformat(),
+        )
         gaps.extend(notes)
         try:
             level1 = {
@@ -184,7 +194,32 @@ class DiscoveryFunnelService:
             f.symbol: {item.strategy_id: item.evaluate(f, context) for item in active} for f in evaluable
         }
         candidates = _rank_candidates(features, results, active)
+        base_pack_count = max(0, base_pack_count)
         checked = self._check_recurring(candidates, as_of_date, base_pack_count * RECURRING_CHECK_FACTOR)
+        selected = []
+        for candidate in candidates:
+            candidate["topic_source"] = sources[candidate["symbol"]]
+            candidate["priority"] = round(candidate["priority"], 4)
+            if candidate["one_off_suspected"]:
+                candidate["base_pack_status"] = "one_off_suspected"
+            elif len(selected) >= base_pack_count:
+                candidate["base_pack_status"] = "budget_limit"
+            else:
+                candidate["base_pack_status"] = "selected"
+                selected.append(candidate["symbol"])
+        allocations = {item["symbol"]: item["base_pack_status"] for item in candidates}
+        topic_context["named_leads"] = {
+            symbol: {
+                "origin": sources[symbol]["origin"], "ref": sources[symbol]["ref"],
+                "autonomous": sources[symbol]["autonomous"],
+                "base_pack_status": allocations.get(symbol), "excluded": excluded.get(symbol),
+                "failed": {key: [text for _, text in result.failed]
+                           for key, result in results.get(symbol, {}).items() if result.failed},
+                "missing": {key: list(result.missing)
+                            for key, result in results.get(symbol, {}).items() if result.missing},
+            }
+            for symbol in features if "ref" in sources[symbol]
+        }
         rule_history: dict[str, Any] = {}
         if member_history and history and active:
             rule_history = replay(
@@ -230,6 +265,8 @@ class DiscoveryFunnelService:
         payload = {
             "version": FUNNEL_VERSION,
             "strategy_version": STRATEGY_VERSION,
+            "strategy_aliases": aliases,
+            "topic_context": topic_context,
             "as_of_date": as_of_date,
             "scope": {**scope.to_dict(), "label": label, "member_count": len(names)},
             "data_basis": data_basis,
@@ -244,33 +281,33 @@ class DiscoveryFunnelService:
             "excluded": _excluded_summary(excluded, features),
             "candidate_count": len(candidates),
             "candidates": candidates,
-            "selected_for_base_pack": [
-                item["symbol"]
-                for item in candidates
-                if not item["one_off_suspected"]
-            ][: max(base_pack_count, 0)],
+            "base_pack_count": base_pack_count,
+            "selected_for_base_pack": selected,
+            "members": {
+                symbol: {
+                    "topic_source": sources[symbol],
+                    "features": member.to_dict(),
+                    "excluded": excluded.get(symbol),
+                    "results": {key: result.to_dict() for key, result in results.get(symbol, {}).items()},
+                }
+                for symbol, member in features.items()
+            },
             "gaps": gaps,
             "provider_errors": errors,
         }
         digest_source = {
             key: payload[key]
-            for key in ("version", "strategy_version", "as_of_date", "scope", "candidates", "selected_for_base_pack")
+            for key in (
+                "version", "strategy_version", "strategies", "strategy_aliases", "as_of_date", "scope",
+                "members", "candidates", "base_pack_count", "selected_for_base_pack", "topic_context",
+            )
         }
-        digest_source["features"] = [f.to_dict() for f in features.values()]
         digest = hashlib.sha256(
             json.dumps(digest_source, ensure_ascii=False, sort_keys=True, default=str).encode("utf-8")
         ).hexdigest()[:16]
         payload["run_id"] = f"discovery-funnel:{as_of_date}:{digest}"
-        payload["created_at"] = self.clock().isoformat()
+        payload["created_at"] = created_at.isoformat()
         payload["rule_history_basis"] = RETURN_BASIS if rule_history else None
-        payload["members"] = {
-            symbol: {
-                "features": f.to_dict(),
-                "excluded": excluded.get(symbol),
-                "results": {k: v.to_dict() for k, v in results.get(symbol, {}).items()},
-            }
-            for symbol, f in features.items()
-        }
         self.repository.save(payload)
         return payload
 
@@ -315,13 +352,17 @@ class DiscoveryFunnelService:
     def _scope_members(
         self, scope: DiscoveryScope, allow_remote: bool
     ) -> tuple[str, dict[str, str], list[str]]:
-        if scope.kind == "industry":
-            industry = self.sector_data.industry(scope.code, allow_remote=allow_remote)  # type: ignore[arg-type]
-            if industry is None:
-                raise KeyError(f"Unknown Shenwan industry: {scope.code}")
-            members = self.sector_data.members(industry.code, allow_remote=allow_remote)
-            label = scope.label or f"申万{industry.name}（{industry.code}，{industry.level} 级）"
-            return label, {m.symbol: m.name for m in members}, ["范围为申万当前成分"]
+        if scope.kind == "industry" and scope.code:
+            names = {}
+            labels = []
+            for code in dict.fromkeys(scope.code.split(",")):
+                industry = self.sector_data.industry(code, allow_remote=allow_remote)
+                if industry is None:
+                    raise KeyError(f"Unknown Shenwan industry: {code}")
+                members = self.sector_data.members(industry.code, allow_remote=allow_remote)
+                names.update({member.symbol: member.name for member in members})
+                labels.append(f"申万{industry.name}（{industry.code}，{industry.level} 级）")
+            return scope.label or "、".join(labels), names, [scope.origin or "范围为申万当前成分"]
         if scope.kind == "index":
             if self.index_members is None:
                 raise ValueError("Index scopes need an index member source")
@@ -330,7 +371,7 @@ class DiscoveryFunnelService:
             return label, dict(members), ["范围为指数当前成分，不是历史成分"]
         if scope.kind == "symbols":
             label = scope.label or f"指定标的 {len(scope.symbols)} 只"
-            return label, {symbol: "" for symbol in scope.symbols}, [scope.origin or "范围为 Agent 指定的标的清单"]
+            return label, {symbol: "" for symbol in scope.symbols}, [scope.origin or "范围为给定清单，不能据此认定自主发现"]
         snapshot = self.cross_section.market_snapshot(allow_remote=allow_remote)
         names = {row["symbol"]: row.get("name", "") for row in snapshot["rows"]}
         return scope.label or "全部 A 股（当前上市）", names, ["范围为当前上市 A 股，不含已退市公司"]
@@ -361,6 +402,20 @@ class DiscoveryFunnelService:
         return Financials(rows)
 
 
+def _unique_strategies(requested: tuple[Strategy, ...]) -> tuple[tuple[Strategy, ...], dict[str, str]]:
+    by_key: dict[tuple[Any, ...], Strategy] = {}
+    by_id: dict[str, tuple[Any, ...]] = {}
+    aliases: dict[str, str] = {}
+    for item in requested:
+        key = item.ranking_key()
+        if by_id.setdefault(item.strategy_id, key) != key:
+            raise ValueError(f"同一策略编号对应不同规则：{item.strategy_id}")
+        owner = by_key.setdefault(key, item)
+        if item.strategy_id != owner.strategy_id:
+            aliases[item.strategy_id] = owner.strategy_id
+    return tuple(by_key.values()), aliases
+
+
 def _latest_quarter_end(as_of_date: str) -> str:
     day = date.fromisoformat(as_of_date)
     period = shift_quarter(f"{day.year}-12-31", 0)
@@ -381,13 +436,19 @@ def _rank_candidates(
             for symbol, r in results.items()
             if r[item.strategy_id].passed
         )
-        for position, (_, symbol) in enumerate(keyed):
-            scores.setdefault(symbol, {})[item.strategy_id] = (position + 1) / len(keyed)
+        position = 0
+        for _, group in groupby(keyed, key=itemgetter(0)):
+            tied = list(group)
+            percentile = (position + (len(tied) + 1) / 2) / len(keyed)
+            for _, symbol in tied:
+                scores.setdefault(symbol, {})[item.strategy_id] = percentile
+            position += len(tied)
+    priorities = {symbol: len(hits) + mean(hits.values()) for symbol, hits in scores.items()}
     ranked = sorted(
         scores,
         key=lambda s: (
             one_off_suspicion(features[s]) is not None,
-            -(len(scores[s]) + mean(scores[s].values())),
+            -priorities[s],
             s,
         ),
     )
@@ -415,7 +476,7 @@ def _rank_candidates(
                 "board": listing_board(symbol),
                 "industry_l1": f.industry_l1,
                 "strategies": list(passed),
-                "priority": round(len(scores[symbol]) + mean(scores[symbol].values()), 4),
+                "priority": priorities[symbol],
                 "one_off_suspected": suspicion is not None,
                 "strategy_scores": {k: round(v, 4) for k, v in scores[symbol].items()},
                 "reasons": {sid: list(r.reasons) for sid, r in passed.items()},

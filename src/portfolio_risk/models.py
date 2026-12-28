@@ -181,6 +181,18 @@ class PortfolioConstraintSnapshot:
     tranche_fractions: tuple[Decimal, ...] = ()
     evidence_refs: tuple[str, ...] = ()
     created_at: str = ""
+    pending_buy: Decimal | None = None
+    pending_cash: Decimal | None = None
+    reserved_cash: Decimal | None = None
+
+    @property
+    def commitments(self) -> tuple[Decimal | None, Decimal | None, Decimal | None]:
+        """Subject pending notional, gross portfolio pending cash, and reserves beyond the cash floor.
+
+        Both current cash and the deployable budget are before pending purchases.
+        Confirm zero explicitly; an incomplete snapshot cannot support new exposure.
+        """
+        return self.pending_buy, self.pending_cash, self.reserved_cash
 
     def __post_init__(self) -> None:
         for value, name in (
@@ -222,6 +234,14 @@ class PortfolioConstraintSnapshot:
             raise ValueError(
                 "average_daily_traded_notional must be positive"
             )
+        if any(amount is not None for amount in self.commitments):
+            if self.pending_buy is None or self.pending_cash is None or self.reserved_cash is None:
+                raise ValueError("confirm pending_buy, pending_cash and reserved_cash together")
+            _validate_non_negative_decimal(self.pending_buy, "pending_buy")
+            _validate_non_negative_decimal(self.pending_cash, "pending_cash")
+            _validate_non_negative_decimal(self.reserved_cash, "reserved_cash")
+            if self.pending_buy > self.pending_cash:
+                raise ValueError("pending_cash must include pending_buy")
         if self.planned_deployable_cash > self.current_cash:
             raise ValueError(
                 "planned_deployable_cash must not exceed current_cash"
@@ -317,6 +337,10 @@ class PortfolioConstraintSnapshot:
             "as_of_date": self.as_of_date,
             "currency": self.currency,
             "current_cash": str(self.current_cash),
+            **({
+                "pending_buy": str(self.pending_buy), "pending_cash": str(self.pending_cash),
+                "reserved_cash": str(self.reserved_cash),
+            } if self.pending_buy is not None else {}),
             "planned_deployable_cash": str(
                 self.planned_deployable_cash
             ),
@@ -370,6 +394,9 @@ class PortfolioConstraintSnapshot:
             "currency",
             "current_cash",
             "planned_deployable_cash",
+            "pending_buy",
+            "pending_cash",
+            "reserved_cash",
             "min_target_weight",
             "max_single_asset_weight",
             "min_cash_weight",
@@ -426,6 +453,9 @@ class PortfolioConstraintSnapshot:
             as_of_date=payload["as_of_date"],
             currency=payload["currency"],
             current_cash=Decimal(str(payload["current_cash"])),
+            pending_buy=Decimal(str(payload["pending_buy"])) if "pending_buy" in payload else None,
+            pending_cash=Decimal(str(payload["pending_cash"])) if "pending_cash" in payload else None,
+            reserved_cash=Decimal(str(payload["reserved_cash"])) if "reserved_cash" in payload else None,
             planned_deployable_cash=Decimal(
                 str(payload["planned_deployable_cash"])
             ),

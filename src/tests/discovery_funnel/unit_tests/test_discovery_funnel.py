@@ -1,7 +1,9 @@
 import tempfile
 import unittest
+from dataclasses import replace
 from datetime import date, timedelta
 from pathlib import Path
+from unittest.mock import patch
 
 from src.discovery_funnel import (
     DiscoveryFunnelService,
@@ -10,6 +12,7 @@ from src.discovery_funnel import (
 )
 from src.discovery_funnel.features import shift_quarter
 from src.discovery_funnel.service import listing_board
+from src.discovery_funnel.strategies import EARNINGS_INFLECTION, QUALITY_DRAWDOWN, QUALITY_VALUE, _roe
 from src.sector_data import IndustryMember, SwIndustry
 
 AS_OF = "2026-10-23"
@@ -145,6 +148,138 @@ class DiscoveryFunnelTest(unittest.TestCase):
 
     def tearDown(self):
         self.temp_dir.cleanup()
+
+    def _one_pack(self, *rules, strategy_ids=None):
+        with patch("src.discovery_funnel.service.STRATEGIES", rules):
+            return self.service.run(
+                DiscoveryScope.parse("industry:801120"), as_of_date=AS_OF, strategy_ids=strategy_ids,
+                base_pack_count=1, history=False, allow_remote=False,
+            )
+
+    def test_alias_does_not_take_the_one_pack_but_a_different_rule_can(self):
+        rules = (QUALITY_VALUE, EARNINGS_INFLECTION)
+        original = self._one_pack(*rules)
+        repeated = self._one_pack(strategy_ids=("quality_value", "earnings_inflection", "quality_value"))
+        alias = replace(QUALITY_VALUE, strategy_id="quality_copy", name="另一种说法")
+        copied = self._one_pack(*rules, alias)
+        independent = self._one_pack(*rules, QUALITY_DRAWDOWN)
+
+        def priorities(run):
+            return {item["symbol"]: item["priority"] for item in run["candidates"]}
+
+        self.assertEqual(original["selected_for_base_pack"], ["000004"])
+        self.assertEqual(priorities(original)["000001"], 1.75)
+        self.assertEqual(priorities(original)["000004"], 2.0)
+        for result in (repeated, copied):
+            self.assertEqual(result["selected_for_base_pack"], original["selected_for_base_pack"])
+            self.assertEqual(priorities(result), priorities(original))
+        self.assertEqual(independent["selected_for_base_pack"], ["000005"])
+        self.assertEqual(set(priorities(independent)), set(priorities(original)))
+        self.assertEqual(repeated["run_id"], original["run_id"])
+        self.assertEqual(self.service.get(copied["run_id"])["strategy_aliases"], {"quality_copy": "quality_value"})
+        stored = self.service.get(independent["run_id"])
+        ranked = {item["symbol"]: item for item in stored["candidates"]}
+        self.assertEqual(ranked["000005"]["strategies"], ["quality_value", "quality_drawdown"])
+        self.assertEqual(ranked["000005"]["base_pack_status"], "selected")
+        self.assertEqual(ranked["000004"]["base_pack_status"], "budget_limit")
+        self.assertEqual(ranked["000009"]["base_pack_status"], "one_off_suspected")
+        self.assertEqual(set(stored["members"]), set(MEMBERS))
+        self.assertEqual(self.service.get(original["run_id"])["selected_for_base_pack"], ["000004"])
+
+    def test_given_winner_and_rule_screen_keep_different_origins_even_when_selected(self):
+        for scope, origin in (("industry:801120", "rule"), ("symbols:4,2", "supplied")):
+            run = self.service.run(DiscoveryScope.parse(scope), as_of_date=AS_OF,
+                                   strategy_ids=("earnings_inflection",), base_pack_count=1,
+                                   history=False, allow_remote=False)
+            self.assertEqual(run["selected_for_base_pack"], ["000004"])
+            saved = self.service.get(run["run_id"])
+            source = saved["members"]["000004"]["topic_source"]
+            self.assertEqual(source["origin"], origin)
+            self.assertFalse(source["autonomous"])
+            self.assertEqual(saved["candidates"][0]["topic_source"], source)
+            self.assertEqual(saved["members"]["000002"]["topic_source"]["origin"], origin)
+            self.assertTrue(saved["members"]["000002"]["excluded"])
+
+    def test_attribution_is_not_a_vote_and_reviews_follow_original_sources(self):
+        from datetime import datetime, timezone
+
+        self.service.clock = lambda: datetime(2026, 10, 23, tzinfo=timezone.utc)
+        primary = dict(role="lead", ref="filing", original_ref="filing", available_on=AS_OF)
+        copy = dict(primary, role="review", ref="wire")
+        buyer = dict(copy, ref="buyer", original_ref="buyer")
+        lead = dict(symbol="4", origin="agent", ref="question:a", materials=[primary, copy, buyer])
+        given = dict(symbol="1", origin="user", ref="ask:1", materials=[primary, dict(buyer, ref="copy:buyer")])
+        spec = dict(mode="live", origin="agent", ref="topic:1", leads=[lead, given])
+
+        def screen(topic, scope="industry:801120"):
+            return self.service.run(DiscoveryScope.parse(scope), as_of_date=AS_OF, base_pack_count=1,
+                                    history=False, allow_remote=False, topic_input=topic,
+                                    strategy_ids=("quality_value", "earnings_inflection"))
+
+        result = screen(spec)
+        source = result["members"]["000004"]["topic_source"]
+        self.assertTrue(source["autonomous"])
+        self.assertEqual(source["additional_review_originals"], ["buyer"])
+        self.assertEqual(result["topic_context"]["additional_review_originals"], ["buyer"])
+        self.assertEqual(result["topic_context"]["named_leads"]["000001"]["base_pack_status"], "budget_limit")
+        same_source = screen(dict(spec, leads=[dict(lead, materials=[primary, copy, dict(copy, ref="wire:2")])]))
+        self.assertEqual(same_source["topic_context"]["additional_review_originals"], [])
+        repeated = dict(lead, materials=[buyer, primary, copy, copy])
+        self.assertEqual(screen(dict(spec, leads=[spec["leads"][1], repeated]))["run_id"], result["run_id"])
+        replay = screen(dict(spec, mode="replay"))
+        self.assertNotEqual(replay["run_id"], result["run_id"])
+        self.assertEqual(replay["selected_for_base_pack"], result["selected_for_base_pack"])
+        saved = self.service.get(result["run_id"])
+        self.assertEqual(saved["members"]["000001"]["topic_source"]["origin"], "user")
+        self.assertEqual(next(row for row in saved["candidates"] if row["symbol"] == "000001")["base_pack_status"], "budget_limit")
+        self.assertEqual(saved["members"]["000005"]["topic_source"]["origin"], "rule")
+        for run in (replay, screen(spec, "symbols:4,1"), screen(dict(spec, origin="user")),
+                    screen(dict(spec, leads=[dict(lead, materials=[copy])]))):
+            self.assertFalse(run["members"]["000004"]["topic_source"]["autonomous"])
+        self.service.clock = lambda: datetime(2026, 10, 24, tzinfo=timezone.utc)
+        self.assertEqual(screen(spec)["run_id"], replay["run_id"])
+        for leads in ([lead, dict(lead, symbol="000004")], [dict(lead, symbol="99")],
+                      [dict(lead, materials=[dict(primary, available_on="2026-10-24")])],
+                      [dict(lead, materials=[primary, dict(primary, original_ref="other")])],
+                      [lead, dict(given, materials=[dict(primary, available_on="2026-10-22")])]):
+            with self.assertRaises(ValueError):
+                screen(dict(spec, leads=leads))
+
+    def test_rule_parameters_and_mechanism_matter_even_when_hits_are_identical(self):
+        def with_roe(threshold):
+            return replace(QUALITY_VALUE, strategy_id="variant", conditions=(_roe(threshold), *QUALITY_VALUE.conditions[1:]))
+
+        equivalent = self._one_pack(QUALITY_VALUE, with_roe(10.0))
+        self.assertEqual(equivalent["strategy_aliases"], {"variant": "quality_value"})
+        for variant in (with_roe(10.1), replace(QUALITY_VALUE, strategy_id="variant", sort_key=QUALITY_DRAWDOWN.sort_key)):
+            distinct = self._one_pack(QUALITY_VALUE, variant)
+            self.assertFalse(distinct["strategy_aliases"])
+            for candidate in distinct["candidates"]:
+                self.assertEqual(candidate["strategies"], ["quality_value", "variant"])
+        with self.assertRaisesRegex(ValueError, "同一策略编号"):
+            self._one_pack(QUALITY_VALUE, replace(QUALITY_DRAWDOWN, strategy_id="quality_value"))
+
+    def test_equal_raw_scores_share_the_average_rank(self):
+        tied = replace(QUALITY_VALUE, sort_key=lambda features, context: 1.0)
+        run = self._one_pack(tied)
+        self.assertEqual([item["strategy_scores"]["quality_value"] for item in run["candidates"]], [0.625] * 4)
+        self.assertEqual(run["selected_for_base_pack"], ["000001"])
+
+    def test_empty_shortlists_preserve_distinct_eliminations_and_budgets(self):
+        scope = DiscoveryScope.parse("symbols:000007")
+        def screen(rule, count):
+            return self.service.run(scope, as_of_date=AS_OF, strategy_ids=(rule,), base_pack_count=count,
+                                    history=False, allow_remote=False)
+
+        original = screen("quality_value", 1)
+        other = screen("earnings_inflection", 1)
+        skipped = screen("quality_value", 0)
+        self.assertFalse(original["candidates"] or other["candidates"])
+        self.assertNotEqual(original["run_id"], other["run_id"])
+        self.assertNotEqual(original["run_id"], skipped["run_id"])
+        stored = self.service.get(original["run_id"])
+        self.assertTrue(stored["members"]["000007"]["results"]["quality_value"]["failed"])
+        self.assertEqual(stored["base_pack_count"], 1)
 
     def test_industry_scope_ranks_candidates_with_reasons_and_rule_history(self):
         run = self.service.run(DiscoveryScope.parse("industry:801120"), as_of_date=AS_OF)

@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import re
 from datetime import date, timedelta
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
@@ -29,9 +30,10 @@ from src.portfolio_risk import (
     trade_behaviours,
     weights_of,
 )
+from src.portfolio_risk.capital_replay import replay_capital
 from src.portfolio_risk.diagnostics import RISK_WINDOW_DAYS
 from src.research_contracts import ASSET_CLASS_CASH
-from src.research_ledger import ResearchLedgerService, due_review_nodes, summarize_decisions
+from src.research_ledger import LedgerEntryType, ResearchLedgerService, due_review_nodes, summarize_decisions
 from src.research_ledger.decision_review import ACTION_LABELS, SOURCE_LABELS
 from src.user_space import UserContext
 
@@ -41,8 +43,10 @@ _BUY_ACTIONS = frozenset({"buy", "add"})
 # Development sample judgements in the ledger; never part of a user's record unless asked for.
 DEV_SEED_PREFIX = "dev-seed:"
 _SELL_ACTIONS = frozenset({"reduce", "exit"})
+_PATH_LABELS = {"original": "原计划", "simple": "简单替代", "research": "研究方案"}
 _EXECUTION_LABELS = {
-    "executed": "已执行",
+    "executed": "有匹配成交",
+    "ambiguous": "成交归属待核",
     "not_executed": "未执行",
     "not_triggered": "条件未出现",
     "open": "仍在窗口内",
@@ -85,20 +89,31 @@ class DecisionReviewService:
         allow_remote: bool = True,
         write_report: bool = True,
         include_dev_seed: bool = False,
+        capital_input: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         context = UserContext(user_id=user_id)
-        entries = self.ledger.track_record(user_id=user_id)["entries"]
+        cutoff = f"{as_of_date}T23:59:59.999999Z"
+        record = self.ledger.track_record(user_id=user_id, known_at=cutoff)
+        entries = [item for item in record["entries"] if item["as_of_date"] <= as_of_date]
         seeded = [item for item in entries if item["source_ref"].startswith(DEV_SEED_PREFIX)]
         if not include_dev_seed:
             entries = [item for item in entries if not item["source_ref"].startswith(DEV_SEED_PREFIX)]
+        replaced = {item.get("supersedes_entry_id") for item in entries}
+        entries = [
+            dict(item, superseded=item["entry_id"] in replaced,
+                 settlements=[row for row in item["settlements"] if row["checkpoint_date"] <= as_of_date])
+            for item in entries
+        ]
         labels = self._labels({item["subject_id"] for item in entries})
         personal = [item for item in entries if item["scope"] == "personal"]
-        trades = self.portfolio_risk.list_trades(context)
+        all_trades = self.portfolio_risk.list_trades(context)
+        trades = [trade for trade in all_trades if trade.trade_date <= as_of_date]
         for trade in trades:
             labels.setdefault(trade.asset_id, self._labels({trade.asset_id}).get(trade.asset_id, trade.asset_id))
         payload: dict[str, Any] = {
             "user_id": user_id,
             "as_of_date": as_of_date,
+            "known_at": cutoff,
             "decisions": summarize_decisions(entries, as_of_date=as_of_date, labels=labels),
             "review_nodes": due_review_nodes(personal, as_of_date=as_of_date),
             "execution": _execution(personal, trades, as_of_date, labels),
@@ -106,15 +121,65 @@ class DecisionReviewService:
             "dev_seed": {"entries": len(seeded), "included": include_dev_seed},
             "gaps": [],
         }
-        if calibrate:
+        if payload["execution"] and payload["execution"]["ambiguous_trades"]:
+            payload["gaps"].append("同一成交匹配多个动作，请用成交凭证核对归属；重叠部分不计入任何动作")
+        if capital_input is not None:
+            if not isinstance(capital_input, dict) or capital_input.get("user_id") != user_id:
+                raise ValueError("资金复盘输入须与当前 user_id 一致")
+            replay = replay_capital(capital_input, as_of_date=as_of_date)
+            replay["original_basis"] = self._original_basis(user_id, capital_input, replay)
+            payload["capital_replay"] = replay
+            if replay["original_basis"]["status"] == "reconstructed":
+                payload["gaps"].append("无可核对的事前计划动作，只能重构；未提供原方案时不推算原计划差额")
+            for name, path in replay["paths"].items():
+                payload["gaps"].extend(f"{_PATH_LABELS[name]}：{gap}" for gap in path["gaps"])
+        if calibrate and len(trades) != len(all_trades):
+            payload["calibration"] = None
+            payload["gaps"].append("截止日后还有交易，不能用当前持仓重建当时的组合，未做偏好校准")
+        elif calibrate:
             payload["calibration"] = self._calibrate(
                 context, as_of_date, cash, allow_remote, trades, labels, payload["gaps"]
             )
         payload["summary"] = _summary(payload)
         payload["limitations"] = _limitations()
+        if capital_input is not None:
+            payload["limitations"].append(
+                "资金复盘是单独输入的模拟，非成交或研究增收证明。仅核对事前计划动作，不核定金额、收益或风险；"
+                "按同币种含息回款扣退出税费，闲置现金零息。先核对用款与风险缺口，未到账不等于亏损。"
+            )
         if write_report:
             payload["report_path"] = str(self._write_report(payload))
         return payload
+
+    def _original_basis(self, user_id: str, spec: dict[str, Any], replay: dict[str, Any]) -> dict[str, Any]:
+        """Match only actions already on file before the decision day, not hindsight amounts."""
+        original = spec.get("original") or {}
+        entry_id = original.get("plan_entry_id")
+        if entry_id is not None and not isinstance(entry_id, str):
+            raise ValueError("plan_entry_id 需要原计划账本编号")
+        basis = {"status": "reconstructed", "plan_entry_id": entry_id}
+        if not entry_id or not original["lots"]:
+            return basis
+        day = date.fromisoformat(replay["decision_on"])
+        cutoff = f"{day - timedelta(days=1)}T23:59:59.999999Z"
+        plans = self.ledger.list_entries(
+            user_id=user_id, entry_type=LedgerEntryType.PLAN, active_on=day.isoformat(), known_at=cutoff,
+        )
+        plan = next((item for item in plans if item.entry_id == entry_id and item.user_id == user_id
+                     and not item.source_ref.startswith(DEV_SEED_PREFIX)), None)
+        if plan is None:
+            return basis
+        actions = {item["action_id"]: item for item in plan.payload["actions"]}
+        for lot in replay["paths"]["original"]["lots"]:
+            action = actions.pop(lot.get("action_id"), None)
+            if not action or action["asset_id"] != lot["asset_id"] or action["action_type"] not in _BUY_ACTIONS:
+                return basis
+            trigger = action["trigger"]
+            if not trigger["valid_from"] <= lot["start"] <= trigger["valid_until"]:
+                return basis
+            if trigger.get("scheduled_on") != lot["start"]:
+                return basis
+        return {"status": "prior_actions_matched", "plan_entry_id": entry_id, "recorded_at": plan.recorded_at}
 
     def _calibrate(
         self,
@@ -129,6 +194,9 @@ class DecisionReviewService:
         preference = self.portfolio_risk.latest_preference(context)
         if preference is None:
             gaps.append("没有已记录的投资偏好，无法做偏好校准；先用 record-preference 记录")
+            return None
+        if preference.recorded_on > as_of_date:
+            gaps.append("最新偏好晚于复盘截止日，未用后来的偏好校准过去")
             return None
         try:
             state = self.diagnosis.collect(
@@ -252,7 +320,7 @@ def _execution(
     if not trades:
         return None
     rows = []
-    used: set[str] = set()
+    candidates: dict[str, list[str]] = {}
     for entry in entries:
         if entry["entry_type"] != "action" or entry["superseded"]:
             continue
@@ -279,7 +347,8 @@ def _execution(
         not_triggered = any("未触发" in (item.get("note") or "") for item in entry["settlements"])
         if matched:
             status = "executed"
-            used.update(item.trade_id for item in matched)
+            for item in matched:
+                candidates.setdefault(item.trade_id, []).append(entry["entry_id"])
         elif not_triggered:
             status = "not_triggered"
         elif trigger["valid_until"] < as_of_date:
@@ -296,12 +365,18 @@ def _execution(
                 "trades": [item.trade_id for item in matched],
             }
         )
+    ambiguous = {key: ids for key, ids in candidates.items() if len(ids) > 1}
     counts: dict[str, int] = {}
     for row in rows:
+        if row["trades"]:
+            row["trades"] = [key for key in row["trades"] if key not in ambiguous]
+            if not row["trades"]:
+                row["status"] = "ambiguous"
         counts[row["status"]] = counts.get(row["status"], 0) + 1
     return {
         "actions": rows,
         "counts": counts,
+        "ambiguous_trades": ambiguous,
         "unplanned_trades": [
             {
                 "trade_id": item.trade_id,
@@ -310,7 +385,7 @@ def _execution(
                 "side": item.side.value,
             }
             for item in trades
-            if item.trade_id not in used
+            if item.trade_id not in candidates
         ],
     }
 
@@ -337,8 +412,19 @@ def _summary(payload: dict[str, Any]) -> list[str]:
         if stats["small_sample"]:
             text += "，样本太少，不作解读"
         if "timing_contribution_mean" in stats:
-            text += f"；择时贡献平均 {stats['timing_contribution_mean']:+.2%}（{stats['timing_contribution_positive']}/{stats['timing_contribution_count']} 条为正）"
+            text += f"；择时贡献平均 {stats['timing_contribution_mean']:+.2%}（动作等权，非本金收益；{stats['timing_contribution_positive']}/{stats['timing_contribution_count']} 条为正）"
         lines.append(text)
+    if replay := payload.get("capital_replay"):
+        basis = "事前计划动作匹配，金额按情景" if replay["original_basis"]["status"] == "prior_actions_matched" else "仅事后重构"
+        lines.append(f"同一本金模拟（{basis}）：{replay['start']} 至 {replay['use_on']}，需用 {replay['required']} {replay['currency']}")
+        for name, path in replay["paths"].items():
+            value = path["available"] if path["available"] is not None else "不可算"
+            gaps = "；".join(path["gaps"])
+            lines.append(f"{_PATH_LABELS[name]}：用款日可用 {value}" + (f"；{gaps}" if gaps else ""))
+        for name, difference in replay["available_difference"].items():
+            if difference is not None:
+                limit = "（用款、到账或风险有缺口，仅比较可用现金）" if name in replay["cash_only"] else ""
+                lines.append(f"研究方案相对{_PATH_LABELS[name]}可用现金差额 {Decimal(difference):+.2f} {replay['currency']}{limit}")
     due = payload["review_nodes"]["due"]
     if due:
         lines.append(f"已到期的计划复盘节点 {len(due)} 个，最早 {due[0]['review_on']}")
@@ -369,6 +455,8 @@ def _limitations() -> list[str]:
         "带替代标的的动作以替代标的为不动。每条动作等权，没有按金额加权",
         "命中按各判断自己的结算规则（有基准时看超额），择时贡献看绝对收益，所以买入可能跑赢基准算命中、但择时贡献为负",
         "同组少于 5 条时只列出，不解读；被修订的判断只计新版本",
+        "账本按截止日 UTC 日末可见版本、结算计算时间和检查点筛选。流水只按成交日截断，可能含后补记录",
+        "匹配仅核对标的、方向和时间窗，不能证明计划数量全部成交；同笔成交命中多个动作时不自动分配",
         "回放是当前持仓按固定权重的假设历史，不是用户的实际经历；实际回撤需要交易流水，且只覆盖流水开始之后",
         "流水重建不含现金，按收盘价成交；流水与当前持仓不一致时不重建",
         "行为提示是规则提示，不是结论；偏好不会被自动修改",

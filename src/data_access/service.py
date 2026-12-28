@@ -55,7 +55,7 @@ from .models import (
     FUND_DATASETS,
 )
 from .sqlite_repository import SQLiteDataAccessRepository
-from .total_return import PRICE_BASIS_TOTAL_RETURN, forward_adjusted_bars
+from .total_return import PRICE_BASIS_TOTAL_RETURN, forward_adjusted_bars, reference_evidence, reference_group
 from .trading_calendar import TradingCalendarService, hk_latest_completed_date, us_latest_completed_date
 
 _MAX_LEADING_GAP_DAYS = 15
@@ -211,13 +211,20 @@ class DataAccessService:
                 max_age_seconds=request.max_age_seconds,
             )
         coverage = _choose_coverage(sqlite_coverage, daily_coverage)
+        cached_priority = remote_sources
+        if request.dataset in TOTAL_RETURN_BAR_DATASETS:
+            if request.allow_remote and request.parameters.get("refresh"):
+                coverage = None
+            elif coverage and not request.remote_sources and coverage.source in remote_sources:
+                cached_priority = (coverage.source,) + tuple(name for name in remote_sources if name != coverage.source)
         records = _merge_daily_bars(
             daily_records=daily_records,
             sqlite_records=sqlite_records,
-            source_priority=remote_sources,
+            source_priority=cached_priority,
             prefer_sqlite=sqlite_coverage is not None or daily_coverage is None,
         )
         if coverage is not None:
+            request_metadata.update(_comparison_metadata(sqlite_records, request.dataset, records))
             return self._response(
                 asset=asset,
                 request=request,
@@ -238,6 +245,7 @@ class DataAccessService:
             )
 
         if not request.allow_remote:
+            request_metadata.update(_comparison_metadata(sqlite_records, request.dataset, records))
             return self._response(
                 asset=asset,
                 request=request,
@@ -277,23 +285,14 @@ class DataAccessService:
                 end_date=request.end_date,
                 source=successful_sources[0],
             )
-            priority = successful_sources + tuple(
-                item for item in remote_sources if item not in successful_sources
-            )
             records = _merge_daily_bars(
                 daily_records=daily_records,
                 sqlite_records=sqlite_records,
-                source_priority=priority,
+                source_priority=successful_sources + tuple(name for name in remote_sources if name not in successful_sources),
                 prefer_sqlite=True,
             )
             request_metadata["successful_sources"] = list(successful_sources)
-            conflicts = _source_conflicts(
-                sqlite_records,
-                total_return=request.dataset in TOTAL_RETURN_BAR_DATASETS,
-            )
-            if conflicts:
-                request_metadata["source_conflict_count"] = len(conflicts)
-                request_metadata["source_conflicts"] = conflicts[:10]
+            request_metadata.update(_comparison_metadata(sqlite_records, request.dataset, records))
             return self._response(
                 asset=asset,
                 request=request,
@@ -316,6 +315,7 @@ class DataAccessService:
             )
         except Exception as exc:
             if request.allow_stale_on_error and records:
+                request_metadata.update(_comparison_metadata(sqlite_records, request.dataset, records))
                 return self._response(
                     asset=asset,
                     request=request,
@@ -1351,11 +1351,16 @@ class DataAccessService:
         metadata.update(extra_metadata or {})
         if request.dataset in TOTAL_RETURN_BAR_DATASETS:
             records = forward_adjusted_bars(records)
-            metadata["price_basis"] = PRICE_BASIS_TOTAL_RETURN
+            gaps = [row["return_link"] for row in records[1:] if row["price_basis"] != PRICE_BASIS_TOTAL_RETURN]
+            metadata["return_gaps"] = gaps
+            metadata["price_basis"] = ("unavailable" if any(link["status"] == "unavailable" for link in gaps)
+                                       else "price" if gaps else PRICE_BASIS_TOTAL_RETURN)
             metadata["price_basis_note"] = (
-                "OHLC 按除权参考前收盘价链接前复权，参考价可能由复权因子推算，收盘比值等于含分红再投资的日总回报；"
-                "最后一条保持实际成交价，unadjusted_close 为未复权收盘价。"
+                "存在未核实区间，不得跨缺口计算总回报。请核对基准日、价格单位和分派因子。"
+                if gaps else "按除权参考前收链接，分派按参考价再投资，不代表实际到账或成交。"
             )
+            if len(records) < 2:
+                metadata.update(price_basis="unavailable", price_basis_note="不足两个价格，无法计算区间回报。")
         return DataAccessResponse(
             asset=asset,
             dataset=request.dataset,
@@ -1514,6 +1519,24 @@ _PRICE_CONFLICT_TOLERANCE = 0.005
 _RETURN_CONFLICT_TOLERANCE = 0.002
 
 
+def _comparison_metadata(
+    records: list[dict[str, object]], dataset: str, selected: list[dict[str, object]],
+) -> dict[str, object]:
+    total_return = dataset in TOTAL_RETURN_BAR_DATASETS
+    conflicts = _source_conflicts(records, total_return=total_return)
+    if total_return:
+        by_day = {row["trade_date"]: row for row in selected}
+        for record in records:
+            row = by_day[record["trade_date"]]
+            row.setdefault("return_sources", {})[record["source"]] = {
+                "close": record.get("close"), "preclose": record.get("preclose"),
+                "reference": reference_evidence(record),
+            }
+        for conflict in conflicts:
+            by_day[conflict["trade_date"]]["return_conflict"] = conflict
+    return {"source_conflict_count": len(conflicts), "source_conflicts": conflicts[:10]}
+
+
 def _source_conflicts(
     records: list[dict[str, object]],
     *,
@@ -1522,6 +1545,8 @@ def _source_conflicts(
     """Dates where two sources disagree on the close (or daily total return)."""
 
     by_date: dict[str, dict[str, float]] = {}
+    references: dict[str, dict[str, dict[str, object]]] = {}
+    source_ids: dict[tuple[str, str], str] = {}
     for record in records:
         close = _positive_number(record.get("close"))
         if close is None:
@@ -1531,6 +1556,10 @@ def _source_conflicts(
             if preclose is None:
                 continue
             value = close / preclose
+            day = str(record.get("trade_date"))
+            name = _source_name(str(record.get("source", "")))
+            references.setdefault(day, {})[name] = reference_evidence(record)
+            source_ids[day, name] = str(record["source"])
         else:
             value = close
         by_date.setdefault(str(record.get("trade_date")), {})[
@@ -1545,10 +1574,26 @@ def _source_conflicts(
         if len(values) < 2:
             continue
         low, high = min(values.values()), max(values.values())
-        if high / low - 1 > tolerance:
+        refs = references.get(trade_date, {})
+        different_interval = len({item.get("date") for item in refs.values()}) > 1
+        groups: dict[tuple[str, str | None], list[str]] = {}
+        for name, evidence in refs.items():
+            group = reference_group(evidence)
+            if group is not None:
+                groups.setdefault(group, []).append(name)
+        comparable = not total_return or any(len(names) == len(values) for names in groups.values())
+        disputed = []
+        for names in groups.values():
+            ratios = [values[name] for name in names]
+            if max(ratios) / min(ratios) - 1 > tolerance or min(ratios) < 1 < max(ratios):
+                disputed.extend(source_ids[trade_date, name] for name in names)
+        if disputed or high / low - 1 > tolerance or different_interval or (not comparable and high != low):
             conflicts.append(
                 {
                     "trade_date": trade_date,
+                    "references": refs,
+                    "comparable": comparable,
+                    "disputed_sources": disputed,
                     "field": "close/preclose" if total_return else "close",
                     "values": {
                         name: round(value, 6) for name, value in values.items()

@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from decimal import Decimal
 
 from .budget import PositionBudgetResult
+from .preference import InvestmentPreference, near_term_cash_need
 from .models import (
     PortfolioConstraintSnapshot,
     PortfolioValuation,
@@ -44,6 +45,7 @@ class PositionConstraintResult:
     current_constraint_breaches: tuple[str, ...]
     feasible: bool
     conflicts: tuple[str, ...]
+    deployable_cash: Decimal = ZERO
 
     def __post_init__(self) -> None:
         for value, name in (
@@ -100,7 +102,12 @@ class PositionConstraintCalculator:
         valuation: PortfolioValuation,
         constraints: PortfolioConstraintSnapshot,
         budget: PositionBudgetResult,
+        preference: InvestmentPreference | None = None,
+        single_stock: bool = False,
+        mandate_cash_floor: Decimal = ZERO,
     ) -> PositionConstraintResult:
+        other_pending_cash = (constraints.pending_cash or ZERO) - (constraints.pending_buy or ZERO)
+        reserved_cash = constraints.reserved_cash or ZERO
         if constraints.subject_asset_id != asset_id:
             raise ValueError(
                 "constraint snapshot subject_asset_id mismatch"
@@ -148,11 +155,20 @@ class PositionConstraintCalculator:
         )
         current_weight = current_asset_value / total_value
 
-        cash_after_floor = max(
-            ZERO,
-            constraints.current_cash
-            - constraints.min_cash_weight * total_value,
-        )
+        floor = max(constraints.min_cash_weight, mandate_cash_floor) * total_value
+        concentration = constraints.max_single_asset_weight
+        stress_limit = constraints.max_stress_loss
+        if preference is not None:
+            if preference.user_id != constraints.user_id:
+                raise ValueError("constraint snapshot preference user mismatch")
+            floor = max(floor, preference.min_cash_weight * total_value,
+                        near_term_cash_need(preference, constraints.as_of_date) or ZERO)
+            if single_stock:
+                concentration = min(concentration, preference.max_single_weight)
+                if preference.max_single_loss is not None:
+                    stress_limit = min(stress_limit, preference.max_single_loss)
+        cash_after_floor = max(ZERO, constraints.current_cash - floor - reserved_cash - other_pending_cash)
+        deployable = max(ZERO, constraints.planned_deployable_cash - other_pending_cash)
         correlation_cap = (
             constraints.max_high_correlation_weight
             if constraints.observed_correlation_to_portfolio
@@ -161,7 +177,7 @@ class PositionConstraintCalculator:
         )
         stress_cap = min(
             ONE,
-            constraints.max_stress_loss
+            stress_limit
             / abs(constraints.stress_scenario_return),
         )
         liquidity_amount = (
@@ -176,7 +192,7 @@ class PositionConstraintCalculator:
             ),
             PositionConstraintCeiling(
                 "single_asset_concentration",
-                constraints.max_single_asset_weight,
+                concentration,
             ),
             PositionConstraintCeiling(
                 "stress_loss",
@@ -212,7 +228,7 @@ class PositionConstraintCalculator:
                     ONE,
                     (
                         current_asset_value
-                        + constraints.planned_deployable_cash
+                        + deployable
                     )
                     / total_value,
                 ),
@@ -236,6 +252,7 @@ class PositionConstraintCalculator:
             if current_weight > item.weight
         )
         return PositionConstraintResult(
+            deployable_cash=min(deployable, cash_after_floor),
             asset_id=asset_id,
             as_of_date=constraints.as_of_date,
             total_portfolio_value=total_value,

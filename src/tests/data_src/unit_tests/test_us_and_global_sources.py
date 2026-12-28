@@ -41,6 +41,21 @@ class SinaUsBarsTest(unittest.TestCase):
         # Ex-dividend day: yesterday's close less the dividend.
         self.assertAlmostEqual(by_day["2024-06-11"].preclose, 121.78)
         self.assertEqual(by_day["2024-06-10"].source, "sina_us:qfq_preclose")
+        self.assertEqual(by_day["2024-06-10"].raw["return_reference"]["date"], "2024-06-07")
+        self.assertTrue(by_day["2024-06-10"].raw["return_reference"]["factor_changed"])
+
+    def test_reference_day_survives_raw_gap_but_not_rebased_after_parsing(self):
+        days = ("2024-06-07", "2024-06-10", "2024-06-11")
+        rows = [{"d": day, "c": close} for day, close in zip(days, (100, 90, 100))]
+        factors = [(days[0], 1, 0)]
+        full = bars_with_qfq_preclose("X", rows, factors, days[0], days[-1])
+        missing = bars_with_qfq_preclose("X", rows[::2], factors, days[0], days[-1])
+        self.assertEqual(full[::2][-1].raw["return_reference"]["date"], days[1])
+        self.assertEqual(missing[-1].raw["return_reference"], {
+            "date": days[0], "close": 100, "basis": "qfq_factor", "factor_changed": False,
+        })
+        unconfirmed = bars_with_qfq_preclose("X", rows, [], days[0], days[-1])
+        self.assertEqual(unconfirmed[-1].raw["return_reference"]["basis"], "price")
 
     def test_no_factor_table_means_no_corporate_actions(self):
         bars = bars_with_qfq_preclose("X", parse_daily_k(_NVDA_DAILY), [], "2024-06-07", "2024-06-07")
@@ -67,6 +82,8 @@ class NasdaqTest(unittest.TestCase):
         self.assertEqual([bar.trade_date for bar in bars], ["2024-06-10", "2024-06-11"])
         self.assertAlmostEqual(bars[0].preclose, 120.888)
         self.assertAlmostEqual(bars[1].preclose, 121.79)
+        self.assertEqual(bars[1].raw["return_reference"]["date"], bars[0].trade_date)
+        self.assertEqual(bars[1].raw["return_reference"]["basis"], "split_adjusted_price")
         self.assertEqual(bars[0].volume, 2000.0)
 
     def test_listing_maps_exchange_and_requires_a_name(self):

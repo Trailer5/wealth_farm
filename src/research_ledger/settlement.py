@@ -73,6 +73,8 @@ class PricePoint:
     value: Decimal
     # "total_return" or "price"; None when the source does not declare it.
     basis: str | None = None
+    return_gap: str | None = None
+    verified_on: str | None = None
 
 
 @dataclass(frozen=True)
@@ -255,14 +257,15 @@ def settle_checkpoint(
 ) -> Settlement:
     """Settle one checkpoint using only observations dated on or before it."""
 
-    def unsettled(status: SettlementStatus, note: str) -> Settlement:
+    def unsettled(status: SettlementStatus, reason: str, *, observed_date: str | None = None) -> Settlement:
         return new_settlement(
             entry_id=entry_id,
             checkpoint_date=checkpoint,
             status=status,
             claim_result=ClaimResult.UNKNOWN,
             computed_at=computed_at,
-            note=note,
+            observed_date=observed_date,
+            note=_join_notes(note, reason),
         )
 
     if schedule.unsettleable_reason is not None:
@@ -319,6 +322,28 @@ def settle_checkpoint(
             f"（{reference.date}），价格序列可能缺失",
         )
     path = tuple(item for item in observed if item.date >= reference.date)
+    for role, series in legs.items():
+        used = [point for point in series if point.date >= reference.date]
+        if len(used) == 1:
+            return unsettled(
+                SettlementStatus.DATA_INSUFFICIENT,
+                f"{_ROLE_LABELS[role]}仅有一个价格，无法计算区间收益",
+                observed_date=path[-1].date,
+            )
+        for point in used[1:]:
+            reason = point.return_gap
+            if not reason and point.basis == "unavailable":
+                reason = "没有可用的收益链接"
+            if (not reason and role == "observed" and point.basis == "price" and isinstance(artifact, View)
+                    and artifact.claim and artifact.claim.metric_key == "total_return"):
+                reason = "纯价格不能验证含息观点"
+            if point.verified_on and point.verified_on > checkpoint:
+                reason = f"换源核对依据到 {point.verified_on} 才可用"
+            if reason:
+                return unsettled(
+                    SettlementStatus.DATA_INSUFFICIENT,
+                    f"{_ROLE_LABELS[role]} {point.date} 无法确认总回报：{reason}。补齐基准日和分派依据后重算。",
+                )
     observation = path[-1]
     asset_return = _return(reference.value, observation.value)
     relative = {}
@@ -528,7 +553,7 @@ def _basis_note(legs: dict[str, tuple[PricePoint, ...]]) -> str | None:
         _ROLE_LABELS[role] for role, basis in bases.items() if basis == "price"
     ]
     if not price_roles:
-        return "收益按复权总回报计算（含分红再投资）"
+        return "收益按复权总回报计算（按参考价再投资，不代表实收）"
     text = "、".join(price_roles)
     if bases.get("observed") == "price":
         return f"{text}为价格指数，收益不含分红"

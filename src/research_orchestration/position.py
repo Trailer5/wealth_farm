@@ -2,16 +2,20 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from datetime import datetime
 from decimal import Decimal
 
 from src.portfolio_risk import (
     InvestmentMandate,
+    InvestmentPreference,
     PortfolioConstraintSnapshot,
     PortfolioRiskService,
     PortfolioValuation,
     PositionBudgetCalculator,
+    PositionBudgetResult,
     PositionConstraintCalculator,
+    PositionConstraintResult,
     portfolio_valuation_digest,
 )
 from src.research_contracts import (
@@ -58,6 +62,33 @@ from .suitability_models import (
 
 ZERO = Decimal("0")
 ONE = Decimal("1")
+
+
+@dataclass(frozen=True)
+class PositionCapacity:
+    """Rechecked capacity for one asset. Not an order or a reservation."""
+
+    plan: PositionPlan
+    user_id: str
+    total_value: Decimal
+    held: Decimal
+    pending: Decimal
+    cash_available: Decimal
+    headroom: Decimal
+    allowed: Decimal
+
+    def to_dict(self) -> dict[str, str]:
+        inputs = self.plan.calculation_inputs
+        assert inputs is not None
+        return {
+            "position_plan_id": self.plan.plan_id, "constraint_snapshot_id": str(self.plan.constraint_snapshot_id),
+            "portfolio_snapshot_id": str(self.plan.portfolio_snapshot_id), "asset_id": self.plan.asset_id,
+            "as_of_date": self.plan.as_of_date, "currency": str(self.plan.currency),
+            "total_value": str(self.total_value), "held": str(self.held), "pending_buy": str(self.pending),
+            "pending_cash": str(inputs.pending_cash), "reserved_cash": str(inputs.reserved_cash),
+            "cash_available": str(self.cash_available), "ceiling_weight": str(self.plan.target_weight_max),
+            "headroom": str(self.headroom), "max_additional": str(self.allowed), "action": self.plan.action.value,
+        }
 
 
 @dataclass(frozen=True)
@@ -296,11 +327,14 @@ class PositionPlanService:
                     ),
                 ),
             )
-        result = self.constraint_calculator.calculate(
-            asset_id=session.task.asset_id,
-            valuation=valuation,
-            constraints=constraints,
-            budget=budget,
+        if calculation_inputs.pending_buy is not None:
+            self._check_commitments(calculation_inputs, constraints)
+        calculation_inputs = replace(calculation_inputs, pending_buy=constraints.pending_buy,
+                                     pending_cash=constraints.pending_cash, reserved_cash=constraints.reserved_cash)
+        pending_buy = constraints.pending_buy or ZERO
+        preference = self.portfolio_risk.latest_preference(context)
+        result = self._constraints(
+            session.task.profile_id, mandate, constraints, valuation, budget, calculation_inputs, preference,
         )
         if not result.feasible:
             return self._unavailable_plan(
@@ -359,12 +393,21 @@ class PositionPlanService:
             entry_status=entry_plan.status,
             suitability_action=suitability.action,
         )
+        current_notional = current_quantity * calculation_inputs.subject_price
+        if action in (PositionAction.NEW_ALLOCATION, PositionAction.INCREASE):
+            self._require_current_snapshot(context, constraints)
+            if calculation_inputs.pending_buy is None:
+                return self._unavailable_plan(
+                    session=session, suitability=suitability, entry_plan=entry_plan,
+                    decision_brief=decision_brief, policy_id=policy_id,
+                    state=_AssemblyState(PositionPlanStatus.USER_CONTEXT_REQUIRED, ("cash_commitments_unknown",)),
+                )
+            current_notional += pending_buy
+            if current_notional >= target_notional_max or (pending_buy and current_notional >= target_notional_min):
+                action = PositionAction.WAIT
         tranche_adjustments = _tranche_adjustments(
             action=action,
-            current_notional=(
-                current_quantity
-                * calculation_inputs.subject_price
-            ),
+            current_notional=current_notional,
             target_notional_min=target_notional_min,
             target_notional_max=target_notional_max,
             subject_price=calculation_inputs.subject_price,
@@ -398,6 +441,7 @@ class PositionPlanService:
             entry_plan.evidence_refs,
             constraints.evidence_refs,
             calculation_inputs.evidence_refs,
+            (preference.preference_id,) if preference else (),
             (
                 f"mandate:{mandate.mandate_id}",
                 f"portfolio:{valuation.snapshot.snapshot_id}",
@@ -451,6 +495,80 @@ class PositionPlanService:
             "assembly_gaps": (),
         }
         return _make_plan(values)
+
+    @staticmethod
+    def _check_commitments(inputs: PositionCalculationInput, constraints: PortfolioConstraintSnapshot) -> None:
+        if (inputs.pending_buy, inputs.pending_cash, inputs.reserved_cash) != constraints.commitments:
+            raise ValueError("在途或用款与已确认约束快照不一致")
+
+    def _constraints(
+        self, profile_id: str, mandate: InvestmentMandate, constraints: PortfolioConstraintSnapshot,
+        valuation: PortfolioValuation, budget: PositionBudgetResult, inputs: PositionCalculationInput,
+        preference: InvestmentPreference | None,
+    ) -> PositionConstraintResult:
+        return self.constraint_calculator.calculate(
+            asset_id=inputs.asset_id, valuation=valuation, constraints=constraints, budget=budget,
+            mandate_cash_floor=mandate.min_cash_weight,
+            preference=preference, single_stock=profile_id not in (PROFILE_EXCHANGE_FUND, PROFILE_OPEN_FUND),
+        )
+
+    def verify_capacity(
+        self, *, user_id: str, asset_id: str, as_of_date: str, plan: PositionPlan,
+        holdings: dict[str, Decimal] | None = None, cash: Decimal | None = None,
+    ) -> PositionCapacity:
+        """Recompute an available plan against the user's frozen valuation and current cutoff constraints."""
+        if plan.status is not PositionPlanStatus.AVAILABLE or (plan.asset_id, plan.as_of_date) != (asset_id, as_of_date):
+            raise ValueError("需要同标的、同截止日的可用正式仓位方案")
+        inputs = plan.calculation_inputs
+        if inputs is None or inputs.pending_buy is None or inputs.pending_cash is None or inputs.reserved_cash is None:
+            raise ValueError("缺少在途买入、组合占款或另行用款确认")
+        context = UserContext(user_id=user_id)
+        assert plan.constraint_snapshot_id and plan.mandate_id and plan.portfolio_snapshot_id
+        constraints = self.portfolio_risk.get_constraint_snapshot(context, plan.constraint_snapshot_id)
+        valuation = self.portfolio_risk.get_snapshot(context, plan.portfolio_snapshot_id)
+        mandate = self.portfolio_risk.get_mandate(context, plan.mandate_id)
+        if (constraints is None or valuation is None or mandate is None or constraints.user_id != user_id
+                or mandate.implementation_asset_id != asset_id or constraints.currency != plan.currency
+                or portfolio_valuation_digest(valuation) != constraints.portfolio_valuation_digest):
+            raise ValueError("仓位方案与用户、投资任务或估值快照不一致")
+        self._require_current_snapshot(context, constraints)
+        self._check_commitments(inputs, constraints)
+        if holdings is not None:
+            actual = {item.asset_id: Decimal(str(item.market_value)) for item in valuation.positions if item.quantity > 0}
+            if (holdings != actual or cash != constraints.current_cash or constraints.currency != "CNY"):
+                raise ValueError("组合持仓、现金或币种与约束快照不一致")
+        budget = self.budget_calculator.calculate(mandate, inputs.to_budget_input())
+        preference = self.portfolio_risk.latest_preference(context)
+        if preference and preference.preference_id not in plan.evidence_refs:
+            raise ValueError("用户偏好已更新，请重新核实预算")
+        result = self._constraints(plan.profile_id, mandate, constraints, valuation, budget, inputs, preference)
+        position = next((item for item in valuation.positions if item.asset_id == asset_id), None)
+        if (not result.feasible or "tracking_error_budget_exceeded" in budget.warnings
+                or plan.risk_budget_weight != budget.risk_weight or plan.current_weight != result.current_weight
+                or plan.current_quantity != (Decimal(str(position.quantity)) if position else ZERO)
+                or (position and inputs.subject_price != Decimal(str(position.market_price)))
+                or plan.target_weight_max is None or plan.target_weight_max > result.target_weight_max
+                or plan.target_notional_max != plan.target_weight_max * result.total_portfolio_value):
+            raise ValueError("正式仓位与预算重算不一致")
+        cash_available = max(ZERO, result.deployable_cash - inputs.pending_buy)
+        headroom = max(ZERO, min(cash_available, plan.target_notional_max - result.current_asset_value - inputs.pending_buy))
+        approved = sum((item.notional_max for item in plan.tranche_adjustments
+                        if item.direction is PositionAdjustmentDirection.INCREASE), ZERO)
+        return PositionCapacity(plan, user_id, result.total_portfolio_value, result.current_asset_value,
+                                inputs.pending_buy, cash_available, headroom, min(headroom, approved))
+
+    def _require_current_snapshot(self, context: UserContext, constraints: PortfolioConstraintSnapshot) -> None:
+        for other in self.portfolio_risk.list_constraint_snapshots(context):
+            if other.as_of_date != constraints.as_of_date or other.snapshot_id == constraints.snapshot_id:
+                continue
+            if (other.subject_asset_id != constraints.subject_asset_id
+                    and other.commitments[1:] == constraints.commitments[1:]
+                    and other.portfolio_snapshot_id == constraints.portfolio_snapshot_id
+                    and other.current_cash == constraints.current_cash):
+                continue
+            old, new = datetime.fromisoformat(constraints.created_at), datetime.fromisoformat(other.created_at)
+            if (old.tzinfo is None) != (new.tzinfo is None) or new >= old:
+                raise ValueError("同日约束已有更新或版本先后不明确，请重新核实预算")
 
     def _initial_state(
         self,

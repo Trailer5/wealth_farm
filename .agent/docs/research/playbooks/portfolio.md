@@ -15,6 +15,8 @@
 
 ## C. 组合改造（`intents=["evaluate", "plan"]`，Q5）
 
+改变资金去向前，向用户核实并在个人材料留存没有这次研究原本会怎么做、可行的简单替代、到账与用款、风险约束；已有计划引用当时版本。不要把拟议方案当成用户原意。
+
 1. `route` → `run-recipe --cash <元>`：诊断 → 配置与风险预算 → 调整方案与迁移路径 → 压力对比。
 2. 配置步骤 `conflict=true`（后续步骤为 `needs_input`）：把两个选项和代价讲给用户 → 用户选定后 `record-preference` 记新版本 → 回到第 1 步。
 3. 用户点名的标的或已研究过的候选：`adjustment-proposal --user-id <id> --cash <元> --candidate <代码>[:<类型>] ...`。
@@ -23,17 +25,19 @@
 ## D. 时间表与计划（`intents=["plan"]`，Q10）
 
 1. `route` → `run-recipe --cash <元>`（预览），或 `portfolio-plan --user-id <id> --cash <元> [--candidate ...]`。
-2. 把节点表、目标区间与概率、复盘节点和冲突处理讲给用户，给出 HTML 文件路径。
+2. 新增须用 `portfolio-plan --position-plan` 复核同日正式仓位、实际持仓、在途和用款（见 `--help`）。只讲通过的节点、可用目标和复盘安排；说清被排除的原因。给定比例、预算上限、预计卖款和旧计划都不能替代可新增量。
 3. 用户确认后 `portfolio-plan ... --record` 入账。
 4. 作答：读法见 `portfolio-plan --help`。
-5. 按 `playbooks/execution_plans.md` 将已确认的节点、观察与应对动作登记到执行日历，引用组合计划账本编号及报告；未确认方案只登记草稿。
+5. 按 `playbooks/execution_plans.md` 将已确认的节点、观察与应对动作登记到执行日历，引用组合计划账本编号及报告；未确认方案只登记草稿。被排除的动作不转日历，重做计划先核实原动作是否成交或仍在途，不叠加新旧额度。
 
 ## E. 复盘与偏好校准（`intents=["review"]`）
 
 1. 用户说了实际买卖：每笔 `record-trade`；持仓变了再 `record-holding`。
 2. `routine --mode maintain --user-id <id>`（含结算）或 `settle-ledger`；默认 routine 只读，不触发结算。
+   - 收益缺数不判对错。用 `prices --rows` 定位具体区间，核对分派与计价单位；需重新采集时加 `--refresh`。补齐后重试；已结算结果确有更正才用 `settle-ledger --recompute`（全部到期项）。用 `ledger` 对照原检查点差异，不把补数当成当时已知。
 3. `route` → `run-recipe --cash <元>`（或 `decision-review --user-id <id> --cash <元>`）。
-4. 作答：读法与两种处理选项见 `decision-review --help`；用户选定后按 A.3 或 C 继续。
+4. 问这笔钱是否因研究改善时，用 `decision-review --capital-json`（见 `--help`）对照原计划、简单替代与研究方案，保留未成交和闲置资金。先核用款与风险，再比同币种含息扣费结果。缺事前计划只讲重构，动作等权、模拟和实际成交分开说。
+5. 作答：读法与两种处理选项见 `decision-review --help`；用户选定后按 A.3 或 C 继续。
 
 ## F. 候选放进组合的效果（Q9 组合适配）
 

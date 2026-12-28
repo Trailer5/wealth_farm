@@ -14,7 +14,7 @@ from src.research_contracts import (
 
 from .final_decision import final_report_gap_message
 from .gap_messages import AGENT_ONLY_GAP_CODES
-from .entry_models import EntryPlan
+from .entry_models import EntryPlan, EntryPlanStatus
 from .exploration_models import (
     ExplorationStatus,
     ResearchExplorationSession,
@@ -31,8 +31,9 @@ from .final_decision_renderer import (
     HOLDING_DECISION_HEADINGS,
     FinalDecisionReportRenderer,
 )
-from .position_models import PositionPlan, PositionPlanStatus
+from .position_models import PositionAction, PositionPlan, PositionPlanStatus
 from .review import ReviewFinding, ReviewResult
+from .suitability import SuitabilityAssessmentService
 from .suitability_models import SuitabilityAction, SuitabilityAssessment
 from .workflow import BaselineResearchHandoff
 
@@ -70,6 +71,19 @@ class FinalDecisionReportReviewer:
                     "Exploration is not ready for a final report.",
                 )
             )
+        if isinstance(session, ResearchExplorationSession):
+            if any(item.unresolved_conflicts for item in session.hypotheses):
+                findings.append(ReviewFinding(
+                    "unresolved_hypothesis_conflict", "未决冲突只能保留条件分析，不能发布。"
+                ))
+            elif any(item.conflict_hypothesis_id for item in session.questions):
+                current = SuitabilityAssessmentService().assemble(
+                    session=session, decision_brief=decision_brief
+                )
+                if current != suitability:
+                    findings.append(ReviewFinding(
+                        "stale_conflict_assessment", "裁决后须按锁定会话重算适配性、时点和仓位。"
+                    ))
         expected_lineage = {
             "workflow_run_id": handoff.workflow_run_id,
             "session_id": session.session_id,
@@ -161,6 +175,16 @@ class FinalDecisionReportReviewer:
                     "Rendered decisions do not match validated lane outputs.",
                 )
             )
+        if suitability.action in (
+            SuitabilityAction.WATCH, SuitabilityAction.AVOID, SuitabilityAction.INSUFFICIENT
+        ) and (
+            entry_plan.status in (EntryPlanStatus.ACT, EntryPlanStatus.STAGE)
+            or (entry_plan.status is EntryPlanStatus.WAIT and suitability.action is not SuitabilityAction.WATCH)
+            or position_plan.action in (PositionAction.NEW_ALLOCATION, PositionAction.INCREASE)
+        ):
+            findings.append(ReviewFinding(
+                "suitability_entry_mismatch", "适配结论不支持当前参与计划，请重算时点和仓位。"
+            ))
         if (
             suitability.action is not SuitabilityAction.INSUFFICIENT
             and report.strongest_counterargument.kind

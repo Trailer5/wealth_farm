@@ -1,5 +1,6 @@
 import unittest
 from datetime import date, timedelta
+from decimal import Decimal
 from types import SimpleNamespace
 
 from src.portfolio_risk import PreferenceHorizon, RiskProfile, initial_preference, rolling_return_band
@@ -17,6 +18,7 @@ from src.research_contracts import (
 )
 from src.research_ledger import LedgerEntryType, LedgerScope
 from src.research_orchestration.portfolio_plan import PlanBlockedError, PortfolioPlanService, assemble_plan
+from src.research_orchestration.position import PositionCapacity
 
 AS_OF = "2026-10-28"
 
@@ -27,6 +29,7 @@ def _proposal(shortfall: float = 0.0) -> dict:
         return [start.isoformat(), (start + timedelta(days=13)).isoformat()]
 
     return {
+        "total_market_value": 120000,
         "targets": [
             {"asset_id": "stock:a", "label": "A", "asset_type": "stock", "current": 0.33, "target": 0.13, "low": 0.11, "high": 0.15},
             {"asset_id": "etf:b", "label": "B", "asset_type": "exchange_fund", "current": 0.2, "target": 0.3, "low": 0.28, "high": 0.32},
@@ -79,10 +82,56 @@ def _preference():
     )
 
 
+def _capacities(cash=20000):
+    def capacity(asset, held, allowed):
+        plan = SimpleNamespace(
+            plan_id=f"position:{asset}", asset_id=asset, as_of_date=AS_OF, portfolio_snapshot_id="valuation:1",
+            currency="CNY", constraint_snapshot_id=f"constraint:{asset}", tranche_adjustments=(object(),),
+            calculation_inputs=SimpleNamespace(pending_cash=Decimal(0), reserved_cash=Decimal(0), subject_price=Decimal(10)),
+        )
+        return PositionCapacity(plan, "user:a", Decimal(120000), Decimal(held), Decimal(0), Decimal(cash),
+                                Decimal(allowed), Decimal(allowed))
+    return {"etf:b": capacity("etf:b", 24000, 12000), "etf:c": capacity("etf:c", 0, 6000)}
+
+
 class AssemblePlanTest(unittest.TestCase):
+    def test_split_orders_do_not_reset_exposure_or_shared_cash(self):
+        from dataclasses import replace
+
+        params = dict(user_id="user:a", as_of_date=AS_OF, preference=_preference(), existing=[],
+                      review_sources=[], previous_version=0)
+        proposal = _proposal()
+        budgets = _capacities(6000)
+        budgets["etf:b"] = replace(budgets["etf:b"], allowed=Decimal(6000))
+        result = assemble_plan(proposal, capacities=budgets, **params)
+        buys = [item for item in result["plan"].actions if item.action_type in (ActionType.ADD, ActionType.BUY)]
+        self.assertEqual([item.quantity_rule.reference for item in buys], ["position:etf:b"])
+        self.assertTrue(any("现金不足" in message for message in result["gaps"]))
+        self.assertTrue(any("可新增量" in message for message in result["gaps"]))
+        self.assertFalse(result["plan"].targets)
+        proposal["migration"]["steps"][0]["legs"][1]["quantity"] = 500
+        result = assemble_plan(proposal, capacities=budgets, **params)
+        self.assertTrue(any("份数" in message for message in result["gaps"]))
+        budgets["etf:c"].plan.calculation_inputs.pending_cash = Decimal(1)
+        with self.assertRaisesRegex(PlanBlockedError, "共用"):
+            assemble_plan(proposal, capacities=budgets, **params)
+
+    def test_unverified_buys_and_legacy_adds_are_not_actions(self):
+        params = dict(user_id="user:a", as_of_date=AS_OF, preference=_preference(),
+                      existing=[("legacy", _existing("etf:b", ActionType.ADD))], review_sources=[], previous_version=0)
+        proposal = _proposal()
+        result = assemble_plan(proposal, **params)
+        self.assertEqual(len(result["gaps"]), 6)
+        self.assertEqual({action.action_type for action in result["plan"].actions}, {ActionType.REDUCE})
+        for step in proposal["migration"]["steps"]:
+            step["legs"] = [leg for leg in step["legs"] if leg["action"] == "buy"]
+        with self.assertRaisesRegex(PlanBlockedError, "给定目标尚未验证"):
+            assemble_plan(proposal, **params)
+
     def test_nodes_targets_and_reviews(self):
         result = assemble_plan(
             _proposal(),
+            capacities=_capacities(),
             user_id="user:a",
             as_of_date=AS_OF,
             preference=_preference(),
@@ -110,6 +159,7 @@ class AssemblePlanTest(unittest.TestCase):
     def test_conflicts_drop_buys_against_recorded_exits_and_buys_against_reductions(self):
         result = assemble_plan(
             _proposal(shortfall=500),
+            capacities=_capacities(),
             user_id="user:a",
             as_of_date=AS_OF,
             preference=_preference(),

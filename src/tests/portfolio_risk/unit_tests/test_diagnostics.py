@@ -8,6 +8,7 @@ from src.portfolio_risk import (
     PreferenceHorizon,
     RiskProfile,
     StressScenario,
+    covariance_matrix,
     exit_line_args,
     exposure_summary,
     fund_lockup_days,
@@ -98,6 +99,49 @@ class RiskAndStressTest(unittest.TestCase):
         self.assertEqual(risk["excluded"], [])
         self.assertIn({"pair": ["a", "young"], "correlation": 1.0}, risk["high_correlations"])
         self.assertGreater(risk["portfolio_volatility"], 0)
+
+    def test_matching_series_need_enough_shared_returns(self):
+        values = {
+            (date(2025, 1, 1) + timedelta(days=index)).isoformat(): 100 * math.exp(0.01 * math.sin(index))
+            for index in range(122)
+        }
+        for missing_left, missing_right, count in ((None, None, 121), (0, 1, 119), (1, None, 120), (None, 85, 120)):
+            with self.subTest(left=missing_left, right=missing_right):
+                levels = {
+                    key: {day: value for index, (day, value) in enumerate(values.items()) if index != missing}
+                    for key, missing in (("left", missing_left), ("right", missing_right))
+                }
+                risk = risk_summary({"left": 0.5, "right": 0.5}, levels, as_of_date=max(values))
+                self.assertEqual(risk["common_observations"], count)
+                if count < 120:
+                    self.assertIsNone(risk["portfolio_volatility"])
+                    self.assertIsNone(risk["portfolio_volatility_1y"])
+                    self.assertEqual(risk["correlations"], [])
+                    self.assertEqual(risk["risk_contributions"], [])
+                    self.assertIn("119", risk["gaps"][0])
+                    self.assertEqual(covariance_matrix(levels, as_of_date=max(values)), ([], {}))
+                else:
+                    self.assertEqual(risk["correlations"][0]["correlation"], 1.0)
+                    self.assertEqual(risk["portfolio_volatility"], risk["risk_contributions"][0]["volatility"])
+
+    def test_whole_matrix_uses_the_same_intervals_including_proxy(self):
+        days = sorted(self.market)[-124:]
+        levels = {
+            key: {day: self.market[day] for day in days if day != missing}
+            for key, missing in zip(("first", "second", "third"), days[2:5])
+        }
+        _, matrix = covariance_matrix(levels, as_of_date=days[-1])
+        self.assertEqual(len(matrix), 3)
+        self.assertEqual(len({value for row in matrix.values() for value in row.values()}), 1)
+        risk = risk_summary(
+            {"first": 0.4, "second": 0.3, "young": 0.1, "cash": 0.2}, levels,
+            as_of_date=days[-1], proxy_levels=levels["third"], proxy_eligible=frozenset({"young"}),
+            zero_variance=frozenset({"cash"}),
+        )
+        self.assertEqual(risk["common_observations"], 120)
+        self.assertEqual(len(risk["high_correlations"]), 3)
+        self.assertEqual(risk["proxied"], ["young"])
+        self.assertEqual(risk["gaps"], [])
 
     def test_stress_replays_history_and_proxies_with_beta(self):
         scenario = StressScenario("s", "测试", "2015-06-08", "2015-08-26")

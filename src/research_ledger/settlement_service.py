@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections import Counter
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import date, datetime, timedelta, timezone
 
 from src.research_contracts import SettlementMethod, settlement_checkpoints
@@ -124,7 +124,7 @@ class LedgerSettlementService:
                             due[-1],
                         )
             for checkpoint in due:
-                stored, inserted = self.repository.append_settlement(
+                stored, inserted = self._append_result(
                     settle_checkpoint(
                         entry_id=entry.entry_id,
                         artifact=artifact,
@@ -143,6 +143,26 @@ class LedgerSettlementService:
                 Counter(item.status.value for item in appended)
             ),
         )
+
+    def _append_result(self, result: Settlement) -> tuple[Settlement, bool]:
+        """An A -> B -> A correction must not leave B as the latest checkpoint."""
+        stored, inserted = self.repository.append_settlement(result)
+        if inserted:
+            return stored, True
+        versions = [item for item in self.repository.list_settlements(result.entry_id)
+                    if item.checkpoint_date == result.checkpoint_date]
+        latest = max(versions, key=lambda item: datetime.fromisoformat(item.computed_at))
+        if latest.settlement_id == stored.settlement_id:
+            return stored, False
+        values = asdict(result)
+        values.pop("settlement_id")
+        prefix = f"{result.note}；" if result.note else ""
+        restored = f"{prefix}复核恢复至 {stored.computed_at} 的结果"
+        values["note"] = f"{restored}（第 {len(versions)} 次计算）"
+        if latest.settlement_id == new_settlement(**values).settlement_id:
+            return latest, False
+        values["note"] = f"{restored}（第 {len(versions) + 1} 次计算）"
+        return self.repository.append_settlement(new_settlement(**values))
 
     def _settle_conditional(
         self,
@@ -172,7 +192,7 @@ class LedgerSettlementService:
         if triggered_on is None:
             if as_of_date < valid_until or (entry_id, valid_until) in done:
                 return []
-            stored, inserted = self.repository.append_settlement(
+            stored, inserted = self._append_result(
                 new_settlement(
                     entry_id=entry_id,
                     checkpoint_date=valid_until,
@@ -203,7 +223,7 @@ class LedgerSettlementService:
         }
         appended = []
         for checkpoint in due:
-            stored, inserted = self.repository.append_settlement(
+            stored, inserted = self._append_result(
                 settle_checkpoint(
                     entry_id=entry_id,
                     artifact=artifact,

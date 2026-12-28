@@ -131,6 +131,7 @@ from .adjustment_proposal import AdjustmentProposalService
 from .portfolio_plan import PortfolioPlanService
 from .decision_review import DecisionReviewService
 from .debate import DebateWorkflow
+from .reconsideration import ReconsiderationService
 from .routine import RoutineService
 from .execution_plans import ExecutionPlanService
 from .agent_operations import AgentOperationService
@@ -577,6 +578,7 @@ def create_default_container(
     portfolio_plan = PortfolioPlanService(
         adjustment=adjustment_proposal,
         ledger=ledger,
+        position=position,
         report_root=report_root,
     )
     decision_review = DecisionReviewService(
@@ -590,7 +592,7 @@ def create_default_container(
         ledger=ledger,
         publications=workflow_coordinator,
     )
-    position_guidance = PositionGuidanceService(ledger=ledger, master_data=master_data)
+    position_guidance = PositionGuidanceService(ledger=ledger, master_data=master_data, position=position)
     debates = DebateWorkflow(
         debates=DebateService(SQLiteDebateRepository(database_path)),
         ledger=ledger,
@@ -764,6 +766,7 @@ def create_default_container(
             decision_review=decision_review,
             master_data=master_data,
             calendar=lambda user, as_of: execution_plans.calendar(user_id=user, at=as_of),
+            reconsider=ReconsiderationService(ledger).inspect,
             strategies=lambda as_of, remote: strategy_track.track_all(as_of_date=as_of, allow_remote=remote),
             events=lambda user, as_of, remote: ObservableWatchService(ledger=ledger, intel=event_intel).run(
                 user_id=user,

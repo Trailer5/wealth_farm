@@ -120,6 +120,7 @@ class PortfolioDiagnosisService:
             zero_variance=cash_like,
             labels=labels,
         )
+        gaps.extend(risk["gaps"])
         preference = self.portfolio_risk.latest_preference(context)
         stress = stress_summary(
             weights,
@@ -351,6 +352,11 @@ class PortfolioDiagnosisService:
             raise ValueError(f"{_label(asset)} 取不到价格：{error}") from error
         if not series:
             raise ValueError(f"{_label(asset)} 在 {as_of_date} 前没有价格")
+        last_gap = next((index for index in range(len(series) - 1, 0, -1) if series[index].return_gap), None)
+        if last_gap is not None:
+            if gaps is not None:
+                gaps.append(f"{_label(asset)} 只使用最后断点后的连续收益：{series[last_gap].return_gap}")
+            series = series[last_gap:]
         return {item.date: float(item.value) for item in series}
 
     def position(
@@ -780,7 +786,7 @@ def _limitations() -> list[str]:
         "指数基金与 ETF 按跟踪指数在中证指数公司公布的月末成分权重全部穿透（只覆盖已登记的中证、上证系列指数，返回的指数名称须与跟踪标的一致）；其余基金按最近一期已披露季报（季末后 25 天视为可得）的前十大股票穿透，港股部分按季报港股行业配置归类，A 股其余部分记为“未穿透”，并给出季报证监会行业分布作对照；季报之后的调仓看不到。",
         "基金大类按季报“股票、债券、现金占净比”归一拆分；货币、QDII、商品和固收指数基金整体归类。",
         "港股行业为季报的港股行业分类（接近 GICS），不是申万；美股持仓不分行业；个股行业为申万一级当前归属。",
-        "波动与相关性用近 3 年日收益（每年 252 个交易日），并给出近 1 年组合波动对照；历史不足 120 个交易日的权益类持仓用沪深300 代替。",
+        "波动与相关性按近 3 年共同净值日计算（年化按 252 期），另给近 1 年波动；权益类历史不足时用沪深300 代替，共同收益不足 120 期的窗口不估计。",
         f"压力情景为固定的 {len(STRESS_SCENARIOS)} 段历史区间，按持仓实际历史重放；区间内没有历史的持仓用近 3 年对沪深300 的 Beta 估算，现金类按 0 计。这是历史重演，不是对未来跌幅的预测。",
         "价格为截止日或之前最近一个交易日的收盘价或单位净值；货币基金按每份 1 元估值，与现金一起按零波动计。",
     ]

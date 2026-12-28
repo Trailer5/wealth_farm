@@ -12,6 +12,14 @@ def _bars(closes, levels=None):
 
 
 class PriceStateTest(unittest.TestCase):
+    def test_only_windows_crossing_a_gap_lose_their_return(self):
+        bars = _bars([float(value) for value in range(1, 24)])
+        bars[-8]["price_basis"] = "price"
+        state = price_state(bars)
+        self.assertIn("change_20", state["missing"])
+        self.assertIn("change_5", state)
+        self.assertIn("ma_20", state)
+
     def test_breakout_compares_with_the_prior_high_not_including_the_last_day(self):
         closes = [10.0] * 58 + [9.0, 10.5]
 

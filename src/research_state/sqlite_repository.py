@@ -678,6 +678,15 @@ class SQLiteResearchStateRepository:
             else None
         )
 
+    def list_exploration_sessions(self, user_id: str) -> tuple[ExplorationSessionRecord, ...]:
+        """Load this user's sessions across workflows, including completed research."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM research_exploration_sessions WHERE user_id = ? ORDER BY session_id",
+                [user_id],
+            ).fetchall()
+        return tuple(_exploration_session_from_row(row) for row in rows)
+
     def get_exploration_session_for_workflow(
         self,
         user_id: str,

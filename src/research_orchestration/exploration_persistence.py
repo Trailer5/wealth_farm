@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+from dataclasses import asdict
 from enum import Enum
 from pathlib import Path
+from typing import Any
 from uuid import uuid4
 
 from src.research_state import (
@@ -218,6 +220,24 @@ class PersistentResearchExplorationService:
             context.user_id,
             session_id,
         )
+
+    def evidence_uses(self, context: UserContext, *, evidence_ref: str) -> list[dict[str, Any]]:
+        """Recover the cited premises across this user's tasks without reopening sessions."""
+        self._require_user(context)
+        if not evidence_ref.strip():
+            raise ValueError("evidence_ref is required")
+        results = []
+        for record in self.repository.list_exploration_sessions(context.user_id):
+            session = ResearchExplorationSession.from_dict(record.payload)
+            uses = _session_uses(session, evidence_ref)
+            if uses:
+                results.append({
+                    "session_id": session.session_id, "workflow_run_id": session.workflow_run_id,
+                    "task_id": session.task.task_id, "asset_id": session.task.asset_id,
+                    "as_of_date": session.task.as_of_date, "status": session.status.value,
+                    "uses": uses,
+                })
+        return results
 
     def add_question(
         self,
@@ -487,6 +507,49 @@ class PersistentResearchExplorationService:
             raise ValueError(
                 "decision brief does not match workflow"
             )
+
+
+def _session_uses(session: ResearchExplorationSession, ref: str) -> list[dict[str, Any]]:
+    hypotheses = {item.hypothesis_id: item for item in session.hypotheses}
+    linked = set()
+    uses = []
+
+    def premise(hypothesis_id: str) -> dict[str, Any]:
+        hypothesis = hypotheses[hypothesis_id]
+        return {
+            "hypothesis_id": hypothesis_id, "statement": hypothesis.statement,
+            "status": hypothesis.status.value, "role": hypothesis.role.value,
+            "expected_observations": list(hypothesis.expected_observations),
+            "falsification_conditions": list(hypothesis.falsification_conditions),
+            "history": [event.to_dict() for event in session.hypothesis_history
+                        if event.hypothesis_id == hypothesis_id],
+        }
+
+    for research_round in session.rounds:
+        matched = False
+        for finding in research_round.structured_findings:
+            if ref not in finding.evidence_refs:
+                continue
+            matched = True
+            impacts = []
+            for impact in finding.hypothesis_impacts:
+                linked.add(impact.hypothesis_id)
+                impacts.append({**premise(impact.hypothesis_id), **impact.to_dict()})
+            uses.append({
+                "round_id": research_round.round_id, "finding_id": finding.finding_id,
+                "text": finding.text, "track": finding.track.value, "evidence_use": finding.evidence_use,
+                "growth_screen": asdict(finding.growth_screen) if finding.growth_screen else None,
+                "hypotheses": impacts,
+            })
+        if not matched and ref in research_round.evidence_refs:
+            uses.append({"round_id": research_round.round_id, "text": research_round.objective,
+                         "evidence_use": None, "hypotheses": []})
+    for key, hypothesis in hypotheses.items():
+        if key not in linked and (ref in hypothesis.supporting_evidence_refs or ref in hypothesis.counterevidence_refs
+                                  or any(event.hypothesis_id == key and ref in event.evidence_refs
+                                         for event in session.hypothesis_history)):
+            uses.append({"evidence_use": None, "hypotheses": [premise(key)]})
+    return uses
 
 
 def _session_record(

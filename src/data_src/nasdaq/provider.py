@@ -105,6 +105,7 @@ def parse_history(
     parsed.sort(key=lambda item: item[0])
     output = []
     previous_close = None
+    previous_day = None
     for day, row, close in parsed:
         if day > end_date[:10]:
             break
@@ -120,11 +121,14 @@ def parse_history(
                     volume=_money(row.get("volume")),
                     amount=None,
                     source=f"{source}:split_adjusted",
-                    raw=dict(row),
+                    raw={**row, "return_reference": {
+                        "date": previous_day, "close": previous_close, "basis": "split_adjusted_price",
+                    }},
                     preclose=previous_close,
                 )
             )
         previous_close = close
+        previous_day = day
     return output
 
 

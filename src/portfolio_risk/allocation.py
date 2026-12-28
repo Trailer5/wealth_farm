@@ -71,6 +71,8 @@ def equity_range(
 ) -> dict[str, Any]:
     """Largest equity share each limit allows, intersected with the preferred range."""
 
+    if risky_class not in risk["cov"]:
+        raise ValueError("大类资产缺少足够的共同收益样本，无法估计权益配置区间")
     mix = {key: value for key, value in defensive_mix.items() if key in risk["classes"] and value > 0}
     total = sum(mix.values())
     mix = {key: value / total for key, value in mix.items()} if total > 0 else {ASSET_CLASS_CASH: 1.0}

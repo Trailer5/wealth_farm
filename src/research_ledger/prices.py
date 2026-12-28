@@ -29,10 +29,10 @@ from .settlement import PriceDataUnavailable, PricePoint
 # Stocks and exchange funds use total-return bars, open funds NAV with
 # distributions reinvested; indexes only have price levels.
 _SERIES = {
-    ASSET_TYPE_STOCK: (DATASET_STOCK_TOTAL_RETURN_BARS, PRICE_BASIS_TOTAL_RETURN),
+    ASSET_TYPE_STOCK: (DATASET_STOCK_TOTAL_RETURN_BARS, None),
     ASSET_TYPE_EXCHANGE_FUND: (
         DATASET_EXCHANGE_FUND_TOTAL_RETURN_BARS,
-        PRICE_BASIS_TOTAL_RETURN,
+        None,
     ),
     ASSET_TYPE_INDEX: (DATASET_INDEX_DAILY_BARS, PRICE_BASIS_PRICE),
     ASSET_TYPE_OPEN_FUND: (DATASET_OPEN_FUND_NAV, PRICE_BASIS_TOTAL_RETURN),
@@ -90,6 +90,7 @@ class DataAccessPriceSeriesSource:
             for record in response.records
             if not record.get("estimated")
         ]
+        links = {str(record["trade_date"]): record["return_link"] for record in records if record.get("return_link")}
         if dataset == DATASET_OPEN_FUND_NAV:
             levels = adjusted_nav_levels(
                 item for item in records if str(item.get("nav_date") or "") <= end
@@ -100,7 +101,8 @@ class DataAccessPriceSeriesSource:
                 for record in records
             }
         points = {}
-        for day, raw in levels.items():
+        previous_day = None
+        for day, raw in sorted(levels.items()):
             if not day or day > end or raw is None:
                 continue
             try:
@@ -108,6 +110,14 @@ class DataAccessPriceSeriesSource:
                 value = Decimal(str(raw)).quantize(_LEVEL_QUANTUM)
             except InvalidOperation:
                 continue
-            if value > 0:
-                points[day] = PricePoint(day, value, basis)
+            if value.is_finite() and value > 0:
+                link = links.get(day, {})
+                gap = None
+                if basis is None and previous_day and link.get("from_date") != previous_day:
+                    gap = f"{asset_id} 缺少从 {previous_day} 到 {day} 的连续复权依据"
+                elif link and link["status"] != PRICE_BASIS_TOTAL_RETURN:
+                    gap = (f"{link['from_date']} 至 {day}（{link['from_source']} → {link['source']}，"
+                           f"前收基准日 {link['reference_date'] or '未知'}）：{link['reason']}")
+                points[day] = PricePoint(day, value, link.get("status", basis), gap, link.get("verified_on"))
+                previous_day = day
         return tuple(points[day] for day in sorted(points))

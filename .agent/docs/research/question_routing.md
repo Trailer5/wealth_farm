@@ -16,7 +16,7 @@ Manager 的 `read_local_research` 是另一条路径：只读公开缓存，匿�
 2. **确认用户**：单用户本地使用时用 `user:default`；`user-context --as-of-date <日期>` 查看有效持仓、偏好、当前计划约束及确认例外，不重复问已记录信息。问题不涉及个人情况（`personalization=none`，如策略、行业现状）时跳过。
 3. **写请求**：看 `route --help`（字段、问题形态对照表、示例），把请求 JSON 写进 `temp/`。
 4. **路由**：`route --request-json <path>`，按第四节的状态表行动。
-5. **执行**：`run-recipe --request-json <path>`（组合问题加 `--cash <元>`）；逐步看每步的 `status`、`summary` 和 `next_actions`。
+5. **执行**：`run-recipe --request-json <path>`（组合问题加 `--cash <元>`）。普通行业发现配方 `sector_discovery` 在筛选前先看 `discovery_handoff.md`，用 `--topic-input-json` 交代范围和点名来源，不能事后补写。逐步看每步的 `status`、`summary` 和 `next_actions`。
 6. **进入任务流程**：按第三节的表继续。
 7. **作答**：按第五节的回答纪律；判断类产出按流程入账。
 
@@ -33,7 +33,7 @@ Manager 的 `read_local_research` 是另一条路径：只读公开缓存，匿�
 | 策略好不好 | `playbooks/strategy.md` |
 | 全球事件、政策与新闻；美股价格；事件类观点入账与跟踪；只按比例管理的持仓（雇主股票）；政要及亲近人士的交易 | `playbooks/global_events.md` |
 | 重大消息后形成前瞻判断并落到投资计划；用户与 Agent 观点互相驳斥；没有观点时主动提出行业、市场与世界观观点；投资大师视角参与讨论 | `playbooks/debate.md` |
-| 例行巡检或维护 | 查待办用 `routine --user-id <id>`；需结算/刷新时显式 `--mode maintain`，先看其 `--help` 并按 `next_actions` 继续 |
+| 例行巡检或维护 | `routine --user-id <id>` 只读查待办和否决后复查。按原否决原因重估，复核后按 `reconsider --help` 留下结论或停止跟踪，不自动买回或改计划。需结算/刷新时显式 `--mode maintain`，先看其 `--help` 并按 `next_actions` 继续 |
 | 计划登记、全局时间表、待办执行、按计划回顾 | `playbooks/execution_plans.md` |
 | 重大事件名称、谐音或错配 | `event_name_discovery.md` |
 | 新对话只给代码、名称或模糊请求 | `cold_start_intake.md` |

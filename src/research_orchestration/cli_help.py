@@ -59,6 +59,9 @@ _RUN_RECIPE = """\
 执行路由为 executable 或 partial 的配方中当前可执行的步骤。status=executed 只表示至少一步完成；
 覆盖是否完整以 routing.status 和元素覆盖为准。每步有 status、summary、artifacts 和 next_actions。
 组合配方用 --cash <元> 计入用户说出的未投资现金；日期取请求的 as_of_date。
+行业发现配方 sector_discovery：筛选前用 --topic-input-json <路径或 -> 登记范围与点名线索来源，格式见
+discover --help。不能和事件名称发现 --discovery-input-json 混用。看 strategy_funnel 的 topic_context
+及 budget_limited_symbols，基础包失败也可按原 run_id 回查。
 
 needs_input / blocked 照实转述（观点缺时间窗口、周期资源公司需要商品权重、benchmark_unavailable、
 基础研究被阻断、偏好冲突等）。这些是工程或数据阻塞，不得绕过公共入口手工补齐。
@@ -174,6 +177,7 @@ _MARKET_PRICING = """\
 制定或修改一笔买卖、仓位计划前的市场定价诊断：理性估值 → 市场信念支撑的定价 → 这段波动是短期噪音还是重新定价。
   --symbol <代码> [--market us|hk] --benchmark <同市场行业 ETF，如 AMD 用 SMH；默认 QQQ / 510300 / 02800>
   [--peer <最近的竞争对手，如 NVDA>] [--fair-low <元> --fair-high <元> | --fair-growth 0.20,0.25]
+  [--earnings-comparison <JSON 文件或 - 从标准输入读>]
   [--no-valuation] [--end-date]。取约 660 个自然日的日线；美股与 A 股普通公司顺带跑估值模型。
   截止日当天还没收盘时 --end-date 写上一个交易日。
 三层：
@@ -195,6 +199,20 @@ plan_reading：仓位分估值仓与信念仓——高于合理区间的部分�
   volatility_confirm 恢复上限；价格跌进合理区间是回补观察位而不是卖出理由。
 view_template：该状态隐含的系统观点（record-view 的 JSON 骨架）；入账后诊断会被结算，阈值对不对靠结算检验。
   no_material_decline / undetermined 没有模板。
+earnings_comparison（可选，普通公司单位盈利修复）：固定最后共同收盘、股数、首年业务量与分配路径，
+  比较至少两个正常基期。独立于 fair_range 与自动估值，--no-valuation 仍可使用。示例仅说明格式，无默认参数：
+  market-pricing --symbol <代码> --benchmark <行业 ETF> --end-date <日期> --earnings-comparison inputs.json
+  {"basis":"adjusted_net_income","unit":"件","shares":10,"first_year_units":120,
+   "growth":0.06,"payout":0.5,"discount_rate":0.09,"terminal_growth":0.02,"years":5,
+   "bases":[{"period":"2022","published_on":"2023-03-10","evidence_ref":"报告甲","basis":"adjusted_net_income","earnings":16,"units":100},
+            {"period":"2023","published_on":"2024-03-10","evidence_ref":"报告乙","basis":"adjusted_net_income","earnings":12,"units":110}],
+   "observed":{"period":"2024H1","published_on":"2024-08-20","evidence_ref":"半年报","basis":"adjusted_net_income","earnings":6,"units":60}}
+  用实际原件替换示例。金额与报价同币，股数、金额、件量统一倍率（如亿股、亿元、亿件）。basis 为扣非归母
+  adjusted_net_income 或归母 net_income；每条盈利和件量取同一期间。首年末首次分配，第二年起增长，到第 years 年
+  后进入永续期，固定分配比例贯穿全程。仅用于该路径有依据且股数可固定的比较，不代表市场共识或交易规则。
+  required_per_unit、observed.per_unit 和差额 required_minus_per_unit 按报价货币的百分之一计，跨期差只用来提问。
+  scenarios 逐项列出覆盖报价与否；reversal 为 true 表示跨过报价，false 只说明在所列基期同侧，null 是无法判定。
+  先读 gaps、next_actions；主张依赖该比较时用 earnings_comparison_impact 交给探索，不能用收入变化抵补盈利差额。
 gaps 必须写进回答：没有一致预期、期权与做空数据，信念层是从价格间接推断的。阈值是诊断规则，不是已验证的策略。
 口径：docs/modules/6-编排/研究编排模块.md「市场定价诊断」。
 """
@@ -260,6 +278,18 @@ _SECTOR_ARCHIVE = """\
 同一行业同一截止日可能有多条档案条目，引用最新一条。
 代表性标的：industry --code <代码> --members 列成分，cross-section --snapshot --symbols 取市值和估值后按市值
 挑选，再用 valuation-position 或单标的基础包比较。
+evidence_boundary 分开成分汇总与个股受益证据。核对已实现增长（只读，不生成档案、不联网、不入账）：
+  sector-archive --code 801730 --as-of-date 2024-09-01 --transmission-json <文件或 ->
+输入示意（占位引用须替换为原件；缺哪项就省略，不补零）：
+{"sector_id":"sector:sw:801730","asset_id":"目标资产ID","period_start":"2024-01-01","period_end":"2024-06-30",
+ "comparisons":[{"stage":"adoption","subject_id":"sector:sw:801730","metric":"国内新增装机","unit":"GW",
+ "previous":78.42,"current":102.48,"published_on":"2024-08-31","evidence_ref":"原件引用"}]}
+一组只比同一业务、同一期间与上年同期；每项两值共用单位和口径，published_on 为载明两值的披露日期。
+行业项 adoption（实际采用）、supply（供给）、sample_profit（注明样本的利润）用行业 ID；后两项只作对照。
+公司项 buyer_payment（实付金额，另填 buyer 买方）、cost（成本）、attributable_profit（归母利润）、
+diluted_eps（稀释每股收益）用目标资产 ID。看 stages、counter_evidence、gaps 与 next_actions。
+单标的探索用 SectorTransmission.from_dict(输入) 作为回报发现的 sector_transmission，各原件写入该发现及轮次
+的 evidence_refs。历史增长不是买入理由，另查因果、持续性与买价。详见 docs/modules/2-世界状态/行业档案模块.md。
 """
 
 _DISCOVER = """\
@@ -270,13 +300,33 @@ symbols:<代码,...>），text 作为范围名（写主题原话）。主题映�
 范围 ≤300 只（非全市场）时四条策略都运行并给出规则历史表现；更大范围只用当前截面（截止日不得早于截面日期），
 “深度回撤”“估值自身低位”和规则历史不计算——需要时缩小范围。默认对前 5 名生成基础包（--base-packs 0 跳过）。
 run-recipe 只列前 10 个候选，全量用 --run-id <id> --limit 0；问某只为何未入选用 --run-id <id> --symbols <代码>。
+选题来源（可选，筛选前登记）：
+  discover --scope industry:801120 --as-of-date 2026-10-23 --topic-input-json <路径或 -> --base-packs 1
+  discover --run-id <原批次> --symbols 000004,000001
+  输入示意（代码须在实际范围内；共享记录只放公开或脱敏引用，不写个人资料）：
+  {"mode":"replay","origin":"user","ref":"topic:example","leads":[
+    {"symbol":"000004","origin":"user","ref":"request:example"},
+    {"symbol":"000001","origin":"agent","ref":"idea:example","materials":[
+      {"role":"lead","ref":"filing:a","original_ref":"filing:a","available_on":"2026-10-20"},
+      {"role":"review","ref":"wire:b","original_ref":"filing:a","available_on":"2026-10-21"}]}]}
+  外层 origin 表示谁给范围，leads 逐只写谁先提出标的：user 用户指定、rule 规则筛选、agent 自主提出。
+  ref 标识原问题或规则；一只只记一次，不能用后来的规则命中替换点名来源。名单未注明提出者标 supplied。
+  mode 用 live（当日实查）或 replay（给定赢家、已知结局或历史重放）。非 UTC 登记当日按 replay。
+  materials 可省略。lead 是提题原件，review 是复核材料，转载沿用原版 original_ref，available_on 为该份材料可见日。
+  topic_context.named_leads 含点名对象及其去向；成员、候选和基础包看 topic_source。autonomous 只标记有提题
+  原件且范围与标的均自主提出的当日非给定清单线索。additional_review_originals 去重并排除提题原件；
+  示例中转载没有增加原件。不同原件不等于独立复核。来源不加票，不能对 --run-id 补写。
 读法：
   - 候选是研究邀请，不是买入结论；逐个写入选理由（数值与门槛）、反证和数据缺口。
   - 写明被排除的金融与周期公司数量（申万一级银行、非银金融、煤炭、石油石化、钢铁、有色金属不参与排序；
     主题含能源金属等有色子行业时告诉用户这部分没有被排序）。
   - 规则历史表现写样本数、命中率、均值与中位数；insufficient_samples（少于 8 个不重叠月份）不作依据；均值与
     中位数相差大时说明极端样本；说明收益口径（总市值变化）和幸存者偏差。
-  - 优先级只按命中策略数与策略内排名；多条策略同时命中可能反映同一现象。
+  - 同一筛选与排序实现只计一票（strategy_aliases 列出合并关系）。优先级为命中规则数加规则内平均分位，
+    原分并列取平均名次，最终并列按代码升序。不同规则可能反映同一现象，不等于多份独立证据。
+  - 固定 --base-packs 比较两批 selected_for_base_pack。用 --symbols 回查 candidate.base_pack_status：
+    selected 是分配名额，不保证生成成功；budget_limit 是名额不足；one_off_suspected 是一次性损益疑点。
+    非候选看 excluded、results 里的 failed 与 missing，缺数不等于未达标。详见 docs/modules/5-研究产物/标的发现模块.md。
   - “累计净利润同比”是报告期年初累计口径（基础包里同名指标可能是 TTM）；data_gaps 的跨期提示表示该公司
     未披露最新一期；gaps 出现“财报季进行中”时说明排序跨期，建议披露结束后重跑。
   - 截面没有扣非利润：生成基础包时前列候选逐只核对扣非 TTM（recurring 字段）；one_off_suspected 的候选排在
@@ -304,6 +354,10 @@ _VALUATION_MODEL = """\
 折现率 = 美国财政部 10 年期收益率（--risk-free 可指定）+ 5% 风险溢价，永续 2.5%。输出 GAAP 净利润与自由现金流两个
 口径的反向 DCF（implied_growth）和“给定 10 年增速下的每股价值”表（value_per_share_by_growth，用来回答“什么价位合理”）；
 GAAP 含一次性项目、没有非 GAAP 与一致预期，引用时写明。不入账。
+指定美股财报：valuation-model --market us --symbol MSFT --period-end 2024-06-30 --as-of-date 2024-07-30
+--period-end 是财报期末，省略时从可见申报推断；--as-of-date 是信息截止日，报价和股数另看 price_date、shares_as_of。
+对照 requested_period_end 和 bases[].period_end。ttm、balances 中的 prior_reference 只供参考，不参与本期估值。
+口径缺失时按 gaps、next_actions 核对相应 10-K/10-Q；净利润、自由现金流分别判断，不把取不到当成零。
 口径与局限：docs/modules/3-分析工具/估值与财务分析模块.md 设计说明。
 """
 
@@ -444,7 +498,12 @@ HTML 时间表与看板随报告生成（html_path）并已与计划逐项核对
 如实告诉用户，不手写 HTML 代替。
 一年收益区间是目标权重的历史回放：说“历史上约 80% 的一年期收益落在 X 到 Y，按独立年份估计这一比例在 A–B 之间”，
 不说成预测或承诺；日期都是时间窗。
-单标的研究得出的买入或退出条件，要先发布最终报告或运行 exit-plan 入账才会进入计划；被排除的动作把原因告诉用户。
+新增示例：portfolio-plan --user-id user:default --as-of-date 2026-10-28 --cash 9000 --position-plan a.json --position-plan b.json
+每个拟买标的提供一份同日正式仓位 JSON（PositionPlan.to_dict()，不是目标比例或编号），用实际持仓与原始现金复核。
+约束快照中 pending_buy 为本标的在途买入金额，pending_cash 为含它的全组合在途占款，reserved_cash 为现金底线和
+近期用款之外的额外留款；均为同币种金额，确认为零也要写。现金和计划可部署额均为扣在途前；没有确认不能新增。
+各步累计扣减已有、在途和含费现金，不预支卖款；超额整笔排除。独立分批条件按原仓位方案复核，不能改用组合日历。
+原买入动作、比例模拟、旧计划和目标登记不另给额度；已有减仓或退出优先。无可用动作时阻断，不入账。
 计划只纳入用户自己的动作，以及对计划里标的（或市场、宏观）的方向性观点与论点的检查日。
 用户要“未来半年”之类的计划时：迁移步骤在六周内完成，目标区间窗口是执行后 90 天，季度与年度复盘延到一年；
 回答只展开用户关心的时间段。偏好冲突时命令返回阻塞，按 allocation-proposal 的冲突处理。
@@ -458,9 +517,38 @@ _RECORD_TRADE = """\
 
 _DECISION_REVIEW = """\
 决策复盘与偏好校准报告。先运行 settle-ledger（或 routine）把到期检查点结算完。
+账本按 --as-of-date 当天 UTC 日末截断入账与结算计算时间，不计未来判断、检查点和成交。事后才补算的结果
+请用 ledger 查最新版本。流水按成交日筛选，可能包含补录。截止日后有交易或最新偏好更晚时跳过偏好校准。
+execution 只按标的、方向与时间窗匹配，executed 不代表全部成交。ambiguous_trades 列出同一成交可能属于的
+多个动作，请核凭证；不重复计入，也不算计划外交易。
 战绩：命中率带 90% 区间，“样本少”的分组只列不解读；命中看各判断的结算规则（多为相对基准），择时贡献看
 “照做”减“不动”的绝对收益，两者可能一正一负，分开说。来源为“开发样例”的不是真实判断，默认不计入
 （--include-dev-seed 只用于开发检查）。把结果和当时的依据分开谈。
+同一本金复盘（可选，仅模拟）：择时贡献是动作等权，不能当作资金收益。另用个人凭证与可执行情景：
+  decision-review --user-id <用户> --as-of-date 2026-11-30 --capital-json <路径或 -> --no-calibration --no-report
+  --cash 仅供偏好校准，不加入历史本金。以下为合成重构，user_id 换成当前用户，金额建议用十进制字符串。
+  {"user_id":"example","currency":"CNY","decision_on":"2026-10-26","use_on":"2026-11-30",
+   "required":"100","constraints_ref":"mandate:1",
+   "flows":[{"ref":"deposit:1","date":"2026-10-26","amount":"100"}],
+   "original":{"ref":"original:index","lots":[
+     {"ref":"index:1","asset_id":"index-fund","start":"2026-10-27","available_on":"2026-11-30",
+      "amount":"100","proceeds":"103","exit_cost":"0"}]},
+   "simple":{"ref":"alternative:cash","lots":[]},
+   "research":{"ref":"study:1","lots":[
+     {"ref":"receipt:a","asset_id":"a","start":"2026-10-27","available_on":"2026-11-30",
+      "amount":"90","proceeds":"90.90","exit_cost":"0"},
+     {"ref":"receipt:b","asset_id":"b","start":"2026-10-27","available_on":"2026-11-30",
+      "amount":"10","proceeds":"10.80","exit_cost":"0"}]}}
+  共同 flows 只写外部到账（正）和中途提款（负），不得重复写卖款。required 是用款日需要的余额，不重复扣。
+  每条路径 ref 指向方案，lots 逐笔写占用，ref 指向核过的凭证或试算。空列表表示全程零息现金；未买到不编成交。
+  start 扣含买入费的 amount，available_on 是净款首次能使用的日期，不是申请赎回日，必须晚于 start。
+  proceeds 为折成本币的含分派回款，另减 exit_cost（退出税费）；明确没有费用才填 0，缺数不出该路径终值。
+  同日先到账再用；过用款日的回款不计可用额。只用复盘日已知材料；各路径按同一约束核风险，可附
+  risk=within / breach 和 risk_ref，未核实默认 unknown。先查 gaps 和 timeline，再看 available_difference
+  （研究减原计划、研究减简单替代）。cash_only 中的对照有缺口，只讲可用现金差，不据此判收益优劣。
+  可在 original 填 plan_entry_id，各笔填 action_id。仅核对决策日之前（UTC）已记且当日有效的个人定日买入或加仓。
+  未匹配只标 reconstructed；省略 original 不补零收益原计划。匹配动作也不证明金额、实际成交或研究增收。
+  设计说明见 docs/modules/4-个人数据/组合与风险管理模块.md「同一本金复盘」。
 偏好校准：把“超出”的项目和“警示”类行为讲给用户，说明度量来源（实际组合、当前持仓回放、历史情景），给出两种
 处理由用户选：确认能承受更大的回撤或波动（用原话 record-preference --set 记录新版本），或降低风险（走配置、
 调整、计划）。不替用户改偏好；“未用上”只是信息，不据此劝用户加风险。
@@ -579,10 +667,29 @@ execution_summary 的 deferrals/blocked_checks 是处理次数；late_closures �
 --at 选择日历观察日；历史重放同时传 --known-at，不能使用事后修订解释当时决策。
 """
 
+_RECONSIDER = """\
+将一条记录追加到用户个人账本。只登记有区分力的否决理由，不生成预测、交易、日历任务或通知。
+  reconsider --user-id user:default --json <路径或 ->
+  routine --user-id user:default --only reconsider --as-of-date 2026-10-29
+以下每行是一次写入，数值为十进制字符串。先用 ledger 找原资产观点或论点的 entry_id，不限仍有效。
+{"action":"watch","entry_id":"ledger-原判断","as_of_date":"2026-08-24","disposition":"not_bought","veto":"现价要求增长过高","reason":"valuation","metric":"十年隐含年增速","unit":"%","baseline":"18","comparison":"at_most","threshold":"12","evidence_ref":"pricing:original"}
+{"action":"observe","asset_id":"stock:test","as_of_date":"2026-09-30","reason":"valuation","metric":"十年隐含年增速","unit":"%","value":"12","evidence_ref":"pricing:updated"}
+{"action":"review","watch_id":"ledger-条件","observation_id":"ledger-观测","as_of_date":"2026-10-01","conclusion":"成本仍待核，保留观察","evidence_ref":"review:note"}
+{"action":"close","watch_id":"ledger-条件","as_of_date":"2026-10-02","conclusion":"原业务退出，停止追踪","evidence_ref":"filing:exit"}
+disposition 为 not_bought / sold / paused，须据实登记，不推断成交。reason 为 valuation（定价要求）、
+operations（如原客户复购量）、funding（如用户确认的可用期限，限本人）。条件 at_most / at_least 含等号；
+原值应未达标，示例不是交易规则。metric 写清口径、对象和期限，unit 单独写。四者与标的须一致。
+as_of_date 是本项判断或观测首次可用日；观测须晚于登记条件的日期，且不是先前已入账的旧材料。
+evidence_ref 指向原件具体版本，转载沿用原引用。相同原件重交不改数，换版用新引用。复核后用 review
+引用 pending 给出的两个 ID，保留后续观察；停止用 close。改条件需另立判断版本。详见问题路由模块「手动例行命令」。
+"""
+
 _ROUTINE = """\
-默认 --mode inspect：只读执行日历，不联网、不结算、不写策略或档案。
+默认 --mode inspect：只读执行日历和否决后复查，不联网、不结算、不写策略或档案。
+--only reconsider 单查个人否决。steps.reconsider 按 UTC 日末可见记录列待重估 pending、仍观察 waiting、
+已停或已修订 closed。只覆盖显式登记项，不自动抓取证据。登记和复核见 reconsider --help。触发不等于恢复买入。
 显式 --mode maintain 才运行下列维护；--only settlement,events,debates,... 可选择步骤，其他步骤不调用。
-步骤名 calendar,settlement,strategies,events,guidance,debates,market,macro,theses,review。
+步骤名 calendar,reconsider,settlement,strategies,events,political,guidance,debates,market,macro,theses,review。
 手动例行：结算到期判断 → 策略前向跟踪 → 事件核实 → 推荐仓位复评 → 辩论观察点 → 刷新市场与宏观档案 → 检查用户有效论点 → 列出到期的
 计划复盘节点。每一步单独失败，失败写进 gaps，其余步骤照常运行。按输出的 next_actions 继续（论点偏离或失效 →
 exit-plan；有到期复盘节点或新结算 → decision-review；事件观点到期或有新闻 → 用 intel 核实后 record-observation；
@@ -597,15 +704,33 @@ steps.calendar 是离线全局执行日历，列逾期、本日待办和阻塞�
 """
 
 _SETTLE = """\
-按检查点前向结算到期条目（价格类按复权总回报，指标类按检查点前已发布的数据）；--recompute 在数据修订后追加
-新结果。股票与基金按复权总回报，指数只有价格指数；reference_value、observed_value 是复权水平，不是成交价。
+按原检查点前向结算。股票与场内基金逐段核对参考价再投资依据；指数基准只含价格。指标用检查点前已发布的数据。
+数据不足先用 prices --rows 查缺口，补齐后普通运行会重试。已结算数据有更正时才用 --recompute 重算所有到期条目，
+有变化才追加；用 ledger 看 settlement_changes。reference_value、observed_value 是计算水平，不是成交价。
+"""
+
+_REVIEW_CORRECTION = """\
+从更正找回旧判断，不修改假设、预测、结算或计划。默认查客观观点；加 --user-id 才查该用户的个人观点及跨任务发现。
+  review-correction --correction-ref ledger-更正条目ID --user-id user:default
+  review-correction --original-ref filing:v1 --correction-ref filing:v2 --user-id user:default --revised-growth corrected.json
+账本修订自动沿替代链回查。外部更正需提供原版精确引用，不按公司或最新报告猜配；引用不等于原件已核实。
+originals 中 views 是直接引用的观点，tasks 是原任务。retain_disclosure 保留当时披露，recompute 重算当前用途，
+verify_use 须先确认用途。按 gaps 和 next_actions 补证，重算不是新结论或交易授权。
+可选 --revised-growth 只对已记录 GrowthScreen 的 latest 发现试算，按原门槛比较，不得改门槛。
+核实最新正式列报后传同单位整数金额，示例（不是默认规则）：
+{"original_ref":"filing:v1","correction_ref":"filing:v2","metric":"营业利润","base_period":"2016","period":"2017","unit":"百万美元","base":5601,"value":6057}
 """
 
 _LEDGER = """\
+settlements 每个检查点只列最后一次结果，settlement_changes 逐次列出重算前后差异，均受 --known-at 限制。
 读取账本条目及每个检查点的最新结算和判定计数（只读）。条目 source_ref 以 dev-seed: 开头的是开发样例，不是真实
 判断，不得当作用户观点或历史记录引用。
+ledger --known-at 2026-09-01T15:00:00+08:00 [--active-on 2026-09-01] [--subject-id 标的ID] [--user-id 用户ID]
+  --known-at 限定当时已入账的版本和已计算的结算（含该时刻，必须带时区），默认只查客观条目。
+  单用它可查含旧版的完整历史及当时的 superseded 标记；再加 --active-on 只看指定日有效、当时未被取代的版本。
+  单用 --active-on 仍按今天账本的全部修订排除旧版，不能还原过去。历史查询不补今天的标的名称。
 ledger --verify-on 2026-12-18 [--subject-id 标的ID] 只读复盘截至上海当日已知的系统观点，
-只用末次检查点，不含个人观点、开发样例或事后补录。不能与 --user-id、--active-on 合用。
+只用末次检查点，不含个人观点、开发样例或事后补录。不能与 --user-id、--active-on、--known-at 合用。
 加 --explain 对照原判断、证据引用、后续观测和修订；补录及被修订的旧版本仅供回查，不计入命中率。
 事件极值判断在正式结算前也会提示已触发的证据。先核对事件定义，再复查依赖该前提的结论。
 """
@@ -746,8 +871,11 @@ _PRICES = """\
 输出改为逐项结果：items[].key/status/result/failure，顶层 completed/failed/retry_items；一只失败不丢其他结果。
 --request-id <稳定键> 保存每项检查点；同标的/参数重新运行复用成功项，--retry-failed 仅重试失败项。
 退出码2可代表部分成功，先读 items，不应整批从头重跑。批次参数变更需新请求编号。
-股票与场内基金（A 股或美股）按复权总回报的区间表现：total_return、max_drawdown（峰值日与谷底日）、
-high/low（实际收盘价）、from_high（相对区间最高的回撤）；--rows 给逐日 close（实际收盘价）与 total_return_level。
+股票与场内基金：先看 price_basis、gaps、next_actions。--rows 的 return_link 列出前后来源、原基准日、采用的前收与可比性。
+仅连续区间报告参考价再投资的 total_return、max_drawdown、high/low 和 from_high，不等于实际现金财富。
+跨断点的区间收益留空；--rows 保留来源报价 close，total_return_level 只从最后断点重新起算。未比较不代表一致。
+补数：prices --symbols NVDA --market us --start-date 2024-06-07 --end-date 2024-06-11 --refresh --rows
+--refresh 绕过行情覆盖缓存，不能搭配 --no-remote；不复用旧请求编号。检查 fetched_remote、stale、provider_errors 和缺口。
 美股加 --market us（代码即交易代码，如 NVDA、AMD、SMH），首次使用时按 Nasdaq 资料登记；美元计价，不换汇；
 美东收盘后才算当天可得（effective_end_date）。日线以新浪原始价加复权因子为主、Nasdaq（只做拆股调整）交叉核对，
 source_conflict_count 非零时引用单日前先核对。指数没有总回报日线（用 market-archive、sector-archive）。
@@ -828,16 +956,16 @@ _OBSERVABLES = """\
 _POSITION_GUIDANCE = """\
 单一持仓的推荐仓位：用户只按“占可投资资产的比例”管理、不报数量的持仓（如雇主股票、海外股票）。
 每期记录推荐比例 --target 与区间 --range low,high（小数，5% 写 0.05）、--basis 依据、--review-on 下次复评日；
-命令与上一期推荐比较给出结论：首期为基准；给了 --current（用户当前实际占比，小数）时首期与它比较，可以记
+target_direction 与上一期推荐比较：首期为基准；给了 --current（用户当前实际占比，小数）时首期与它比较，可以记
 “建仓”或“减持”；同一截止日再次记录会修订当天那一期（旧条目被取代，结算只算新的一条）。目标上调至少 1 个百分点为“加持”，下调至少 1 个百分点为“减持”，
-调到 0 为“清仓”，其余“维持”。输出 execution 是按实际占比的执行规则（高于上限卖到目标；区间内不动；低于下限且
-结论为加持才买到目标）。--history 列出历次推荐与结算；--dry-run 只比较不入账。
+调到 0 为“清仓”，其余“维持”。这些只表示给定目标方向，不是买卖指令。--history 列历次登记与结算；--dry-run 只比较。
+用 --position-plan FILE 提交同日正式仓位 JSON（PositionPlan.to_dict()，占用口径见 portfolio-plan --help）。
+conclusion 表示核验状态。预算缺失只登记未验证目标；目标区间越界不执行，不自动卖出。budget.headroom 是理论空间，max_additional 还受正式
+动作约束；只有 execution 才列出通过复核且扣除在途的新增上限，仍须核实原方案条件和用户意愿。
 每期推荐作为个人可结算动作入账，按 --benchmark-symbol（同市场，如美股用 QQQ）判断加持、减持是否正确；首期与维持
 不计方向。routine 在复评日到期时提示。
-推荐比例由研究给出，依据至少写三项：集中度上限（雇主股票与工资同源，默认不超过可投资资产 10%）、单一持仓
-损失预算（偏好 max_single_loss，未记录时 3%）：比例 ×（现价到价格退出线的距离 + 跳空余量）≤ 预算，跳空余量 A 股
-个股 10%、美股个股 15%、宽基与行业 ETF 5%；没有价格退出线时才用历史最大回撤代替并写明。预算给的是上限，不是
-目标；观点账本里与该标的相关的判断（用 --refs 写条目 ID）。
+依据写集中度、损失预算与压力跌幅（含跳空）、与其他持仓和收入的相关性，用 --refs 标注引用。--basis 不参与数值
+计算；不能把经验比例当作用户已确认的上限。预算只给上限，不给目标。
 雇员只能在公司开放交易窗口买卖，执行规则按窗口办理；不得基于未公开信息作出推荐。
 口径见 docs/modules/6-编排/研究编排模块.md「单一持仓推荐仓位」。
 """
@@ -944,8 +1072,10 @@ EPILOGS: dict[str, str] = {
     "record-trade": _RECORD_TRADE,
     "decision-review": _DECISION_REVIEW,
     "routine": _ROUTINE,
+    "reconsider": _RECONSIDER,
     "settle-ledger": _SETTLE,
     "ledger": _LEDGER,
+    "review-correction": _REVIEW_CORRECTION,
     "user-context": _USER_CONTEXT,
     "run-single": _RUN_SINGLE,
     "plan-single": _PLAN_SINGLE,

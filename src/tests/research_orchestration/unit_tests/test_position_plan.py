@@ -44,6 +44,191 @@ from src.tests.research_orchestration.unit_tests import (
 
 
 class PositionPlanTest(unittest.TestCase):
+    def test_plan_preview_and_replanning_use_the_same_confirmed_pending_amount(self):
+        import io
+        import json
+        from unittest.mock import patch
+
+        from src.portfolio_risk import PreferenceHorizon, RiskProfile, initial_preference
+        from src.research_orchestration.cli import main
+        from src.tests.research_orchestration.unit_tests.test_portfolio_plan import _proposal
+
+        with tempfile.TemporaryDirectory() as root:
+            fixture = _fixture(Path(root), PROFILE_EXCHANGE_FUND, held=False, constraint_overrides={
+                "pending_buy": Decimal(50), "pending_cash": Decimal(50), "min_target_weight": Decimal("0.05"),
+            })
+            container, context = fixture.container, fixture.context
+            user = context.user_id
+            date = fixture.session.task.as_of_date
+            container.portfolio_risk.record_preference(context, initial_preference(
+                user_id=user, recorded_on=date, risk_profile=RiskProfile.GROWTH,
+                horizon=PreferenceHorizon.OVER_3Y, user_statement="成长",
+            ))
+            plan = container.position.assemble(**fixture.assemble_kwargs())
+            valuation = container.portfolio_risk.get_snapshot(context, plan.portfolio_snapshot_id)
+            proposal = _proposal()
+            proposal.update(holding_values={item.asset_id: str(item.market_value) for item in valuation.positions},
+                            total_market_value=2000, summary=[], before={}, after={}, gaps=[])
+            proposal["targets"] = [dict(proposal["targets"][2], asset_id=plan.asset_id, target=0.15)]
+            for step in proposal["migration"]["steps"]:
+                step["legs"] = [dict(step["legs"][-1], asset_id=plan.asset_id, amount=100)]
+            path = Path(root) / "position.json"
+            path.write_text(json.dumps(plan.to_dict()), encoding="utf-8")
+            common = ["--user-id", user, "--as-of-date", date, "--position-plan", str(path),
+                      "--db-path", str(Path(root) / "test.sqlite3"), "--report-root", root]
+
+            def invoke(command, *args):
+                output, errors = io.StringIO(), io.StringIO()
+                status = main([command, *common, *args], container_factory=lambda **kwargs: container,
+                              stdout=output, stderr=errors)
+                self.assertEqual(status, 0, errors.getvalue())
+                return json.loads(output.getvalue())
+
+            guidance = invoke("position-guidance", "--asset-id", plan.asset_id, "--target", "0.12", "--range", "0.1,0.14",
+                              "--review-on", "2027-01-01", "--basis", "计划复核")
+            service = container.portfolio_plan
+            with patch.object(service.adjustment, "run", return_value=proposal):
+                preview = invoke("portfolio-plan", "--cash", "1000", "--no-report", "--no-remote")
+                self.assertFalse(preview["recorded"])
+                self.assertEqual(preview["budgets"][plan.asset_id], guidance["budget"])
+                self.assertEqual(len(preview["nodes"]), 2)
+                self.assertIsNone(preview["after"])
+                self.assertTrue(preview["gaps"])
+                request = dict(user_id=user, as_of_date=date, position_plans=(plan,), record=True, write_report=False)
+                with self.assertRaisesRegex(ValueError, "现金"):
+                    service.run(**request, cash=2000)
+                recorded = service.run(**request, cash=1000)
+                repeated = service.run(**request, cash=1000)
+                self.assertTrue(repeated["unchanged_from_recorded"])
+                self.assertEqual(repeated["plan"], recorded["plan"])
+                self.assertEqual(preview["plan"], recorded["plan"])
+
+    def test_confirmed_loss_and_cash_needs_override_a_looser_snapshot(self):
+        from src.portfolio_risk import PreferenceHorizon, RiskProfile, initial_preference
+
+        with tempfile.TemporaryDirectory() as root:
+            fixture = _fixture(Path(root), PROFILE_ORDINARY_COMPANY, held=False, constraint_overrides={
+                "min_target_weight": Decimal(0), "stress_scenario_return": Decimal("-0.40"),
+                "max_stress_loss": Decimal("0.08"),
+            })
+            service = fixture.container.position
+            prior = service.assemble(**fixture.assemble_kwargs())
+            preference = initial_preference(
+                user_id=fixture.context.user_id, recorded_on=prior.as_of_date, risk_profile=RiskProfile.GROWTH,
+                horizon=PreferenceHorizon.OVER_3Y, user_statement="预留 900 元，单只压力损失不超过 2%",
+            )
+            fixture.container.portfolio_risk.record_preference(fixture.context, replace(
+                preference, max_single_loss=Decimal("0.02"), liquidity_need_amount=Decimal(900),
+                liquidity_need_by="2026-12-31", preference_id="",
+            ))
+            request = dict(user_id=fixture.context.user_id, asset_id=prior.asset_id, as_of_date=prior.as_of_date)
+            with self.assertRaisesRegex(ValueError, "偏好"):
+                service.verify_capacity(**request, plan=prior)
+            plan = service.assemble(**fixture.assemble_kwargs())
+            self.assertIn("stress_loss", plan.binding_constraints)
+            self.assertEqual(plan.target_weight_max, Decimal("0.05"))
+            self.assertEqual(service.verify_capacity(**request, plan=plan).cash_available, Decimal(100))
+
+    def test_stress_ceiling_and_open_orders_share_one_budget(self):
+        for loss, ceiling in (("0.08", "0.20"), ("0.02", "0.05")):
+            with self.subTest(loss=loss), tempfile.TemporaryDirectory() as root:
+                fixture = _fixture(Path(root), PROFILE_ORDINARY_COMPANY, held=True, constraint_overrides={
+                    "current_cash": Decimal(9000), "planned_deployable_cash": Decimal(3000),
+                    "min_target_weight": Decimal(0), "stress_scenario_return": Decimal("-0.40"),
+                    "max_stress_loss": Decimal(loss),
+                })
+                plan = fixture.container.position.assemble(**fixture.assemble_kwargs())
+                self.assertEqual(plan.current_weight, Decimal("0.10"))
+                self.assertEqual(plan.target_weight_max, Decimal(ceiling))
+                self.assertNotIn(plan.action, (PositionAction.NEW_ALLOCATION, PositionAction.INCREASE))
+                capacity = fixture.container.position.verify_capacity(
+                    user_id=fixture.context.user_id, asset_id=plan.asset_id, as_of_date=plan.as_of_date, plan=plan,
+                )
+                self.assertEqual(capacity.headroom, Decimal(1000 if loss == "0.08" else 0))
+                self.assertEqual(capacity.allowed, Decimal(0))
+                guidance = fixture.container.position_guidance.record(
+                    user_id=fixture.context.user_id, asset_id=plan.asset_id, as_of_date=plan.as_of_date,
+                    current=Decimal("0.10"), target=Decimal("0.30"), low=Decimal("0.28"), high=Decimal("0.32"),
+                    review_on="2027-01-01", basis="目标三成", position_plan=plan, dry_run=True,
+                )
+                self.assertEqual(guidance["conclusion"], "blocked")
+                self.assertEqual(guidance["execution"], [])
+
+    def test_held_and_pending_use_the_original_capital_once(self):
+        with tempfile.TemporaryDirectory() as root:
+            fixture = _fixture(Path(root), PROFILE_ORDINARY_COMPANY, held=True, constraint_overrides={
+                "current_cash": Decimal(9000), "planned_deployable_cash": Decimal(3000),
+                "min_target_weight": Decimal("0.15"), "stress_scenario_return": Decimal("-0.40"),
+                "max_stress_loss": Decimal("0.08"), "pending_buy": Decimal(400), "pending_cash": Decimal(400),
+            })
+            service = fixture.container.position
+            plan = service.assemble(**fixture.assemble_kwargs())
+            capacity = service.verify_capacity(user_id=fixture.context.user_id, asset_id=plan.asset_id,
+                                               as_of_date=plan.as_of_date, plan=plan)
+            self.assertEqual((capacity.total_value, capacity.held, capacity.pending), (10000, 1000, 400))
+            self.assertEqual((capacity.headroom, capacity.allowed), (600, 600))
+            self.assertEqual(plan.tranche_adjustments[0].notional_min, 100)
+
+    def test_capacity_rechecks_user_snapshot_and_rejects_old_budget(self):
+        with tempfile.TemporaryDirectory() as root:
+            fixture = _fixture(Path(root), PROFILE_ORDINARY_COMPANY, held=False)
+            service = fixture.container.position
+            plan = service.assemble(**fixture.assemble_kwargs())
+            request = dict(user_id=fixture.context.user_id, asset_id=plan.asset_id, as_of_date=plan.as_of_date, plan=plan)
+            self.assertEqual(service.verify_capacity(**request).allowed, Decimal(300))
+            for mismatch in (dict(asset_id="stock:other"), dict(as_of_date="2026-08-24"), dict(user_id="other")):
+                with self.assertRaises((KeyError, ValueError)):
+                    service.verify_capacity(**{**request, **mismatch})
+            risk = fixture.container.portfolio_risk
+            snapshot = risk.get_constraint_snapshot(fixture.context, plan.constraint_snapshot_id)
+            risk.save_constraint_snapshot(fixture.context, replace(
+                snapshot, snapshot_id="constraints:tighter", created_at="2026-08-23T03:00:00Z",
+                max_stress_loss=Decimal("0.02"),
+            ))
+            with self.assertRaisesRegex(ValueError, "更新"):
+                service.verify_capacity(**request)
+
+    def test_guidance_uses_formal_capacity_not_a_written_target(self):
+        with tempfile.TemporaryDirectory() as root:
+            fixture = _fixture(Path(root), PROFILE_ORDINARY_COMPANY, held=False, constraint_overrides={
+                "pending_buy": Decimal(50), "pending_cash": Decimal(50),
+            })
+            params = fixture.assemble_kwargs()
+            plan = fixture.container.position.assemble(**params)
+            with self.assertRaisesRegex(ValueError, "在途"):
+                fixture.container.position.assemble(**{**params, "calculation_inputs": replace(
+                    plan.calculation_inputs, pending_buy=Decimal(0), pending_cash=Decimal(0),
+                    evidence_refs=("other-reason",),
+                )})
+            guidance = fixture.container.position_guidance
+            request = dict(user_id=fixture.context.user_id, asset_id=plan.asset_id, as_of_date=plan.as_of_date,
+                           review_on="2027-01-01", basis="给定目标", position_plan=plan)
+            rejected = guidance.record(**request, target=Decimal("0.30"), low=Decimal("0.28"), high=Decimal("0.32"), dry_run=True)
+            self.assertEqual(rejected["budget_status"], "blocked")
+            self.assertEqual(rejected["execution"], [])
+            accepted = guidance.record(**request, target=Decimal("0.12"), low=Decimal("0.10"), high=Decimal("0.14"))
+            self.assertEqual(accepted["budget_status"], "verified")
+            self.assertEqual(Decimal(accepted["budget"]["max_additional"]), Decimal(250))
+            self.assertIn("190", accepted["execution"][0])
+            (row,) = guidance.history(user_id=fixture.context.user_id, asset_id=plan.asset_id)
+            self.assertEqual(row["budget"]["position_plan_id"], plan.plan_id)
+            self.assertEqual(row["budget"]["constraint_snapshot_id"], plan.constraint_snapshot_id)
+
+    def test_committed_cash_limits_the_sum_of_fresh_tranches(self):
+        for pending, total, reserved, expected in ((50, 50, 0, 250), (50, 100, 0, 200), (50, 50, 550, 200),
+                                                   (None, None, None, 0), (300, 300, 0, 0), (0, 0, 900, 0)):
+            with self.subTest(pending=pending, total=total, reserved=reserved), tempfile.TemporaryDirectory() as root:
+                fixture = _fixture(Path(root), PROFILE_ORDINARY_COMPANY, held=False, constraint_overrides={
+                    "pending_buy": Decimal(pending) if pending is not None else None,
+                    "pending_cash": Decimal(total) if total is not None else None,
+                    "reserved_cash": Decimal(reserved) if reserved is not None else None,
+                })
+                plan = fixture.container.position.assemble(**fixture.assemble_kwargs())
+                self.assertEqual(sum(item.notional_max for item in plan.tranche_adjustments), Decimal(expected))
+                self.assertEqual(PositionPlan.from_dict(plan.to_dict()), plan)
+                if pending is None:
+                    self.assertIn("cash_commitments_unknown", plan.assembly_gaps)
+
     def test_stock_range_uses_multiple_formal_constraint_minimums(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             fixture = _fixture(
@@ -598,6 +783,7 @@ def _fixture(
         "as_of_date": session.task.as_of_date,
         "currency": "CNY",
         "current_cash": Decimal("1000"),
+        "pending_buy": Decimal(0), "pending_cash": Decimal(0), "reserved_cash": Decimal(0),
         "planned_deployable_cash": Decimal("300"),
         "min_target_weight": Decimal("0.10"),
         "max_single_asset_weight": Decimal("0.40"),

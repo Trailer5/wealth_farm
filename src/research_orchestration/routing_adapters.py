@@ -675,13 +675,10 @@ class DiscoveryFunnelRunner:
             industries = self.sector.resolve_many(ref)
             if not industries:
                 return None
-            symbols = sorted(
-                {m.symbol for item in industries for m in self.sector.sector_data.members(item.code)}
-            )
             names = "、".join(item.name for item in industries)
             return DiscoveryScope(
-                "symbols",
-                symbols=tuple(symbols),
+                "industry",
+                code=",".join(item.code for item in industries),
                 label=f"{ref.text}（申万{names}）",
                 origin=f"范围为申万{names}的当前成分并集",
             )
@@ -704,7 +701,11 @@ class DiscoveryFunnelRunner:
     ) -> dict[str, Any]:
         payload = self.funnel.run(scope, as_of_date=as_of_date, base_pack_count=base_packs, **options)
         payload["base_packs"] = [
-            self._base_pack(symbol, payload["run_id"], as_of_date)
+            {
+                **self._base_pack(symbol, payload["run_id"], as_of_date),
+                "run_id": payload["run_id"],
+                "topic_source": payload["members"][symbol]["topic_source"],
+            }
             for symbol in payload["selected_for_base_pack"]
         ]
         self.funnel.save(payload)
